@@ -929,12 +929,9 @@ sub render_body {
     $html .= '</div>';
 
     $html .= '<div class="tg-hero-actions">';
-    my $refresh_href = tab_url($st, $tab,
-        (defined $st->{search} && $st->{search} ne '' ? (search => $st->{search}) : ()),
-        (defined $st->{filter_action} && $st->{filter_action} ne 'all' ? (filter_action => $st->{filter_action}) : ()),
-    );
+    my $refresh_href = _tab_href($action_u, $tab, $st);
     my $refresh_svg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" style="margin-right:6px" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
-    $html .= '<a href="' . html_escape($refresh_href) . '" class="tg-btn tg-btn-primary" onclick="event.preventDefault();window.location.href=this.href+(this.href.indexOf(\'?\')>=0?\'&\':\'?\')+\'_r=\'+Date.now();" title="Reload latest blocks now">' . $refresh_svg . 'Refresh Blocks</a>';
+    $html .= '<a href="' . $refresh_href . '" class="tg-btn tg-btn-primary" onclick="event.preventDefault();window.location.href=this.href+(this.href.indexOf(\'?\')>=0?\'&\':\'?\')+\'_r=\'+Date.now();" title="Reload latest blocks now">' . $refresh_svg . 'Refresh Blocks</a>';
     $html .= '<button type="button" id="tg-auto-refresh-btn" class="tg-btn tg-btn-ghost" onclick="tgToggleAutoRefresh()" title="Toggle automatic 15-second live refresh">Auto-Refresh: OFF</button>';
     $html .= '<form method="post" action="' . $action_u . '" class="tg-inline-form">'
            . $hid_auth
@@ -1049,6 +1046,90 @@ sub _metric_card {
          . '</div>';
 }
 
+sub _country_flag_emoji {
+    my ($cc) = @_;
+    return '' unless defined $cc && $cc =~ /\A([A-Z]{2})\z/i;
+    my $u = uc($1);
+    return join('', map { sprintf('&#x%X;', 0x1F1E6 + ord($_) - ord('A')) } split //, $u);
+}
+
+sub _country_badge {
+    my ($cc, $country) = @_;
+    return '' unless defined $cc && $cc =~ /\A[A-Z]{2}\z/i;
+    $cc = uc($cc);
+    my $flag  = _country_flag_emoji($cc);
+    my $title = (defined $country && $country ne '') ? "$country ($cc)" : $cc;
+    my $label = (defined $country && $country ne '') ? "$cc · $country" : $cc;
+    return '<span class="tg-country-chip" title="' . html_escape($title) . '">'
+         . $flag . ' ' . html_escape($label) . '</span>';
+}
+
+sub resolve_ip_countries {
+    my ($data_dir, $ips, %opts) = @_;
+    my %out;
+    return \%out unless ref($ips) eq 'ARRAY' && @{$ips};
+
+    my $cache_file = (defined $data_dir && $data_dir ne '')
+        ? File::Spec->catfile($data_dir, 'geo_cache.json')
+        : undef;
+    my $cache = {};
+    if (defined $cache_file && -f $cache_file) {
+        my $parsed = eval { JSON::PP->new->utf8->decode(TrapGuard::Config::read_text_file($cache_file)) };
+        $cache = $parsed if ref($parsed) eq 'HASH';
+    }
+
+    my $now       = time();
+    my $ttl       = 30 * 86400;
+    my $max_live  = defined $opts{max_live} ? int($opts{max_live}) : 6;
+    my $allow_net = ($ENV{TRAPGUARD_NO_GEO_NET} || $ENV{HARNESS_ACTIVE}) ? 0 : 1;
+    my $dirty     = 0;
+    my $live_done = 0;
+
+    my %uniq;
+    for my $raw (@{$ips}) {
+        my $ip = TrapGuard::IP::normalize_ip($raw);
+        next unless defined $ip && !$uniq{$ip}++;
+
+        if (ref($cache->{$ip}) eq 'HASH' && ($now - ($cache->{$ip}{ts} || 0)) < $ttl) {
+            $out{$ip} = $cache->{$ip} if ($cache->{$ip}{cc} // '') ne '';
+            next;
+        }
+
+        # Skip non-public / RFC5737 TEST-NET / loopback / RFC1918 ranges
+        next if $ip =~ /\A(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|198\.1[89]\.|::1\z|fe80:|fc|fd|2001:db8:)/i;
+
+        next unless $allow_net && $live_done < $max_live;
+        $live_done++;
+
+        eval {
+            require HTTP::Tiny;
+            my $http = HTTP::Tiny->new(timeout => 1.2, verify_SSL => 0);
+            my $res  = $http->get("http://ip-api.com/json/$ip?fields=status,countryCode,country");
+            if ($res->{success}) {
+                my $j = JSON::PP->new->utf8->decode($res->{content});
+                if (ref($j) eq 'HASH' && ($j->{status} // '') eq 'success' && ($j->{countryCode} // '') =~ /\A[A-Z]{2}\z/i) {
+                    $cache->{$ip} = {
+                        cc      => uc($j->{countryCode}),
+                        country => ($j->{country} // ''),
+                        ts      => $now,
+                    };
+                    $out{$ip} = $cache->{$ip};
+                    $dirty = 1;
+                }
+            }
+        };
+    }
+
+    if ($dirty && defined $cache_file) {
+        if (scalar(keys %{$cache}) > 25000) {
+            my @old = sort { ($cache->{$a}{ts} || 0) <=> ($cache->{$b}{ts} || 0) } keys %{$cache};
+            delete $cache->{$_} for @old[0 .. (@old - 20001)];
+        }
+        eval { TrapGuard::Config::write_file_atomic($cache_file, JSON::PP->new->utf8->canonical->encode($cache) . "\n", 0640); };
+    }
+    return \%out;
+}
+
 sub _render_activity_tab {
     my ($st, $csrf, $action_u, $hid_auth) = @_;
     my $search = html_escape($st->{search});
@@ -1105,9 +1186,11 @@ sub _render_activity_tab {
         return $out;
     }
 
+    my $geo_map = resolve_ip_countries($st->{paths}{data_dir}, [ map { $_->{ip} } @{$events} ]);
+
     $out .= '<div class="tg-table-wrap"><table class="tg-table">';
     $out .= '<thead><tr>'
-          . '<th>Time (UTC)</th><th>Offender IP</th><th>Target &amp; Path</th>'
+          . '<th>Time (UTC)</th><th>Offender IP &amp; Region</th><th>Target &amp; Path</th>'
           . '<th>Verdict &amp; Rule</th><th style="text-align:right">Controls</th>'
           . '</tr></thead><tbody>';
 
@@ -1119,8 +1202,12 @@ sub _render_activity_tab {
                       : $act eq 'unban'     ? 'tg-badge-ok'
                       : 'tg-badge-muted';
 
-        my $ip_esc   = html_escape($ev->{ip} // '');
+        my $ip_raw   = $ev->{ip} // '';
+        my $ip_esc   = html_escape($ip_raw);
         my $ev_drv   = html_escape(uc($ev->{driver} || $st->{eff_driver} || 'csf'));
+        my $cc       = $ev->{country_code} || ($geo_map->{$ip_raw} ? $geo_map->{$ip_raw}{cc}      : '');
+        my $cname    = $ev->{country}      || ($geo_map->{$ip_raw} ? $geo_map->{$ip_raw}{country} : '');
+        my $geo_chip = _country_badge($cc, $cname);
         my $iso      = $ev->{iso_time} // '';
         my $short_ts = $iso;
         $short_ts =~ s/\A\d{4}-//;
@@ -1134,7 +1221,8 @@ sub _render_activity_tab {
         $out .= '<tr>';
         $out .= '<td class="tg-mono tg-nowrap tg-dim" title="' . html_escape($iso) . '">' . html_escape($short_ts) . '</td>';
         $out .= '<td class="tg-nowrap"><div class="tg-mono"><strong>' . $ip_esc . '</strong></div>'
-              . '<div style="margin-top:3px"><span class="tg-chip">' . $ev_drv . '</span></div></td>';
+              . '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;align-items:center"><span class="tg-chip">' . $ev_drv . '</span>'
+              . ($geo_chip ne '' ? $geo_chip : '') . '</div></td>';
         $out .= '<td class="tg-break" title="' . $ua_esc . '">'
               . '<div class="tg-mono"><strong>' . html_escape($ev->{path} // '') . '</strong></div>'
               . '<div class="tg-subline"><span class="tg-mono">' . html_escape($ev->{domain} // '') . '</span>'
@@ -1974,6 +2062,7 @@ sub _styles {
 .tg-badge-info { background: #dbeafe; color: #1e40af; }
 .tg-badge-muted { background: #f1f5f9; color: #475569; }
 .tg-chip { display: inline-block; padding: 2px 7px; border-radius: 5px; background: #f1f5f9; border: 1px solid #e2e8f0; color: #334155; font-size: 11px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.tg-country-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 5px; background: #eef2ff; border: 1px solid #c7d2fe; color: #3730a3; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .tg-rule-chip { display: inline-block; padding: 2px 7px; border-radius: 5px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
 /* Metrics Strip */

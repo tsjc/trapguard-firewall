@@ -1631,15 +1631,23 @@ final class Store
         $server   = strtolower((string)($opts['server'] ?? 'all'));
         $platform = strtolower((string)($opts['platform'] ?? 'all'));
         $category = strtolower((string)($opts['category'] ?? 'all'));
+        $country  = strtoupper((string)($opts['country'] ?? 'ALL'));
         $limit    = (int)($opts['limit'] ?? 250);
 
         $bl = $this->readJsonHash($this->blacklistFile);
+        $geoCache = $this->readJsonHash($this->dataDir . '/geo_cache.json');
         $rows = array_values($bl);
         usort($rows, fn($a, $b) => ((int)($b['last_ts'] ?? 0) <=> (int)($a['last_ts'] ?? 0)) ?: strcmp((string)($a['ip'] ?? ''), (string)($b['ip'] ?? '')));
 
         $out = [];
         foreach ($rows as $r) {
+            $ipKey = (string)($r['ip'] ?? '');
+            if (empty($r['country_code']) && isset($geoCache[$ipKey]['cc'])) {
+                $r['country_code'] = (string)$geoCache[$ipKey]['cc'];
+                $r['country']      = (string)($geoCache[$ipKey]['country'] ?? '');
+            }
             if ($status !== '' && $status !== 'all' && strtolower((string)($r['status'] ?? '')) !== $status) continue;
+            if ($country !== '' && $country !== 'ALL' && strtoupper((string)($r['country_code'] ?? '')) !== $country) continue;
             if ($server !== '' && $server !== 'all') {
                 if (!in_array($server, array_map('strtolower', $r['servers'] ?? []), true)) continue;
             }
@@ -1882,6 +1890,85 @@ final class Store
         ];
         if ($showDomains) $out['last_domain'] = (string)($rec['last_domain'] ?? '');
         return $out;
+    }
+
+    // -----------------------------------------------------------------------
+    // Cached Zero-Dependency IP Country / Region Resolution
+    // -----------------------------------------------------------------------
+    public function resolveCountries(array $ips, int $maxLive = 8): array
+    {
+        $file  = $this->dataDir . '/geo_cache.json';
+        $cache = $this->readJsonHash($file);
+        $now   = time();
+        $ttl   = 30 * 86400;
+        $dirty = false;
+        $live  = 0;
+        $out   = [];
+
+        foreach (array_unique($ips) as $raw) {
+            $ip = self::normalizeIp((string)$raw);
+            if ($ip === null) continue;
+            if (isset($cache[$ip]) && is_array($cache[$ip]) && ($now - (int)($cache[$ip]['ts'] ?? 0)) < $ttl) {
+                if (!empty($cache[$ip]['cc'])) $out[$ip] = $cache[$ip];
+                continue;
+            }
+            if (preg_match('/^(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|::1$|fe80:|fc|fd|2001:db8:)/i', $ip)) {
+                continue;
+            }
+            if ($live >= $maxLive) continue;
+            $live++;
+            $ctx = stream_context_create(['http' => ['timeout' => 1.2, 'ignore_errors' => true, 'user_agent' => 'TrapGuard/2.0']]);
+            $rawJson = @file_get_contents('http://ip-api.com/json/' . rawurlencode($ip) . '?fields=status,countryCode,country,org', false, $ctx);
+            if (is_string($rawJson) && $rawJson !== '') {
+                $j = json_decode($rawJson, true);
+                if (is_array($j) && ($j['status'] ?? '') === 'success' && preg_match('/^[A-Z]{2}$/i', (string)($j['countryCode'] ?? ''))) {
+                    $cache[$ip] = [
+                        'cc'      => strtoupper((string)$j['countryCode']),
+                        'country' => (string)($j['country'] ?? ''),
+                        'org'     => (string)($j['org'] ?? ''),
+                        'ts'      => $now,
+                    ];
+                    $out[$ip] = $cache[$ip];
+                    $dirty = true;
+                }
+            }
+        }
+
+        if ($dirty) {
+            if (count($cache) > 50000) {
+                uasort($cache, fn($a, $b) => ((int)($b['ts'] ?? 0)) <=> ((int)($a['ts'] ?? 0)));
+                $cache = array_slice($cache, 0, 40000, true);
+            }
+            @$this->writeJsonHash($file, $cache, 0640);
+        }
+        return $out;
+    }
+
+    public function countryBreakdown(): array
+    {
+        $bl  = $this->readJsonHash($this->blacklistFile);
+        $geo = $this->readJsonHash($this->dataDir . '/geo_cache.json');
+        $counts = []; $names = [];
+        foreach ($bl as $ip => $r) {
+            if (($r['status'] ?? '') !== 'blocked') continue;
+            $cc = strtoupper((string)($r['country_code'] ?? $geo[$ip]['cc'] ?? ''));
+            if ($cc === '') continue;
+            $counts[$cc] = ($counts[$cc] ?? 0) + 1;
+            $names[$cc]  = (string)($r['country'] ?? $geo[$ip]['country'] ?? $cc);
+        }
+        arsort($counts);
+        $out = [];
+        foreach ($counts as $cc => $cnt) {
+            $out[] = ['cc' => $cc, 'country' => $names[$cc], 'count' => $cnt];
+        }
+        return $out;
+    }
+
+    public static function countryFlagHtml(?string $cc): string
+    {
+        if ($cc === null || !preg_match('/^([A-Z]{2})$/i', $cc, $m)) return '';
+        $u = strtoupper($m[1]);
+        return sprintf('&#x%X;&#x%X;', 0x1F1E6 + ord($u[0]) - 65, 0x1F1E6 + ord($u[1]) - 65);
     }
 
     // -----------------------------------------------------------------------

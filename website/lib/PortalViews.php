@@ -436,16 +436,20 @@ HTML;
         if (!$rows) {
             $h .= '<div class="tp-empty"><div class="tp-empty-title">No blacklisted IPs match this filter yet</div><div class="tp-empty-sub">When connected TrapGuard servers block attackers, they appear here in real time.</div></div>';
         } else {
-            $h .= '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>IP Address</th><th>Risk &amp; Hits</th><th>What They Were Trying To Do</th><th>Platforms Targeted</th><th>Last Seen (UTC)</th><th style="text-align:right">Dossier</th></tr></thead><tbody>';
+            $geoMap = $store->resolveCountries(array_map(fn($r) => (string)$r['ip'], $rows), 6);
+            $h .= '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>IP Address &amp; Region</th><th>Risk &amp; Hits</th><th>What They Were Trying To Do</th><th>Platforms Targeted</th><th>Last Seen (UTC)</th><th style="text-align:right">Dossier</th></tr></thead><tbody>';
             foreach ($rows as $r) {
                 $ipu = '/ip/' . rawurlencode($r['ip']);
                 $cls0 = Store::classifyAttack($r['last_reason'], $r['last_path'], '');
                 $catsH = implode(' ', array_map(fn($c) => self::sevBadge($cls0['severity'], $c), array_slice($r['categories'], 0, 2)));
                 $pathsH = implode(' &middot; ', array_map(fn($p) => '<code>' . self::esc($p) . '</code>', array_slice($r['paths'], 0, 3)));
                 $platsH = implode(' ', array_map(fn($p) => '<span class="tp-chip">' . self::esc($p) . '</span>', $r['platforms']));
+                $cc = strtoupper((string)($geoMap[$r['ip']]['cc'] ?? ''));
+                $cn = (string)($geoMap[$r['ip']]['country'] ?? '');
+                $geoB = $cc !== '' ? '<div style="margin-top:4px"><span class="tp-country-tag">' . Store::countryFlagHtml($cc) . ' ' . self::esc($cc . ($cn ? ' · ' . $cn : '')) . '</span></div>' : '';
 
                 $h .= '<tr>'
-                    . '<td class="tp-nowrap"><a class="tp-ip-link" href="' . $ipu . '">' . self::esc($r['ip']) . '</a><div class="tp-sub">First: ' . self::esc(self::shortTs($r['first_seen'])) . '</div></td>'
+                    . '<td class="tp-nowrap"><a class="tp-ip-link" href="' . $ipu . '">' . self::esc($r['ip']) . '</a>' . $geoB . '<div class="tp-sub">First: ' . self::esc(self::shortTs($r['first_seen'])) . '</div></td>'
                     . '<td class="tp-nowrap">' . self::riskBadge((int)$r['risk_score']) . '<div class="tp-sub"><strong>' . (int)$r['hit_count'] . '</strong> incident(s)</div></td>'
                     . '<td class="tp-break"><div class="tp-chips" style="margin-bottom:5px">' . $catsH . '</div><div class="tp-sub">' . $pathsH . '</div></td>'
                     . '<td><div class="tp-chips">' . $platsH . '</div></td>'
@@ -928,6 +932,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monos
 .tp-bar-fill { height: 100%; background: linear-gradient(90deg, #e11d48, #f43f5e); border-radius: 999px; }
 .tp-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .tp-chip { display: inline-block; padding: 3px 8px; border-radius: 6px; background: #f1f5f9; border: 1px solid #e2e8f0; color: #334155; font-size: 11.5px; font-weight: 600; }
+.tp-country-tag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; background: #eef2ff; border: 1px solid #c7d2fe; color: #3730a3; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .tp-plat-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 7px; background: #f8fafc; border: 1px solid #cbd5e1; color: #0f172a; font-size: 12.5px; font-weight: 600; text-decoration: none; }
 .tp-plat-chip:hover { border-color: #2563eb; background: #eff6ff; }
 .tp-plat-chip span { background: #e2e8f0; color: #334155; padding: 1px 6px; border-radius: 999px; font-size: 11px; }

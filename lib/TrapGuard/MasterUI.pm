@@ -170,6 +170,7 @@ sub handle_request {
         hostname          => $hostname || 'master',
         stats             => $stats,
         days              => $days,
+        store_data_dir    => $store->{data_dir},
         nodes             => $nodes,
         tokens            => $tokens,
         minted_token      => $minted_token,
@@ -381,9 +382,11 @@ sub _render_blacklist_tab {
         return $out;
     }
 
+    my $geo_map = TrapGuard::UI::resolve_ip_countries($st->{store_data_dir}, [ map { $_->{ip} } @{$rows} ]);
+
     $out .= '<div class="tg-table-wrap"><table class="tg-table">';
     $out .= '<thead><tr>'
-          . '<th>IP Address</th><th>Status &amp; Hits</th><th>Why Blocked (Reasons &amp; Last Path)</th>'
+          . '<th>IP Address &amp; Region</th><th>Status &amp; Hits</th><th>Why Blocked (Reasons &amp; Last Path)</th>'
           . '<th>Servers Hit</th><th>Last Seen (UTC)</th><th style="text-align:right">Actions</th>'
           . '</tr></thead><tbody>';
 
@@ -394,12 +397,17 @@ sub _render_blacklist_tab {
             ? '<span class="tg-badge tg-badge-danger">BLACKLISTED</span>'
             : '<span class="tg-badge tg-badge-ok">' . _esc(uc($r->{status} // 'unbanned')) . '</span>';
 
+        my $cc       = $r->{country_code} || ($geo_map->{$r->{ip}} ? $geo_map->{$r->{ip}}{cc}      : '');
+        my $cname    = $r->{country}      || ($geo_map->{$r->{ip}} ? $geo_map->{$r->{ip}}{country} : '');
+        my $geo_chip = TrapGuard::UI::_country_badge($cc, $cname);
+
         my $reasons_html = join(' ', map { '<span class="tg-rule-chip">' . _esc($_) . '</span>' } @{$r->{reasons} || [$r->{last_reason} // '-']});
         my $servers_html = join(' ', map { '<span class="tg-chip">' . _esc($_) . '</span>' } @{$r->{servers} || []});
         my $lookup_href  = _href($st, tab => 'lookup', ip => $r->{ip});
 
         $out .= '<tr>';
         $out .= '<td class="tg-nowrap"><a class="tg-ip-link tg-mono" href="' . $lookup_href . '"><strong>' . $ip_esc . '</strong></a>'
+              . ($geo_chip ne '' ? '<div style="margin-top:3px">' . $geo_chip . '</div>' : '')
               . '<div class="tg-subline">First: ' . _esc(_short_ts($r->{first_seen})) . '</div></td>';
         $out .= '<td class="tg-nowrap">' . $st_b . '<div class="tg-subline"><strong>' . int($r->{hit_count} || 0) . '</strong> hit(s) · ' . _esc(uc($r->{last_driver} // '-')) . '</div></td>';
         $out .= '<td class="tg-break"><div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:3px">' . $reasons_html . '</div>'

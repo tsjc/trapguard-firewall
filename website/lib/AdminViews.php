@@ -361,9 +361,12 @@ HTML;
                 }
             }
         } else {
-            $search = (string)($q['search'] ?? '');
-            $stFlt  = (string)($q['status'] ?? 'all');
-            $rows   = $store->queryBlacklist(['search' => $search, 'status' => $stFlt, 'limit' => 250]);
+            $search   = (string)($q['search'] ?? '');
+            $stFlt    = (string)($q['status'] ?? 'all');
+            $ccFlt    = strtoupper((string)($q['country'] ?? 'ALL'));
+            $rows     = $store->queryBlacklist(['search' => $search, 'status' => $stFlt, 'country' => $ccFlt, 'limit' => 250]);
+            $geoMap   = $store->resolveCountries(array_map(fn($r) => (string)$r['ip'], $rows), 8);
+            $ccList   = $store->countryBreakdown();
             $h .= '<div class="tp-grid-2 tp-mb">'
                 . '<div class="tp-card"><div class="tp-kicker">Filter Master Blacklist (' . (int)($stats['pending_ips'] ?? 0) . ' pending quorum)</div>'
                 . '<form method="get" action="/admin" class="tp-filter-row" style="margin:0"><input type="hidden" name="tab" value="blacklist">'
@@ -373,7 +376,13 @@ HTML;
                 . '<option value="blocked"'  . ($stFlt === 'blocked' ? ' selected' : '') . '>Published Blacklist</option>'
                 . '<option value="pending"'  . ($stFlt === 'pending' ? ' selected' : '') . '>Pending Quorum</option>'
                 . '<option value="unbanned"' . ($stFlt === 'unbanned' ? ' selected' : '') . '>Unbanned</option>'
-                . '</select><button type="submit" class="tp-btn tp-btn-primary">Filter</button></form></div>'
+                . '</select>'
+                . '<select name="country" class="tp-select"><option value="ALL">All Regions</option>';
+            foreach ($ccList as $cb) {
+                $sel = $ccFlt === $cb['cc'] ? ' selected' : '';
+                $h .= '<option value="' . PortalViews::esc($cb['cc']) . '"' . $sel . '>' . PortalViews::esc($cb['cc'] . ' — ' . $cb['country'] . ' (' . $cb['count'] . ')') . '</option>';
+            }
+            $h .= '</select><button type="submit" class="tp-btn tp-btn-primary">Filter</button></form></div>'
                 . '<div class="tp-card"><div class="tp-kicker">Add IP to Master Blacklist</div>'
                 . '<form method="post" action="/admin" class="tp-filter-row" style="margin:0"><input type="hidden" name="csrf_token" value="' . $csrf . '">'
                 . '<input type="hidden" name="tab" value="blacklist"><input type="hidden" name="action" value="master_ban">'
@@ -383,14 +392,20 @@ HTML;
 
             $h .= '<div class="tp-card"><div class="tp-card-head" style="margin-bottom:10px"><div><h2 style="margin:0">Live Master Blacklist (' . count($rows) . ' Shown)</h2></div>'
                 . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgRefreshNow(this)">' . $refSvg . 'Refresh</button></div>'
-                . '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>IP Address</th><th>Status &amp; Hits</th><th>Reasons &amp; Last Path</th><th>Servers</th><th style="text-align:right">Actions</th></tr></thead><tbody>';
+                . '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>IP Address &amp; Region</th><th>Status &amp; Hits</th><th>Reasons &amp; Last Path</th><th>Servers</th><th style="text-align:right">Actions</th></tr></thead><tbody>';
             foreach ($rows as $r) {
                 $st   = (string)($r['status'] ?? 'blocked');
-                $ipE  = PortalViews::esc((string)$r['ip']);
+                $ipS  = (string)$r['ip'];
+                $ipE  = PortalViews::esc($ipS);
+                $cc   = strtoupper((string)($r['country_code'] ?? $geoMap[$ipS]['cc'] ?? ''));
+                $cn   = (string)($r['country'] ?? $geoMap[$ipS]['country'] ?? '');
+                $geoB = $cc !== ''
+                    ? '<div style="margin-top:4px"><span class="tp-country-tag" title="' . PortalViews::esc($cn ?: $cc) . '">' . Store::countryFlagHtml($cc) . ' ' . PortalViews::esc($cc . ($cn ? ' · ' . $cn : '')) . '</span></div>'
+                    : '';
                 $stBadge = $st === 'blocked'
                     ? '<span class="tp-status-bl">BLACKLISTED</span>'
                     : ($st === 'pending' ? '<span class="tp-cat tp-cat-high">PENDING QUORUM</span>' : '<span class="tp-status-ok">UNBANNED</span>');
-                $h .= '<tr><td class="tp-nowrap"><a class="tp-ip-link" href="/admin?tab=lookup&amp;ip=' . rawurlencode((string)$r['ip']) . '">' . $ipE . '</a><div class="tp-sub">' . PortalViews::esc(PortalViews::shortTs((string)($r['last_seen'] ?? ''))) . '</div></td>'
+                $h .= '<tr><td class="tp-nowrap"><a class="tp-ip-link" href="/admin?tab=lookup&amp;ip=' . rawurlencode($ipS) . '">' . $ipE . '</a>' . $geoB . '<div class="tp-sub">' . PortalViews::esc(PortalViews::shortTs((string)($r['last_seen'] ?? ''))) . '</div></td>'
                     . '<td class="tp-nowrap">' . $stBadge . '<div class="tp-sub">' . (int)($r['hit_count'] ?? 0) . ' hits</div></td>'
                     . '<td class="tp-break"><div class="tp-chips">' . implode('', array_map(fn($x) => '<span class="tp-rule">' . PortalViews::esc((string)$x) . '</span>', $r['reasons'] ?? [])) . '</div><div class="tp-sub tp-mono">' . PortalViews::esc((string)($r['last_path'] ?? '')) . ' on ' . PortalViews::esc((string)($r['last_domain'] ?? '')) . '</div></td>'
                     . '<td><div class="tp-chips">' . implode('', array_map(fn($x) => '<span class="tp-chip">' . PortalViews::esc((string)$x) . '</span>', $r['servers'] ?? [])) . '</div></td>'
