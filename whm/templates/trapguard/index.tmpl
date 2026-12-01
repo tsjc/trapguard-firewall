@@ -1,0 +1,22 @@
+[%
+USE Whostmgr;
+USE JSON;
+
+IF locale.get_html_dir_attr() == 'rtl';
+    SET rtl_bootstrap = Whostmgr.find_file_url('/3rdparty/bootstrap-rtl/optimized/dist/css/bootstrap-rtl.min.css');
+END;
+
+SET styleSheets = [];
+IF rtl_bootstrap;
+    styleSheets.push(rtl_bootstrap);
+END;
+
+WRAPPER 'master_templates/master.tmpl'
+    header = "TrapGuard CSF Blocker"
+    stylesheets = styleSheets
+    theme = 'bootstrap';
+-%]
+
+[% trapguard_body %]
+
+[% END %]

@@ -1,0 +1,309 @@
+package TrapGuard::LogWatcher;
+
+use strict;
+use warnings;
+use File::Spec ();
+use Fcntl qw(SEEK_SET SEEK_END);
+
+my $MAX_PARTIAL_LINE     = 65536;
+my $READ_CHUNK_SIZE      = 65536;
+my $MAX_BYTES_PER_TICK   = 2 * 1024 * 1024;    # 2 MiB per file per poll tick prevents starvation
+
+sub new {
+    my ($class, %opts) = @_;
+    return bless {
+        watch_dirs      => $opts{watch_dirs}      || [],
+        watch_files     => $opts{watch_files}     || [],
+        max_open_files  => $opts{max_open_files}  || 4096,
+        logger          => $opts{logger}          || sub { },
+        _watched        => {},   # key: "$dev:$ino" => { fh, path, dev, ino, offset, buf }
+        _path_to_key    => {},   # key: $path => "$dev:$ino"
+        _initialized    => 0,
+        _warned_limit   => 0,
+    }, $class;
+}
+
+sub watched_count {
+    my ($self) = @_;
+    return scalar keys %{$self->{_watched}};
+}
+
+sub watched_paths {
+    my ($self) = @_;
+    return [ sort map { $_->{path} } values %{$self->{_watched}} ];
+}
+
+sub should_skip_filename {
+    my ($name) = @_;
+    return 1 if !defined $name || $name eq '' || substr($name, 0, 1) eq '.';
+
+    # Skip non-HTTP cPanel/Plesk/DirectAdmin/OLS/Apache/Nginx logs and rotated/compressed archives
+    return 1 if $name =~ /(?:^|[-_.])(?:error|errors|stderr|err)(?:[-_.]|$)/i;
+    return 1 if $name =~ /(?:-bytes_log|\.bytes\z|-ftp_log\b|\Aftpxferlog|\Asuphp_log|\Amodsec|\Aaudit[_.]log|\Alsrestart|\Aphp[-_.]?fpm|\Arewrite[_.]log|\Adebug[_.]log|\Amail|\Aexim|\Acron)/i;
+    return 1 if $name =~ /\.(?:gz|bz2|xz|zst|zip|tar|tgz|bkup|bak|old|offset|tmp|pid|lock|sock|conf|xml|html|php|pl|sh|key|crt|pem)\z/i;
+    # Allow JSON HTTP access logs (e.g. access.json, caddy-access.json, traefik.json), skip config/state JSON
+    if ($name =~ /\.json\z/i) {
+        return 0 if $name =~ /(?:access|http|proxy|vhost|caddy|traefik|nginx)/i;
+        return 1;
+    }
+    return 1 if $name =~ /\.\d+\z/;
+    return 1 if $name =~ /-\d{8}(?:\.\d+)?\z/;
+
+    return 0;
+}
+
+sub _expand_watch_entries {
+    my ($list) = @_;
+    my @out;
+    for my $item (@{$list || []}) {
+        next unless defined $item && $item ne '';
+        if ($item =~ /[*?\[]/) {
+            push @out, glob($item);
+        }
+        else {
+            push @out, $item;
+        }
+    }
+    return @out;
+}
+
+sub discover {
+    my ($self, %opts) = @_;
+    my $seek_eof = exists $opts{seek_eof} ? $opts{seek_eof} : !$self->{_initialized};
+    my $callback = $opts{callback};
+    my $prune    = $opts{prune} ? 1 : 0;
+
+    my @candidates;
+    my %seen_paths;
+
+    for my $f (_expand_watch_entries($self->{watch_files})) {
+        next unless defined $f && $f ne '' && -f $f && -r $f;
+        next if $seen_paths{$f}++;
+        push @candidates, $f;
+    }
+
+    for my $dir (_expand_watch_entries($self->{watch_dirs})) {
+        next unless defined $dir && $dir ne '' && -d $dir;
+        $self->_scan_dir($dir, 0, \@candidates, \%seen_paths, {});
+    }
+
+    # Check existing watched files for removal or rotation (draining remaining lines!)
+    $self->check_rotations($callback);
+
+    # When watch_dirs/watch_files changed (e.g. SIGHUP reload), close files no longer configured
+    if ($prune) {
+        my %wanted_keys;
+        for my $path (@candidates) {
+            my @st = stat($path);
+            $wanted_keys{"$st[0]:$st[1]"} = 1 if @st;
+        }
+        for my $key (keys %{$self->{_watched}}) {
+            if (!$wanted_keys{$key}) {
+                $self->_drain_entry($self->{_watched}{$key}, $callback) if $callback;
+                $self->_close_key($key);
+            }
+        }
+    }
+
+    my $added = 0;
+    for my $path (@candidates) {
+        my @st = stat($path);
+        next unless @st;
+        next unless -f _;
+
+        my $key = "$st[0]:$st[1]";
+        next if exists $self->{_watched}{$key};
+
+        if (scalar(keys %{$self->{_watched}}) >= $self->{max_open_files}) {
+            if (!$self->{_warned_limit}++) {
+                $self->{logger}->('warn', "Reached max_open_files limit ($self->{max_open_files}); some log files are not watched");
+            }
+            last;
+        }
+
+        if ($self->_open_file($path, $key, $st[0], $st[1], $seek_eof)) {
+            $added++;
+        }
+    }
+
+    $self->{_initialized} = 1;
+    return $added;
+}
+
+sub _scan_dir {
+    my ($self, $dir, $depth, $candidates, $seen_paths, $top_basenames) = @_;
+    return if $depth > 2;
+    $top_basenames ||= {};
+
+    opendir my $dh, $dir or return;
+    my @entries = sort readdir($dh);
+    closedir $dh;
+
+    # Breadth-first order: add files at the current depth BEFORE recursing into
+    # subdirectories so top-level cPanel domlogs take precedence over per-user
+    # hardlinks in /etc/apache2/logs/domlogs/<user>/.
+    my @subdirs;
+    for my $entry (@entries) {
+        next if $entry eq '.' || $entry eq '..';
+        next if substr($entry, 0, 1) eq '.';
+
+        my $full = File::Spec->catfile($dir, $entry);
+        if (-d $full && !-l $full) {
+            push @subdirs, $full;
+            next;
+        }
+
+        next if should_skip_filename($entry);
+        next unless -f $full && -r $full;
+        # Skip per-user subdir mirrors/hardlinks when the top-level domlog exists
+        next if $depth > 0 && $top_basenames->{$entry};
+        $top_basenames->{$entry} = 1 if $depth == 0;
+        next if $seen_paths->{$full}++;
+        push @{$candidates}, $full;
+    }
+
+    for my $sub (@subdirs) {
+        $self->_scan_dir($sub, $depth + 1, $candidates, $seen_paths, $top_basenames);
+    }
+}
+
+sub _open_file {
+    my ($self, $path, $key, $dev, $ino, $seek_eof) = @_;
+    open my $fh, '<', $path or do {
+        $self->{logger}->('warn', "Cannot open log file $path: $!");
+        return 0;
+    };
+    binmode($fh);
+
+    my $offset = 0;
+    if ($seek_eof) {
+        if (seek($fh, 0, SEEK_END)) {
+            $offset = tell($fh);
+            $offset = 0 if $offset < 0;
+        }
+    }
+
+    $self->{_watched}{$key} = {
+        fh     => $fh,
+        path   => $path,
+        dev    => $dev,
+        ino    => $ino,
+        offset => $offset,
+        buf    => '',
+    };
+    $self->{_path_to_key}{$path} = $key;
+    return 1;
+}
+
+sub check_rotations {
+    my ($self, $callback) = @_;
+
+    my @keys = keys %{$self->{_watched}};
+    for my $key (@keys) {
+        my $entry = $self->{_watched}{$key};
+        next unless $entry;
+
+        my $path = $entry->{path};
+        my @st = stat($path);
+
+        if (!@st) {
+            # File was deleted or moved away; drain remaining data from open handle then close
+            $self->_drain_entry($entry, $callback) if $callback;
+            $self->_close_key($key);
+            next;
+        }
+
+        my $new_key = "$st[0]:$st[1]";
+        if ($new_key ne $key) {
+            # File was rotated (replaced with a new inode at the same path)
+            $self->_drain_entry($entry, $callback) if $callback;
+            $self->_close_key($key);
+
+            # Open the newly created replacement file from offset 0
+            if (!exists $self->{_watched}{$new_key}) {
+                $self->_open_file($path, $new_key, $st[0], $st[1], 0);
+            }
+        }
+    }
+}
+
+sub poll {
+    my ($self, $callback) = @_;
+    my $lines_read = 0;
+
+    for my $key (keys %{$self->{_watched}}) {
+        my $entry = $self->{_watched}{$key};
+        next unless $entry;
+        $lines_read += $self->_drain_entry($entry, $callback);
+    }
+
+    return $lines_read;
+}
+
+sub _drain_entry {
+    my ($self, $entry, $callback) = @_;
+    my $fh = $entry->{fh};
+    return 0 unless defined $fh;
+
+    my @fst = stat($fh);
+    return 0 unless @fst;
+    my $cur_size = $fst[7];
+
+    # Detect copytruncate / file truncation
+    if ($cur_size < $entry->{offset}) {
+        seek($fh, 0, SEEK_SET);
+        $entry->{offset} = 0;
+        $entry->{buf}    = '';
+    }
+
+    return 0 if $cur_size == $entry->{offset};
+
+    # Ensure we are positioned at our tracked offset (clears Perl EOF flag)
+    seek($fh, $entry->{offset}, SEEK_SET);
+
+    my $count = 0;
+    my $bytes_this_tick = 0;
+    while ($bytes_this_tick < $MAX_BYTES_PER_TICK) {
+        my $chunk = '';
+        my $n = sysread($fh, $chunk, $READ_CHUNK_SIZE);
+        last if !defined $n || $n == 0;
+
+        $entry->{offset} += $n;
+        $bytes_this_tick += $n;
+        $entry->{buf}    .= $chunk;
+
+        while ((my $nl = index($entry->{buf}, "\n")) >= 0) {
+            my $line = substr($entry->{buf}, 0, $nl + 1, '');
+            $count++;
+            $callback->($line, $entry->{path}) if $callback;
+        }
+
+        # Guard against pathological multi-megabyte lines without newlines
+        if (length($entry->{buf}) > $MAX_PARTIAL_LINE) {
+            $entry->{buf} = '';
+        }
+    }
+
+    return $count;
+}
+
+sub _close_key {
+    my ($self, $key) = @_;
+    my $entry = delete $self->{_watched}{$key};
+    return unless $entry;
+    delete $self->{_path_to_key}{$entry->{path}}
+        if defined $entry->{path}
+        && defined $self->{_path_to_key}{$entry->{path}}
+        && $self->{_path_to_key}{$entry->{path}} eq $key;
+    close($entry->{fh}) if defined $entry->{fh};
+}
+
+sub close_all {
+    my ($self) = @_;
+    for my $key (keys %{$self->{_watched}}) {
+        $self->_close_key($key);
+    }
+    return 1;
+}
+
+1;

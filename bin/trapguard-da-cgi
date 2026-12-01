@@ -1,0 +1,41 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use FindBin qw($RealBin);
+use lib '/usr/local/trapguard/lib', "$RealBin/../lib";
+
+use TrapGuard::UI ();
+
+# DirectAdmin Admin Plugin CGI Runner
+# DirectAdmin passes GET parameters in $ENV{QUERY_STRING}, POST bodies in
+# $ENV{POST} (not STDIN), and admin context in $ENV{USERNAME} / $ENV{SESSION_ID}.
+# DirectAdmin wraps stdout of admin/index.html directly inside its Evolution /
+# Enhanced skin (no HTTP headers should be emitted).
+
+my $has_post = (defined $ENV{POST} && $ENV{POST} ne '') ? 1 : 0;
+my $method   = uc($ENV{REQUEST_METHOD} || ($has_post ? 'POST' : 'GET'));
+my $body     = $has_post ? $ENV{POST} : '';
+my $qs       = $ENV{QUERY_STRING} // '';
+my $user     = $ENV{USERNAME}     || 'admin';
+my $sess     = $ENV{SESSION_ID}   || 'da-session';
+
+my $ok = eval {
+    my $state = TrapGuard::UI::handle_request(
+        mode         => 'directadmin',
+        base_url     => '/CMD_PLUGINS_ADMIN/trapguard/index.html',
+        method       => $method,
+        query_string => $qs,
+        body         => $body,
+        session_key  => "da:$user:$sess",
+    );
+    print TrapGuard::UI::render_body($state);
+    1;
+};
+
+if (!$ok) {
+    my $err = TrapGuard::UI::html_escape($@ || 'Unknown TrapGuard error');
+    print "<div style='max-width:760px;margin:20px auto;padding:18px;border:1px solid #fca5a5;border-radius:10px;background:#fef2f2;color:#7f1d1d;font-family:sans-serif'>"
+        . "<h3 style='margin-top:0'>TrapGuard Error</h3>"
+        . "<pre style='background:#0f172a;color:#f8fafc;padding:12px;border-radius:6px;white-space:pre-wrap'>$err</pre>"
+        . "<p>Run <code>trapguard-ctl doctor</code> over SSH to inspect.</p></div>\n";
+}

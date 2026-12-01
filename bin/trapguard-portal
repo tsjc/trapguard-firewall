@@ -1,0 +1,508 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+$| = 1;
+use FindBin qw($RealBin);
+use lib "$RealBin/../lib", '/usr/local/trapguard/lib';
+use Getopt::Long qw(GetOptions);
+use IO::Socket::INET;
+use POSIX qw(WNOHANG strftime);
+use JSON::PP ();
+use Digest::SHA qw(sha256_hex);
+
+use TrapGuard::Config ();
+use TrapGuard::UI ();
+use TrapGuard::MasterStore ();
+use TrapGuard::PortalUI ();
+
+# TrapGuard Public Threat-Intelligence & Blocklist Website (bin/trapguard-portal)
+#
+# Read-only public website backed directly by MasterStore (/var/lib/trapguard-master).
+# Publishes live blocklists (.txt, .json, nginx.conf, apache.conf), daily attack
+# archives, and individual cross-platform IP threat dossiers (/ip/<IP>) with
+# privacy-safe marker redaction and zero write endpoints.
+
+my $opt_data_dir     = $ENV{TRAPGUARD_MASTER_DATA_DIR} || '/var/lib/trapguard-master';
+my $opt_host         = $ENV{TRAPGUARD_PORTAL_HOST}     || '0.0.0.0';
+my $opt_port         = $ENV{TRAPGUARD_PORTAL_PORT}     || 8080;
+my $opt_site_name    = $ENV{TRAPGUARD_PORTAL_NAME}     || 'TrapGuard Threat Intel';
+my $opt_pub_url      = $ENV{TRAPGUARD_PORTAL_URL}      || '';
+my $opt_show_domains = 0;
+my $opt_help         = 0;
+
+GetOptions(
+    'data-dir=s'    => \$opt_data_dir,
+    'host=s'        => \$opt_host,
+    'port=i'        => \$opt_port,
+    'site-name=s'   => \$opt_site_name,
+    'public-url=s'  => \$opt_pub_url,
+    'show-domains'  => \$opt_show_domains,
+    'help|h'        => \$opt_help,
+) or die "Usage: $0 [--host 0.0.0.0] [--port 8080] [--data-dir DIR] [--site-name NAME] [--public-url URL] [--show-domains]\n";
+
+if ($opt_help) {
+    print <<'USAGE';
+TrapGuard Public Threat-Intelligence & Blocklist Website
+
+Routes:
+  GET /                       Live Blocklist & Threat Breakdown
+  GET /ip/<IP>                Individual IP Threat Dossier & Cross-Platform Timeline
+  GET /lookup?ip=<IP>         IP Lookup Page
+  GET /daily                  Daily Attack Archives (latest day)
+  GET /daily/<YYYY-MM-DD>     Specific UTC Day Attack Archive
+  GET /feeds                  Blocklist Feeds & Integration Guide
+  GET /feeds/blocklist.txt    Plaintext active blocklist (CSF csf.blocklists ready)
+  GET /feeds/blocklist.json   Structured JSON blocklist with risk scores
+  GET /feeds/nginx.conf       NGINX deny include file
+  GET /feeds/apache.conf      Apache 2.4 Require not ip include file
+  GET /api/lookup?ip=<IP>     Public JSON IP lookup API (CORS enabled)
+  GET /healthz                Health check
+USAGE
+    exit 0;
+}
+
+$opt_port = int($opt_port);
+die "Invalid port: $opt_port\n" if $opt_port < 1 || $opt_port > 65535;
+
+my $store      = TrapGuard::MasterStore->new(data_dir => $opt_data_dir);
+my $public_url = $opt_pub_url || ("http://" . ($opt_host eq '0.0.0.0' ? 'blocklist.yourdomain.com' : $opt_host) . ":$opt_port");
+
+my $MAX_WORKERS  = 32;
+my %ACTIVE_WORKERS;
+my $KEEP_RUNNING = 1;
+
+$SIG{CHLD} = sub { while ((my $p = waitpid(-1, WNOHANG)) > 0) { delete $ACTIVE_WORKERS{$p}; } };
+$SIG{TERM} = sub { $KEEP_RUNNING = 0; };
+$SIG{INT}  = sub { $KEEP_RUNNING = 0; };
+$SIG{PIPE} = 'IGNORE';
+
+my $listener = IO::Socket::INET->new(
+    Listen    => 128,
+    LocalAddr => $opt_host,
+    LocalPort => $opt_port,
+    Proto     => 'tcp',
+    ReuseAddr => 1,
+) or die "Cannot bind portal on $opt_host:$opt_port: $!\n";
+
+$0 = 'trapguard-portal';
+print "TrapGuard Public Blocklist Portal listening on http://$opt_host:$opt_port\n";
+print "Reading MasterStore: $opt_data_dir\n";
+
+while ($KEEP_RUNNING) {
+    my $client = $listener->accept or next;
+    while ((my $done = waitpid(-1, WNOHANG)) > 0) { delete $ACTIVE_WORKERS{$done}; }
+
+    if (scalar(keys %ACTIVE_WORKERS) >= $MAX_WORKERS) {
+        my $busy = "Busy; retry shortly.\n";
+        eval { print {$client} "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nRetry-After: 2\r\nConnection: close\r\nContent-Length: " . length($busy) . "\r\n\r\n$busy"; close $client; };
+        next;
+    }
+
+    my $child = fork();
+    if (!defined $child) { close $client; next; }
+    if ($child == 0) {
+        $SIG{CHLD} = 'DEFAULT';
+        $SIG{TERM} = 'DEFAULT';
+        $SIG{INT}  = 'DEFAULT';
+        close $listener;
+        eval {
+            local $SIG{ALRM} = sub { die "TIMEOUT\n" };
+            alarm(12);
+            serve_client($client);
+            alarm(0);
+            1;
+        };
+        alarm(0);
+        eval { close $client; };
+        exit 0;
+    }
+    $ACTIVE_WORKERS{$child} = time();
+    close $client;
+}
+
+close $listener;
+kill('TERM', keys %ACTIVE_WORKERS) if %ACTIVE_WORKERS;
+exit 0;
+
+sub serve_client {
+    my ($client) = @_;
+    binmode($client);
+    $client->timeout(10);
+
+    my $raw = '';
+    while (length($raw) < 16384) {
+        my $b;
+        my $n = read($client, $b, 1);
+        last unless $n;
+        $raw .= $b;
+        last if $raw =~ /\r?\n\r?\n\z/;
+    }
+    return unless $raw =~ /\A(\S+)\s+(\S+)/;
+    my ($method, $uri) = (uc($1), $2);
+
+    # Read POST body when Content-Length present (bulk lookup API)
+    my $body = '';
+    if ($raw =~ /\r?\nContent-Length:\s*(\d+)/i) {
+        my $want = int($1);
+        $want = 65536 if $want > 65536;
+        while (length($body) < $want) {
+            my $b;
+            my $n = read($client, $b, $want - length($body));
+            last unless $n;
+            $body .= $b;
+        }
+    }
+
+    my ($path, $query) = split /\?/, $uri, 2;
+    my $qp = TrapGuard::UI::parse_query_string($query // '');
+
+    my %req_headers;
+    while ($raw =~ /^([A-Za-z0-9\-]+):\s*(.*?)\r?$/gm) {
+        $req_headers{lc($1)} = $2;
+    }
+
+    if ($method ne 'GET' && $method ne 'HEAD'
+        && !($method eq 'POST' && $path eq '/api/bulk-lookup')) {
+        respond($client, 405, 'text/plain; charset=utf-8', "Method Not Allowed\n");
+        return;
+    }
+
+    if ($path eq '/healthz') {
+        respond($client, 200, 'text/plain; charset=utf-8', "ok\n");
+        return;
+    }
+
+    # --- Public Machine-Readable Feeds & JSON Lookup API ---
+    if ($path eq '/feeds/rules.txt' || $path eq '/feeds/rules.conf') {
+        my ($txt, $meta) = $store->get_master_rules();
+        respond($client, 200, 'text/plain; charset=utf-8', $txt, [
+            'Access-Control-Allow-Origin: *',
+            'Cache-Control: public, max-age=300',
+            ($meta->{sha256} ? ('ETag: "' . $meta->{sha256} . '"') : ()),
+        ]);
+        return;
+    }
+    if ($path eq '/feeds/rules.json') {
+        my ($txt, $meta) = $store->get_master_rules();
+        my $json = JSON::PP->new->utf8->canonical->pretty->encode({
+            service    => $opt_site_name,
+            sha256     => $meta->{sha256}     // '',
+            rule_count => int($meta->{rule_count} || 0),
+            updated_at => $meta->{updated_at} // '',
+            rules_text => $txt,
+        });
+        respond($client, 200, 'application/json; charset=utf-8', $json, ['Access-Control-Allow-Origin: *', 'Cache-Control: public, max-age=300']);
+        return;
+    }
+    if ($path eq '/feeds/blocklist.txt') {
+        my $ips = $store->export_active_ips();
+        my $txt = "# $opt_site_name — Live Active Exploit Blocklist (" . scalar(@{$ips}) . " IPs)\n"
+                . "# Compatible with CSF /etc/csf/csf.blocklists and ipset\n"
+                . join("\n", @{$ips}) . "\n";
+        respond_cached($client, \%req_headers, 'text/plain; charset=utf-8', $txt, 60);
+        return;
+    }
+    if ($path eq '/feeds/nginx-deny.txt' || $path eq '/feeds/nginx.conf') {
+        my $ips = $store->export_active_ips();
+        my $txt = "# $opt_site_name — NGINX Deny Rules (" . scalar(@{$ips}) . " IPs)\n"
+                . join("\n", map { "deny $_;" } @{$ips}) . "\n";
+        respond_cached($client, \%req_headers, 'text/plain; charset=utf-8', $txt, 60);
+        return;
+    }
+    if ($path eq '/feeds/apache-deny.txt' || $path eq '/feeds/apache.conf') {
+        my $ips = $store->export_active_ips();
+        my @lines = (
+            "# $opt_site_name — Apache 2.4 Blocklist (" . scalar(@{$ips}) . " IPs)",
+            '<RequireAll>',
+            '    Require all granted',
+            (map { "    Require not ip $_" } @{$ips}),
+            '</RequireAll>',
+        );
+        respond_cached($client, \%req_headers, 'text/plain; charset=utf-8', join("\n", @lines) . "\n", 60);
+        return;
+    }
+    if ($path eq '/feeds/blocklist.json') {
+        my $raw_items = $store->query_blacklist(status => 'blocked', limit => 5000);
+        my @pub = map { TrapGuard::MasterStore::public_ip_record($_, show_domains => $opt_show_domains) } @{$raw_items};
+        my $json = JSON::PP->new->utf8->canonical->pretty->encode({
+            service => $opt_site_name,
+            count   => scalar(@pub),
+            items   => \@pub,
+        });
+        respond($client, 200, 'application/json; charset=utf-8', $json, ['Access-Control-Allow-Origin: *', 'Cache-Control: public, max-age=60']);
+        return;
+    }
+    if ($path eq '/feeds/blocklist.csv') {
+        my $rows = $store->query_blacklist(status => 'blocked', limit => 5000);
+        my @lines = ('ip,status,risk_score,hit_count,first_seen,last_seen,categories,last_reason');
+        for my $r (@{$rows}) {
+            my $p = TrapGuard::MasterStore::public_ip_record($r);
+            my @cols = map { my $v = defined $_ ? "$_" : ''; $v =~ s/"/""/g; "\"$v\"" }
+                ($p->{ip}, $p->{status}, $p->{risk_score}, $p->{hit_count}, $p->{first_seen}, $p->{last_seen}, join('|', @{$p->{categories} || []}), $p->{last_reason});
+            push @lines, join(',', @cols);
+        }
+        respond($client, 200, 'text/csv; charset=utf-8', join("\n", @lines) . "\n", ['Access-Control-Allow-Origin: *', 'Cache-Control: public, max-age=60']);
+        return;
+    }
+    if ($path eq '/feeds/nftables.txt') {
+        my $ips = $store->export_active_ips();
+        my @v4 = grep { index($_, ':') < 0 } @{$ips};
+        my @v6 = grep { index($_, ':') >= 0 } @{$ips};
+        my @lines = (
+            "# $opt_site_name — native nftables O(1) hash set (" . scalar(@{$ips}) . ' IPs)',
+            'add table inet trapguard_feed',
+            'add set inet trapguard_feed blocked_v4 { type ipv4_addr; }',
+            'add set inet trapguard_feed blocked_v6 { type ipv6_addr; }',
+            'flush set inet trapguard_feed blocked_v4',
+            'flush set inet trapguard_feed blocked_v6',
+            (@v4 ? ('add element inet trapguard_feed blocked_v4 { ' . join(', ', @v4) . ' }') : ()),
+            (@v6 ? ('add element inet trapguard_feed blocked_v6 { ' . join(', ', @v6) . ' }') : ()),
+        );
+        respond($client, 200, 'text/plain; charset=utf-8', join("\n", @lines) . "\n", ['Access-Control-Allow-Origin: *', 'Cache-Control: public, max-age=60']);
+        return;
+    }
+    if ($path eq '/feeds/ipset.txt') {
+        my @v4 = grep { index($_, ':') < 0 } @{ $store->export_active_ips() };
+        my @lines = (
+            'create trapguard_feed hash:ip family inet hashsize 4096 maxelem 131072 -exist',
+            'flush trapguard_feed',
+            (map { "add trapguard_feed $_ -exist" } @v4),
+        );
+        respond($client, 200, 'text/plain; charset=utf-8', join("\n", @lines) . "\n", ['Access-Control-Allow-Origin: *', 'Cache-Control: public, max-age=60']);
+        return;
+    }
+    if ($path eq '/feeds/cloudflare-waf.txt') {
+        my @ips = @{ $store->export_active_ips() }[0 .. 499];
+        my $expr = @ips ? '(ip.src in {' . join(' ', @ips) . "})" : '# No active IPs yet';
+        respond($client, 200, 'text/plain; charset=utf-8', "# $opt_site_name — Cloudflare WAF custom rule expression (up to 500 newest IPs)\n$expr\n", ['Access-Control-Allow-Origin: *', 'Cache-Control: public, max-age=60']);
+        return;
+    }
+    if ($path eq '/feeds/cidr24.txt') {
+        my $cidrs = $store->export_hostile_cidrs(3);
+        my $txt = "# $opt_site_name — hostile /24 subnets (>= 3 blocked IPs: " . scalar(@{$cidrs}) . " CIDRs)\n"
+                . (@{$cidrs} ? (join("\n", @{$cidrs}) . "\n") : '');
+        respond($client, 200, 'text/plain; charset=utf-8', $txt, ['Access-Control-Allow-Origin: *', 'Cache-Control: public, max-age=120']);
+        return;
+    }
+    if ($path eq '/feeds/recent.xml') {
+        my $rows = $store->query_blacklist(status => 'blocked', limit => 50);
+        my $esc = sub { my $s = defined $_[0] ? "$_[0]" : ''; $s =~ s/&/&amp;/g; $s =~ s/</&lt;/g; $s =~ s/>/&gt;/g; $s =~ s/"/&quot;/g; $s };
+        my @out = ('<?xml version="1.0" encoding="UTF-8"?>', '<rss version="2.0"><channel>',
+            '<title>' . $esc->("$opt_site_name — Live Exploit Blocklist") . '</title>',
+            '<link>' . $esc->("$opt_pub_url/") . '</link>',
+            '<description>Real-time cross-platform web exploit intelligence feed.</description>');
+        for my $r (@{$rows}) {
+            my $p = TrapGuard::MasterStore::public_ip_record($r);
+            my $link = "$opt_pub_url/ip/" . $p->{ip};
+            push @out, '<item><title>' . $esc->($p->{ip} . ' — ' . join(', ', @{$p->{categories} || []})) . '</title>'
+                     . '<link>' . $esc->($link) . '</link>'
+                     . '<description>' . $esc->("Rule: $p->{last_reason} | Path: $p->{last_path}") . '</description></item>';
+        }
+        push @out, '</channel></rss>';
+        respond($client, 200, 'application/rss+xml; charset=utf-8', join("\n", @out) . "\n", ['Cache-Control: public, max-age=120']);
+        return;
+    }
+    if ($path eq '/badge.svg') {
+        my $stats = $store->compute_stats();
+        my (undef, $rmeta) = $store->get_master_rules();
+        my $lbl = int($stats->{active_blacklisted}) . ' IPs · ' . int($rmeta->{rule_count} || 0) . ' rules';
+        my $svg = '<svg xmlns="http://www.w3.org/2000/svg" width="248" height="22" role="img">'
+                . '<rect width="120" height="22" rx="4" fill="#0f172a"/><rect x="116" width="132" height="22" rx="4" fill="#e11d48"/>'
+                . '<text x="60" y="15" text-anchor="middle" fill="#fff" font-family="Verdana,sans-serif" font-size="11" font-weight="700">TrapGuard Live</text>'
+                . '<text x="182" y="15" text-anchor="middle" fill="#fff" font-family="Verdana,sans-serif" font-size="11" font-weight="700">' . $lbl . '</text></svg>';
+        respond($client, 200, 'image/svg+xml; charset=utf-8', $svg, ['Cache-Control: public, max-age=120']);
+        return;
+    }
+    if ($path eq '/robots.txt') {
+        respond($client, 200, 'text/plain; charset=utf-8', "User-agent: *\nAllow: /\nDisallow: /admin\nSitemap: $opt_pub_url/sitemap.xml\n");
+        return;
+    }
+    if ($path eq '/sitemap.xml') {
+        my @u = map { "<url><loc>$opt_pub_url$_</loc></url>" } ('/', '/lookup', '/bulk', '/daily', '/rules', '/feeds', '/appeal', '/status');
+        respond($client, 200, 'application/xml; charset=utf-8', '<?xml version="1.0" encoding="UTF-8"?>' . "\n" . '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' . "\n" . join("\n", @u) . "\n</urlset>\n");
+        return;
+    }
+    if ($path eq '/api/stats') {
+        my $stats = $store->compute_stats();
+        my (undef, $rmeta) = $store->get_master_rules();
+        my $json = JSON::PP->new->utf8->canonical->pretty->encode({
+            service             => $opt_site_name,
+            active_blacklisted  => int($stats->{active_blacklisted}),
+            today_blocks        => int($stats->{today_blocks}),
+            total_hits          => int($stats->{total_hits}),
+            connected_nodes     => int($stats->{connected_nodes}),
+            master_rules_count  => int($rmeta->{rule_count} || 0),
+            master_rules_sha256 => $rmeta->{sha256} // '',
+            utc_time            => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
+        });
+        respond($client, 200, 'application/json; charset=utf-8', $json, ['Access-Control-Allow-Origin: *', 'Cache-Control: public, max-age=60']);
+        return;
+    }
+    if ($path eq '/api/bulk-lookup' && $method eq 'POST') {
+        my $payload = eval { JSON::PP->new->utf8->decode($body) } || {};
+        my $list = ref($payload->{ips}) eq 'ARRAY' ? $payload->{ips} : [];
+        my $res = $store->bulk_lookup($list, 50);
+        my $json = JSON::PP->new->utf8->canonical->pretty->encode({ ok => JSON::PP::true, count => scalar(@{$res}), results => $res });
+        respond($client, 200, 'application/json; charset=utf-8', $json, ['Access-Control-Allow-Origin: *']);
+        return;
+    }
+    if ($path eq '/api/lookup') {
+        my $res = $store->lookup_ip($qp->{ip} // '', limit => 250);
+        if (!$res->{valid}) {
+            respond($client, 400, 'application/json; charset=utf-8', '{"valid":false,"error":"invalid_ip"}' . "\n", ['Access-Control-Allow-Origin: *']);
+            return;
+        }
+        my @pub_hist = map {
+            my $sp  = TrapGuard::MasterStore::sanitize_public_path($_->{path} // '/');
+            my $cls = TrapGuard::MasterStore::classify_attack($_->{rule}, $sp, $_->{user_agent});
+            {
+                iso_time   => $_->{iso_time},
+                day        => $_->{day},
+                platform   => ($_->{platform} || $_->{driver} || 'Linux'),
+                action     => $_->{action},
+                category   => $cls->{category},
+                severity   => $cls->{severity},
+                method     => $_->{method},
+                path       => $sp,
+                status     => $_->{status},
+                rule       => $_->{rule},
+                user_agent => $_->{user_agent},
+                ($opt_show_domains ? (domain => $_->{domain}) : ()),
+            }
+        } @{$res->{history} || []};
+        my $payload = {
+            valid   => JSON::PP::true,
+            ip      => $res->{ip},
+            found   => $res->{found} ? JSON::PP::true : JSON::PP::false,
+            summary => $res->{found} ? TrapGuard::MasterStore::public_ip_record($res->{summary}, show_domains => $opt_show_domains) : undef,
+            history => \@pub_hist,
+        };
+        respond($client, 200, 'application/json; charset=utf-8', JSON::PP->new->utf8->canonical->pretty->encode($payload), ['Access-Control-Allow-Origin: *']);
+        return;
+    }
+
+    # --- Public Website HTML Pages ---
+    if ($path eq '/' || $path eq '/index.html') {
+        my $html = TrapGuard::PortalUI::render_home(
+            store        => $store,
+            search       => $qp->{search}   // '',
+            platform     => $qp->{platform} // 'all',
+            category     => $qp->{category} // 'all',
+            site_name    => $opt_site_name,
+            show_domains => $opt_show_domains,
+        );
+        respond($client, 200, 'text/html; charset=utf-8', $html);
+        return;
+    }
+
+    if ($path eq '/lookup') {
+        my $ip = $qp->{ip} // '';
+        my $html = TrapGuard::PortalUI::render_ip_page(
+            store        => $store,
+            ip           => $ip,
+            site_name    => $opt_site_name,
+            show_domains => $opt_show_domains,
+        );
+        respond($client, 200, 'text/html; charset=utf-8', $html);
+        return;
+    }
+
+    if ($path =~ m{\A/ip/(.+)\z}) {
+        my $ip = TrapGuard::UI::url_decode($1);
+        my $html = TrapGuard::PortalUI::render_ip_page(
+            store        => $store,
+            ip           => $ip,
+            site_name    => $opt_site_name,
+            show_domains => $opt_show_domains,
+        );
+        respond($client, 200, 'text/html; charset=utf-8', $html);
+        return;
+    }
+
+    if ($path eq '/daily' || $path =~ m{\A/daily/(\d{4}-\d{2}-\d{2})\z}) {
+        my $date = $1 // $qp->{date} // '';
+        my $html = TrapGuard::PortalUI::render_daily_page(
+            store     => $store,
+            date      => $date,
+            search    => $qp->{search} // '',
+            site_name => $opt_site_name,
+        );
+        respond($client, 200, 'text/html; charset=utf-8', $html);
+        return;
+    }
+
+    if ($path eq '/rules') {
+        my $html = TrapGuard::PortalUI::render_rules_page(
+            store     => $store,
+            site_name => $opt_site_name,
+        );
+        respond($client, 200, 'text/html; charset=utf-8', $html);
+        return;
+    }
+
+    if ($path eq '/feeds') {
+        my $html = TrapGuard::PortalUI::render_feeds_page(
+            store      => $store,
+            public_url => $public_url,
+            site_name  => $opt_site_name,
+        );
+        respond($client, 200, 'text/html; charset=utf-8', $html);
+        return;
+    }
+    if ($path eq '/install.sh') {
+        my $f = File::Spec->catfile($RealBin, '..', 'install.sh');
+        if (-f $f) {
+            respond($client, 200, 'text/plain; charset=utf-8', TrapGuard::Config::read_text_file($f));
+            return;
+        }
+    }
+    if ($path eq '/install') {
+        my $cmd = "curl -fsSL $public_url/install.sh | sudo bash";
+        my $body = '<div class="tp-container tp-main"><div class="tp-card">'
+                 . '<h2>One-Line Universal Auto-Detecting Server Installer</h2>'
+                 . '<p class="tp-muted">Run on any cPanel/WHM, DirectAdmin, Plesk, CyberPanel, or standalone Linux server. Automatically detects Apache, NGINX, LiteSpeed, OpenLiteSpeed, CSF, Imunify360, fail2ban, nftables, and iptables.</p>'
+                 . '<pre class="tp-code">' . TrapGuard::UI::html_escape($cmd) . '</pre>'
+                 . '</div></div>';
+        my $html = TrapGuard::PortalUI::_shell(title => "Install — $opt_site_name", active => 'install', site_name => $opt_site_name, content => $body);
+        respond($client, 200, 'text/html; charset=utf-8', $html);
+        return;
+    }
+
+    respond($client, 404, 'text/plain; charset=utf-8', "Not Found\n");
+}
+
+sub respond_cached {
+    my ($client, $hdrs, $ctype, $body, $max_age) = @_;
+    my $tag = '"' . sha256_hex($body) . '"';
+    my $inm = $hdrs->{'if-none-match'} // '';
+    $inm =~ s/\A\s+|\s+\z//g;
+    if ($inm ne '' && ($inm eq $tag || $inm eq "W/$tag")) {
+        print {$client} "HTTP/1.1 304 Not Modified\r\nETag: $tag\r\nCache-Control: public, max-age=$max_age\r\nConnection: close\r\n\r\n";
+        close $client;
+        return;
+    }
+    respond($client, 200, $ctype, $body, [
+        'Access-Control-Allow-Origin: *',
+        'Cache-Control: public, max-age=' . int($max_age || 60),
+        "ETag: $tag",
+    ]);
+}
+
+sub respond {
+    my ($client, $code, $ctype, $body, $extra_headers) = @_;
+    my %msg = (200 => 'OK', 400 => 'Bad Request', 404 => 'Not Found', 405 => 'Method Not Allowed', 503 => 'Service Unavailable');
+    my $extra = (ref($extra_headers) eq 'ARRAY' && @{$extra_headers}) ? (join("\r\n", @{$extra_headers}) . "\r\n") : '';
+    use bytes;
+    my $blen = length($body);
+    no bytes;
+    print {$client}
+        "HTTP/1.1 $code " . ($msg{$code} // 'OK') . "\r\n"
+      . "Content-Type: $ctype\r\n"
+      . "Content-Length: $blen\r\n"
+      . "X-Content-Type-Options: nosniff\r\n"
+      . "Referrer-Policy: no-referrer\r\n"
+      . $extra
+      . "Connection: close\r\n\r\n"
+      . $body;
+    close $client;
+}

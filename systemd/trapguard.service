@@ -1,0 +1,29 @@
+[Unit]
+Description=TrapGuard Web Log Watcher & Instant Firewall Blocker
+Documentation=file:///usr/local/trapguard/README.md
+After=network-online.target csf.service lfd.service imunify360.service imunify360-webshield.service fail2ban.service httpd.service apache2.service nginx.service lsws.service litespeed.service
+Wants=network-online.target
+# Never permanently give up restarting this security service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+User=root
+Group=root
+ExecStart=/usr/local/cpanel/3rdparty/bin/perl /usr/local/trapguard/bin/trapguardd
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+WatchdogSec=60
+TimeoutStartSec=30
+TimeoutStopSec=15
+OOMScoreAdjust=-500
+LimitNOFILE=65536
+MemoryMax=256M
+TasksMax=64
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

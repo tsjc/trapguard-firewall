@@ -1,0 +1,571 @@
+package TrapGuard::IP;
+
+use strict;
+use warnings;
+use Socket qw(AF_INET AF_INET6 inet_pton inet_ntop);
+
+# Always-protected non-routable / local ranges
+my @ALWAYS_PROTECTED_CIDRS = (
+    '127.0.0.0/8',     # IPv4 loopback
+    '0.0.0.0/8',       # Unspecified / "this" network
+    '169.254.0.0/16',  # IPv4 link-local
+    '224.0.0.0/4',     # IPv4 multicast
+    '240.0.0.0/4',     # IPv4 reserved / broadcast
+    '::1/128',         # IPv6 loopback
+    '::/128',          # IPv6 unspecified
+    'fe80::/10',       # IPv6 link-local
+    'ff00::/8',        # IPv6 multicast
+);
+
+# Private / RFC1918 / CGNAT / ULA ranges (protected when ignore_private_ips is enabled)
+my @PRIVATE_CIDRS = (
+    '10.0.0.0/8',
+    '172.16.0.0/12',
+    '192.168.0.0/16',
+    '100.64.0.0/10',
+    'fc00::/7',
+);
+
+# Verified major search crawlers & core public DNS resolvers (protected when protect_search_crawlers is enabled)
+my @SEARCH_CRAWLER_AND_DNS_CIDRS = (
+    '66.249.64.0/19',       # Googlebot
+    '157.55.39.0/24',       # Bingbot
+    '40.77.167.0/24',       # Bingbot
+    '207.46.13.0/24',       # Bingbot
+    '1.1.1.1/32',           # Cloudflare DNS
+    '1.0.0.1/32',
+    '8.8.8.8/32',           # Google Public DNS
+    '8.8.4.4/32',
+    '9.9.9.9/32',           # Quad9 DNS
+);
+
+# Cloudflare official published IP ranges (https://www.cloudflare.com/ips/)
+# Verified against https://www.cloudflare.com/ips-v4 and /ips-v6.
+# Built-in baseline is ALWAYS active when protect_cloudflare_ips is enabled,
+# and merges cleanly with /var/lib/trapguard/cloudflare_ips.conf if synced.
+my @CLOUDFLARE_CIDRS = (
+    # IPv4 (15 official ranges)
+    '173.245.48.0/20',
+    '103.21.244.0/22',
+    '103.22.200.0/22',
+    '103.31.4.0/22',
+    '141.101.64.0/18',
+    '108.162.192.0/18',
+    '190.93.240.0/20',
+    '188.114.96.0/20',
+    '197.234.240.0/22',
+    '198.41.128.0/17',
+    '162.158.0.0/15',
+    '104.16.0.0/13',
+    '104.24.0.0/14',
+    '172.64.0.0/13',
+    '131.0.72.0/22',
+    # IPv6 (7 official ranges)
+    '2400:cb00::/32',
+    '2606:4700::/32',
+    '2803:f800::/32',
+    '2405:b500::/32',
+    '2405:8100::/32',
+    '2a06:98c0::/29',
+    '2c0f:f248::/32',
+);
+
+my @_COMPILED_BUILTIN_CF;
+
+sub builtin_cloudflare_cidrs {
+    return [@CLOUDFLARE_CIDRS];
+}
+
+sub cloudflare_cidrs {
+    my ($cache_file) = @_;
+    my @raw = @CLOUDFLARE_CIDRS;
+    my %seen = map { lc($_) => 1 } @raw;
+
+    if (defined $cache_file && $cache_file ne '' && -f $cache_file) {
+        if (open my $fh, '<', $cache_file) {
+            while (my $line = <$fh>) {
+                $line =~ s/#.*\z//;
+                $line =~ s/\A\s+|\s+\z//g;
+                next if $line eq '';
+                next unless parse_cidr($line);
+                next if $seen{lc($line)}++;
+                push @raw, $line;
+            }
+            close $fh;
+        }
+    }
+    return \@raw;
+}
+
+sub is_cloudflare_ip {
+    my ($ip, $cache_file) = @_;
+    my ($family, $packed) = pack_ip($ip);
+    return 0 unless defined $family;
+
+    if (!@_COMPILED_BUILTIN_CF) {
+        @_COMPILED_BUILTIN_CF = grep { defined } map { parse_cidr($_) } @CLOUDFLARE_CIDRS;
+    }
+
+    for my $cidr (@_COMPILED_BUILTIN_CF) {
+        next if $cidr->{family} != $family;
+        return 1 if ($packed & $cidr->{mask}) eq $cidr->{network};
+    }
+
+    if (defined $cache_file && $cache_file ne '' && -f $cache_file) {
+        for my $cidr (_parse_list_file($cache_file, 0, {})) {
+            next if $cidr->{family} != $family;
+            return 1 if ($packed & $cidr->{mask}) eq $cidr->{network};
+        }
+    }
+
+    return 0;
+}
+
+sub sync_cloudflare_ips {
+    my (%opts) = @_;
+    require TrapGuard::Config;
+    my $cache_file = $opts{cache_file} || TrapGuard::Config::default_paths()->{cloudflare_file};
+    my $fetcher    = $opts{fetcher};
+
+    if (!defined $fetcher) {
+        require HTTP::Tiny;
+        my $http = HTTP::Tiny->new(timeout => 15, verify_SSL => 1);
+        $fetcher = sub {
+            my ($url) = @_;
+            my $res = $http->get($url);
+            return ($res->{success} ? 1 : 0, $res->{content} // '', $res->{reason} // 'HTTP error');
+        };
+    }
+
+    my ($ok4, $body4, $err4) = $fetcher->('https://www.cloudflare.com/ips-v4');
+    return (0, "Failed fetching Cloudflare IPv4 ranges: $err4", 0) unless $ok4;
+
+    my ($ok6, $body6, $err6) = $fetcher->('https://www.cloudflare.com/ips-v6');
+    return (0, "Failed fetching Cloudflare IPv6 ranges: $err6", 0) unless $ok6;
+
+    my (@v4, @v6, %seen);
+    for my $line (split /\r?\n/, $body4) {
+        $line =~ s/\A\s+|\s+\z//g;
+        next if $line eq '' || substr($line, 0, 1) eq '#';
+        my $c = parse_cidr($line);
+        next unless $c && $c->{family} == 4;
+        push @v4, $line unless $seen{lc($line)}++;
+    }
+    for my $line (split /\r?\n/, $body6) {
+        $line =~ s/\A\s+|\s+\z//g;
+        next if $line eq '' || substr($line, 0, 1) eq '#';
+        my $c = parse_cidr($line);
+        next unless $c && $c->{family} == 6;
+        push @v6, $line unless $seen{lc($line)}++;
+    }
+
+    # Sanity floor so an HTML error page or captive portal can never corrupt the cache
+    if (@v4 < 10 || @v6 < 5) {
+        return (0, sprintf('Unexpected Cloudflare IP list size (got %d IPv4, %d IPv6); kept existing cache', scalar(@v4), scalar(@v6)), 0);
+    }
+
+    require POSIX;
+    my $ts = POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime());
+    my $content = join("\n",
+        "# Cloudflare official IP ranges synced by TrapGuard on $ts",
+        "# Source: https://www.cloudflare.com/ips-v4 and /ips-v6",
+        "# IPv4 (" . scalar(@v4) . " ranges)",
+        @v4,
+        "# IPv6 (" . scalar(@v6) . " ranges)",
+        @v6,
+    ) . "\n";
+
+    TrapGuard::Config::write_file_atomic($cache_file, $content, 0644);
+    my $total = scalar(@v4) + scalar(@v6);
+    return (1, "Synced $total Cloudflare CIDR ranges (" . scalar(@v4) . " IPv4, " . scalar(@v6) . " IPv6) to $cache_file", $total);
+}
+
+sub new {
+    my ($class, %opts) = @_;
+    my $self = bless {
+        ignore_private_ips      => defined $opts{ignore_private_ips}      ? $opts{ignore_private_ips}      : 1,
+        respect_csf_lists       => defined $opts{respect_csf_lists}       ? $opts{respect_csf_lists}       : 1,
+        protect_cloudflare_ips  => defined $opts{protect_cloudflare_ips}  ? $opts{protect_cloudflare_ips}  : 1,
+        protect_search_crawlers => defined $opts{protect_search_crawlers} ? $opts{protect_search_crawlers} : 1,
+        cloudflare_file        => $opts{cloudflare_file},
+        imunify_whitelist_dir  => defined $opts{imunify_whitelist_dir}
+            ? $opts{imunify_whitelist_dir}
+            : ($ENV{TRAPGUARD_IMUNIFY_WHITELIST_DIR} || '/etc/imunify360/whitelist'),
+        csf_list_files         => $opts{csf_list_files} || [],
+        allowlist_file         => $opts{allowlist_file},
+        server_ip_files        => $opts{server_ip_files} || ['/var/cpanel/mainip', '/etc/ips'],
+        detect_local_ifaces    => defined $opts{detect_local_ifaces}
+            ? $opts{detect_local_ifaces}
+            : (exists $opts{server_ip_files} ? 0 : 1),
+        extra_allowlist        => $opts{extra_allowlist} || [],
+        _groups                => [],
+        _counts                => {},
+    }, $class;
+
+    $self->reload();
+    return $self;
+}
+
+sub normalize_ip {
+    my ($raw) = @_;
+    return undef unless defined $raw;
+
+    my $ip = $raw;
+    $ip =~ s/\A\s+//;
+    $ip =~ s/\s+\z//;
+    $ip =~ s/\A\[([^\]]+)\]\z/$1/;    # Strip [::1] brackets if present
+    $ip =~ s/%\S+\z//;                # Strip IPv6 zone index if present
+
+    return undef if $ip eq '' || length($ip) > 64;
+    # Reject anything with whitespace or non-IP characters early
+    return undef if $ip !~ /\A[0-9A-Fa-f:.]+\z/;
+
+    # Try IPv4 first (strict dotted quad to reject shorthand like "127.1")
+    if ($ip =~ /\A(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\z/) {
+        return undef if $1 > 255 || $2 > 255 || $3 > 255 || $4 > 255;
+        my $packed = inet_pton(AF_INET, $ip);
+        return undef unless defined $packed;
+        return inet_ntop(AF_INET, $packed);
+    }
+
+    # Try IPv6
+    if (index($ip, ':') >= 0) {
+        my $packed = inet_pton(AF_INET6, $ip);
+        return undef unless defined $packed;
+
+        # Unwrap IPv4-mapped IPv6 addresses (::ffff:a.b.c.d -> a.b.c.d)
+        if (substr($packed, 0, 12) eq ("\x00" x 10 . "\xff\xff")) {
+            return inet_ntop(AF_INET, substr($packed, 12, 4));
+        }
+
+        return lc(inet_ntop(AF_INET6, $packed));
+    }
+
+    return undef;
+}
+
+sub pack_ip {
+    my ($ip) = @_;
+    my $norm = normalize_ip($ip);
+    return (undef, undef) unless defined $norm;
+
+    if (index($norm, ':') >= 0) {
+        return (6, inet_pton(AF_INET6, $norm));
+    }
+    return (4, inet_pton(AF_INET, $norm));
+}
+
+sub parse_cidr {
+    my ($spec) = @_;
+    return undef unless defined $spec;
+
+    my $s = $spec;
+    $s =~ s/\A\s+//;
+    $s =~ s/\s+\z//;
+    return undef if $s eq '';
+
+    my ($addr, $prefix);
+    if ($s =~ m{\A([^/]+)/(\d+)\z}) {
+        ($addr, $prefix) = ($1, int($2));
+    }
+    else {
+        $addr = $s;
+    }
+
+    my ($family, $packed) = pack_ip($addr);
+    return undef unless defined $family && defined $packed;
+
+    my $max_bits = ($family == 4) ? 32 : 128;
+    $prefix = $max_bits unless defined $prefix;
+    return undef if $prefix < 0 || $prefix > $max_bits;
+
+    my $mask = _build_mask($max_bits, $prefix);
+    my $network = $packed & $mask;
+
+    return {
+        raw     => $s,
+        family  => $family,
+        network => $network,
+        mask    => $mask,
+        prefix  => $prefix,
+    };
+}
+
+sub _build_mask {
+    my ($total_bits, $prefix) = @_;
+    my $full_bytes = int($prefix / 8);
+    my $rem_bits   = $prefix % 8;
+    my $total_bytes = int($total_bits / 8);
+
+    my $mask = ("\xff" x $full_bytes);
+    if ($rem_bits > 0) {
+        my $partial = (0xff << (8 - $rem_bits)) & 0xff;
+        $mask .= chr($partial);
+    }
+    my $pad = $total_bytes - length($mask);
+    $mask .= ("\x00" x $pad) if $pad > 0;
+    return $mask;
+}
+
+sub ip_in_cidr {
+    my ($ip, $cidr) = @_;
+    my ($family, $packed) = pack_ip($ip);
+    return 0 unless defined $family;
+
+    my $parsed = ref($cidr) eq 'HASH' ? $cidr : parse_cidr($cidr);
+    return 0 unless defined $parsed;
+    return 0 if $family != $parsed->{family};
+
+    return (($packed & $parsed->{mask}) eq $parsed->{network}) ? 1 : 0;
+}
+
+sub reload {
+    my ($self) = @_;
+    my @groups;
+    my %counts;
+
+    # 1. Always-protected ranges (loopback, link-local, multicast, unspecified)
+    my @always = grep { defined } map { parse_cidr($_) } @ALWAYS_PROTECTED_CIDRS;
+    push @groups, { name => 'reserved/loopback', cidrs => \@always };
+    $counts{reserved} = scalar(@always);
+
+    # 2. Private networks (optional, default on)
+    if ($self->{ignore_private_ips}) {
+        my @priv = grep { defined } map { parse_cidr($_) } @PRIVATE_CIDRS;
+        push @groups, { name => 'private_network', cidrs => \@priv };
+        $counts{private} = scalar(@priv);
+    }
+
+    # 2b. Verified Search Engine Crawlers & Core Public DNS (optional, default on)
+    if ($self->{protect_search_crawlers}) {
+        my @crawlers = grep { defined } map { parse_cidr($_) } @SEARCH_CRAWLER_AND_DNS_CIDRS;
+        push @groups, { name => 'search_crawler_dns', cidrs => \@crawlers };
+        $counts{crawlers} = scalar(@crawlers);
+    }
+
+    # 3. Server's own IP addresses (/var/cpanel/mainip, /etc/ips)
+    my @server = $self->_load_server_ips();
+    if (@server) {
+        push @groups, { name => 'server_ip', cidrs => \@server };
+    }
+    $counts{server_ips} = scalar(@server);
+
+    # 4. TrapGuard custom allowlist
+    my @allow;
+    if (defined $self->{allowlist_file} && -f $self->{allowlist_file}) {
+        push @allow, _parse_list_file($self->{allowlist_file}, 0, {});
+    }
+    for my $item (@{$self->{extra_allowlist}}) {
+        my $c = parse_cidr($item);
+        push @allow, $c if $c;
+    }
+    if (@allow) {
+        push @groups, { name => 'allowlist', cidrs => \@allow };
+    }
+    $counts{allowlist} = scalar(@allow);
+
+    # 5. CSF allow/ignore files
+    my @csf;
+    if ($self->{respect_csf_lists}) {
+        my %seen;
+        for my $file (@{$self->{csf_list_files}}) {
+            next unless defined $file && -f $file;
+            push @csf, _parse_list_file($file, 0, \%seen);
+        }
+    }
+    if (@csf) {
+        push @groups, { name => 'csf_allow_ignore', cidrs => \@csf };
+    }
+    $counts{csf_lists} = scalar(@csf);
+
+    # 5b. Imunify360 external whitelist files (/etc/imunify360/whitelist/*.txt)
+    my @imunify;
+    my $im_dir = $self->{imunify_whitelist_dir};
+    if (defined $im_dir && $im_dir ne '' && -d $im_dir) {
+        if (opendir my $dh, $im_dir) {
+            my %seen_im;
+            for my $f (sort grep { /\.txt\z/i } readdir($dh)) {
+                my $full = File::Spec->catfile($im_dir, $f);
+                next unless -f $full;
+                push @imunify, _parse_list_file($full, 0, \%seen_im);
+            }
+            closedir $dh;
+        }
+    }
+    if (@imunify) {
+        push @groups, { name => 'imunify_whitelist', cidrs => \@imunify };
+    }
+    $counts{imunify_whitelist} = scalar(@imunify);
+
+    # 6. Cloudflare edge IP protection (optional, default on — built-in + synced cache union)
+    if ($self->{protect_cloudflare_ips}) {
+        my $cf_list = cloudflare_cidrs($self->{cloudflare_file});
+        my @cf = grep { defined } map { parse_cidr($_) } @{$cf_list};
+        push @groups, { name => 'cloudflare', cidrs => \@cf };
+        $counts{cloudflare} = scalar(@cf);
+    }
+
+    $self->{_groups} = \@groups;
+    $self->{_counts} = \%counts;
+    return 1;
+}
+
+sub summary {
+    my ($self) = @_;
+    return { %{$self->{_counts}} };
+}
+
+sub is_protected {
+    my ($self, $ip) = @_;
+    my ($family, $packed) = pack_ip($ip);
+    return (1, 'invalid_ip') unless defined $family;
+
+    for my $group (@{$self->{_groups}}) {
+        for my $cidr (@{$group->{cidrs}}) {
+            next if $cidr->{family} != $family;
+            if (($packed & $cidr->{mask}) eq $cidr->{network}) {
+                return (1, $group->{name});
+            }
+        }
+    }
+
+    return (0, undef);
+}
+
+sub _load_server_ips {
+    my ($self) = @_;
+    my @cidrs;
+    my %seen;
+
+    for my $file (@{$self->{server_ip_files}}) {
+        next unless defined $file && -f $file;
+        open my $fh, '<', $file or next;
+        while (my $line = <$fh>) {
+            $line =~ s/#.*\z//;
+            $line =~ s/\A\s+//;
+            $line =~ s/\s+\z//;
+            next if $line eq '';
+
+            # /etc/ips format: IP:NETMASK:BROADCAST (for IPv4) or single IP
+            my $candidate = $line;
+            if ($line =~ /\A(\d{1,3}(?:\.\d{1,3}){3}):/) {
+                $candidate = $1;
+            }
+
+            my $norm = normalize_ip($candidate);
+            next unless defined $norm && !$seen{$norm}++;
+            my $c = parse_cidr($norm);
+            push @cidrs, $c if $c;
+        }
+        close $fh;
+    }
+
+    # Also auto-discover local interface IPs on standalone Linux/BSD servers
+    # where /var/cpanel/mainip and /etc/ips do not exist.
+    if ($self->{detect_local_ifaces}) {
+        for my $ip (_discover_interface_ips()) {
+            my $norm = normalize_ip($ip);
+            next unless defined $norm && !$seen{$norm}++;
+            my $c = parse_cidr($norm);
+            push @cidrs, $c if $c;
+        }
+    }
+
+    return @cidrs;
+}
+
+sub _discover_interface_ips {
+    my @ips;
+    my @cmds = (
+        ['/sbin/ip',     '-o', 'addr', 'show'],
+        ['/usr/sbin/ip', '-o', 'addr', 'show'],
+        ['/bin/ip',      '-o', 'addr', 'show'],
+        ['/usr/bin/ip',  '-o', 'addr', 'show'],
+    );
+    for my $cmd (@cmds) {
+        next unless -x $cmd->[0];
+        if (open my $fh, '-|', @{$cmd}) {
+            while (my $line = <$fh>) {
+                if ($line =~ /\binet6?\s+([0-9A-Fa-f:.]+)(?:\/\d+)?\b/) {
+                    push @ips, $1;
+                }
+            }
+            close $fh;
+            return @ips if @ips;
+        }
+    }
+    return @ips;
+}
+
+sub _parse_list_file {
+    my ($file, $depth, $seen_files) = @_;
+    return () if $depth > 5;
+    return () if $seen_files->{$file}++;
+
+    my @cidrs;
+    open my $fh, '<', $file or return ();
+    while (my $line = <$fh>) {
+        $line =~ s/\r?\n\z//;
+        $line =~ s/#.*\z//;
+        $line =~ s/\A\s+//;
+        $line =~ s/\s+\z//;
+        next if $line eq '';
+
+        # Support CSF Include directive: Include /etc/csf/custom.allow
+        if ($line =~ /\AInclude\s+(\S+)\z/i) {
+            my $inc = $1;
+            if (-f $inc) {
+                push @cidrs, _parse_list_file($inc, $depth + 1, $seen_files);
+            }
+            next;
+        }
+
+        # Support CSF advanced filter lines: tcp|in|d=80|s=203.0.113.10
+        if (index($line, '|') >= 0) {
+            for my $part (split /\|/, $line) {
+                if ($part =~ /\A[sd]=(\S+)\z/i) {
+                    my $c = parse_cidr($1);
+                    push @cidrs, $c if $c;
+                }
+            }
+            next;
+        }
+
+        # Standard single IP or CIDR (first whitespace token)
+        my ($token) = split /\s+/, $line;
+        next unless defined $token;
+        my $c = parse_cidr($token);
+        push @cidrs, $c if $c;
+    }
+    close $fh;
+
+    return @cidrs;
+}
+
+sub validate_allowlist_text {
+    my ($text) = @_;
+    my @errors;
+    my $valid_count = 0;
+    my $line_num = 0;
+
+    for my $raw (split /\r?\n/, (defined $text ? $text : '')) {
+        $line_num++;
+        my $line = $raw;
+        $line =~ s/#.*\z//;
+        $line =~ s/\A\s+//;
+        $line =~ s/\s+\z//;
+        next if $line eq '';
+
+        my ($token) = split /\s+/, $line;
+        if (!parse_cidr($token)) {
+            push @errors, "Line $line_num: invalid IP or CIDR '$token'";
+        }
+        else {
+            $valid_count++;
+        }
+    }
+
+    return (@errors == 0 ? 1 : 0, \@errors, $valid_count);
+}
+
+1;

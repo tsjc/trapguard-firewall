@@ -1,0 +1,23 @@
+# TrapGuard + fail2ban: jail definition for the `fail2ban` driver.
+#
+# When config.json sets  "driver": "fail2ban"  TrapGuard pushes bans into
+# THIS jail via:  fail2ban-client set trapguard banip <IP>
+#
+# Install:
+#   cp trapguard.filter.d-empty.conf  /etc/fail2ban/filter.d/trapguard.conf
+#   cat jail.trapguard.example >> /etc/fail2ban/jail.local
+#   mkdir -p /var/log/trapguard && touch /var/log/trapguard/empty.log
+#   systemctl reload fail2ban
+
+[trapguard]
+enabled  = true
+filter   = trapguard
+backend  = auto
+logpath  = /var/log/trapguard/empty.log
+action   = %(action_)s
+# bantime governs how long IPs pushed by TrapGuard stay banned;
+# remove bantime line or use -1 for permanent.
+bantime  = 86400
+# TrapGuard decides who to ban; the jail just needs to accept banip calls.
+findtime = 600
+maxretry = 1

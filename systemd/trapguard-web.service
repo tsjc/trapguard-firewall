@@ -1,0 +1,24 @@
+[Unit]
+Description=TrapGuard Standalone Web Dashboard
+Documentation=file:///usr/local/trapguard/README.md
+After=network.target trapguard.service
+Wants=trapguard.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/bin/perl /usr/local/trapguard/bin/trapguard-web
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+OOMScoreAdjust=-200
+MemoryMax=256M
+TasksMax=64
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

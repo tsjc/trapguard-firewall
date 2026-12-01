@@ -1,0 +1,74 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use FindBin qw($RealBin);
+use lib "$RealBin/../lib", '/usr/local/trapguard/lib';
+use Getopt::Long qw(GetOptions);
+
+use TrapGuard::Config ();
+use TrapGuard::Daemon ();
+
+my $foreground  = 0;
+my $config_dir  = $ENV{TRAPGUARD_CONFIG_DIR};
+my $data_dir    = $ENV{TRAPGUARD_DATA_DIR};
+my $log_dir     = $ENV{TRAPGUARD_LOG_DIR};
+my $pid_file    = $ENV{TRAPGUARD_PID_FILE};
+my $check_only  = 0;
+my $help        = 0;
+
+GetOptions(
+    'foreground|f' => \$foreground,
+    'config-dir=s' => \$config_dir,
+    'data-dir=s'   => \$data_dir,
+    'log-dir=s'    => \$log_dir,
+    'pid-file=s'   => \$pid_file,
+    'check'        => \$check_only,
+    'help|h'       => \$help,
+) or die "Usage: $0 [--foreground] [--config-dir DIR] [--data-dir DIR] [--log-dir DIR] [--pid-file FILE] [--check]\n";
+
+if ($help) {
+    print <<'USAGE';
+TrapGuard Real-Time CSF Blocker Daemon (trapguardd)
+
+Usage:
+  trapguardd [options]
+
+Options:
+  -f, --foreground       Log to STDERR in addition to log file
+      --config-dir DIR   Override config directory (default: /etc/trapguard)
+      --data-dir DIR     Override state/data directory (default: /var/lib/trapguard)
+      --log-dir DIR      Override log directory (default: /var/log/trapguard)
+      --pid-file FILE    Override PID file path (default: /run/trapguard.pid)
+      --check            Validate config and rules then exit
+  -h, --help             Show this help message
+USAGE
+    exit 0;
+}
+
+$ENV{TRAPGUARD_CONFIG_DIR} = $config_dir if defined $config_dir;
+$ENV{TRAPGUARD_DATA_DIR}   = $data_dir   if defined $data_dir;
+$ENV{TRAPGUARD_LOG_DIR}    = $log_dir    if defined $log_dir;
+$ENV{TRAPGUARD_PID_FILE}   = $pid_file   if defined $pid_file;
+
+if ($check_only) {
+    my $paths = TrapGuard::Config::default_paths();
+    my $cfg   = TrapGuard::Config::load_config($paths->{config_file});
+    my $rules = TrapGuard::RuleEngine->new(
+        case_insensitive => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file       => $paths->{rules_file},
+        exclusions_file  => $paths->{exclusions_file},
+    );
+    my $errs = $rules->errors();
+    if (@{$errs}) {
+        print STDERR "Rule errors:\n" . join("\n", map { "  - $_" } @{$errs}) . "\n";
+        exit 1;
+    }
+    printf "OK: config valid, %d rules, %d exclusions\n", $rules->rule_count(), $rules->exclusion_count();
+    exit 0;
+}
+
+my $daemon = TrapGuard::Daemon->new(foreground => $foreground);
+# Set clean process title so systemd, ps, LFD pignore, and cPanel chkservd
+# always match 'trapguardd' reliably.
+$0 = 'trapguardd';
+exit $daemon->run();

@@ -1,0 +1,895 @@
+package TrapGuard::Daemon;
+
+use strict;
+use warnings;
+use POSIX qw(strftime);
+use Time::HiRes qw(time sleep);
+use Fcntl qw(:flock);
+use Socket qw(AF_UNIX SOCK_DGRAM sockaddr_un);
+use File::Basename qw(dirname);
+use File::Path qw(make_path);
+use JSON::PP ();
+
+use TrapGuard::Config ();
+use TrapGuard::IP ();
+use TrapGuard::RuleEngine ();
+use TrapGuard::LogParser ();
+use TrapGuard::LogWatcher ();
+use TrapGuard::CSF ();
+use TrapGuard::Firewall ();
+use TrapGuard::MasterClient ();
+use TrapGuard::Honeypot ();
+
+my %LOG_LEVELS = (
+    debug => 10,
+    info  => 20,
+    warn  => 30,
+    error => 40,
+);
+
+sub new {
+    my ($class, %opts) = @_;
+    my $paths = $opts{paths} || TrapGuard::Config::default_paths();
+
+    my $self = bless {
+        paths           => $paths,
+        foreground      => $opts{foreground} ? 1 : 0,
+        server_ip_files => $opts{server_ip_files},
+        started_at      => int(time()),
+        running         => 0,
+        reload_flag     => 0,
+        processed_lines => 0,
+        matched_lines   => 0,
+        blocked_count   => 0,
+        protected_skips => 0,
+        rate_limited    => 0,
+        _hits           => {},
+        _burst          => {},
+        _ban_times      => [],
+        _cb_active      => 0,
+        _cb_last_warn   => 0,
+        _ip_file_sigs   => {},
+        _burst_status   => {},
+        _ignore_status  => {},
+        _last_rescan    => 0,
+        _last_rot_check => 0,
+        _last_status    => 0,
+        _last_burst_gc  => 0,
+        _last_sweep     => 0,
+        _last_ip_watch  => 0,
+        _last_watchdog  => 0,
+        _last_master    => 0,
+        _last_daily_chk => int(time()),
+        _boot_checkedin => 0,
+        _master_rule_mt => 0,
+        _webhook_pids   => {},
+        _last_autoreg   => 0,
+    }, $class;
+
+    $self->load_all(initial => 1);
+    return $self;
+}
+
+my $MAX_LOG_BYTES = 20 * 1024 * 1024;    # Built-in 20 MiB safety cap on trapguard.log
+
+sub log_msg {
+    my ($self, $level, $msg) = @_;
+    my $cfg_level = ($self->{config} && $self->{config}{log_level}) || 'info';
+    return if ($LOG_LEVELS{$level} // 20) < ($LOG_LEVELS{$cfg_level} // 20);
+
+    my $ts   = strftime('%Y-%m-%d %H:%M:%S', gmtime(CORE::time()));
+    my $line = sprintf("[%s UTC] [%s] %s\n", $ts, uc($level), $msg);
+
+    if ($self->{foreground}) {
+        print STDERR $line;
+    }
+
+    my $log_file = $self->{paths}{log_file};
+    if (defined $log_file && $log_file ne '') {
+        # Self-rotate if logrotate isn't installed so /var/log can never fill up
+        my @st = stat($log_file);
+        if (@st && $st[7] >= $MAX_LOG_BYTES) {
+            eval { rename($log_file, "$log_file.1"); };
+        }
+        eval { TrapGuard::Config::append_line_locked($log_file, $line, 0640); };
+    }
+}
+
+sub sd_notify {
+    my ($self, $msg) = @_;
+    my $sock_path = $ENV{NOTIFY_SOCKET};
+    return 0 unless defined $sock_path && $sock_path ne '';
+    return 0 unless defined $msg && $msg ne '';
+
+    # Handle Linux abstract namespace sockets (@...) as well as filesystem paths
+    my $addr_path = $sock_path;
+    $addr_path =~ s/\A\@/\0/;
+
+    my $ok = eval {
+        socket(my $sock, AF_UNIX, SOCK_DGRAM, 0) or return 0;
+        my $sun = sockaddr_un($addr_path);
+        my $sent = send($sock, $msg, 0, $sun);
+        close($sock);
+        return defined $sent ? 1 : 0;
+    };
+    return $ok ? 1 : 0;
+}
+
+sub load_all {
+    my ($self, %opts) = @_;
+    my $paths = $self->{paths};
+
+    my $cfg = eval { TrapGuard::Config::load_config($paths->{config_file}) };
+    if ($@) {
+        my $err = $@;
+        $err =~ s/\s+\z//;
+        if ($opts{initial}) {
+            # Disaster recovery on boot: never leave server unprotected due to a config typo!
+            my $bak = "$paths->{config_file}.bak";
+            if (-f $bak) {
+                $cfg = eval { TrapGuard::Config::load_config($bak) };
+                if (!$@ && ref($cfg) eq 'HASH') {
+                    $self->log_msg('error', "Primary config failed ($err); booted using fallback backup $bak");
+                }
+            }
+            if (!ref($cfg)) {
+                $cfg = TrapGuard::Config::defaults();
+                $self->log_msg('error', "Primary config failed ($err); booted using safe built-in defaults");
+            }
+        }
+        else {
+            die "$err\n";
+        }
+    }
+    $self->{config} = $cfg;
+
+    $self->{_ignore_status} = {
+        map { int($_) => 1 } @{$cfg->{ignore_status_codes} || []}
+    };
+    $self->{_burst_status} = {
+        map { int($_) => 1 } @{$cfg->{burst_scan_status_codes} || [400, 403, 404, 405]}
+    };
+
+    my $logger = sub { my ($lvl, $m) = @_; $self->log_msg($lvl, $m); };
+
+    $self->{ip_guard} = TrapGuard::IP->new(
+        ignore_private_ips      => TrapGuard::Config::to_bool($cfg->{ignore_private_ips}),
+        respect_csf_lists       => TrapGuard::Config::to_bool($cfg->{respect_csf_lists}),
+        protect_cloudflare_ips  => TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips}),
+        protect_search_crawlers => defined $cfg->{protect_search_crawlers} ? TrapGuard::Config::to_bool($cfg->{protect_search_crawlers}) : 1,
+        cloudflare_file         => $paths->{cloudflare_file},
+        csf_list_files          => $cfg->{csf_list_files},
+        allowlist_file          => $paths->{allowlist_file},
+        (defined $self->{server_ip_files} ? (server_ip_files => $self->{server_ip_files}) : ()),
+    );
+    $self->{_ip_file_sigs} = $self->_snapshot_ip_files();
+
+    $self->{rules} = TrapGuard::RuleEngine->new(
+        case_insensitive  => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file        => $paths->{rules_file},
+        master_rules_file => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file   => $paths->{exclusions_file},
+    );
+    my @mst = ($paths->{master_rules_file} && -f $paths->{master_rules_file}) ? stat($paths->{master_rules_file}) : ();
+    $self->{_master_rule_mt} = @mst ? $mst[9] : 0;
+
+    for my $err (@{$self->{rules}->errors()}) {
+        $self->log_msg('warn', "Rule warning: $err");
+    }
+
+    my $prev_cooldown = ($self->{fw} && ref($self->{fw}{_cooldown}) eq 'HASH')
+        ? $self->{fw}{_cooldown}
+        : {};
+
+    $self->{fw} = TrapGuard::Firewall->new(
+        config       => $cfg,
+        data_dir     => $paths->{data_dir},
+        history_file => $paths->{history_file},
+        logger       => $logger,
+    );
+    # Preserve cooldown entries across hot reloads
+    $self->{fw}{_cooldown} = $prev_cooldown;
+
+    $self->{master} = TrapGuard::MasterClient->new(
+        config            => $cfg,
+        queue_file        => $paths->{master_queue_file},
+        master_rules_file => $paths->{master_rules_file},
+        meta_file         => $paths->{master_meta_file},
+        logger            => $logger,
+    );
+
+    if (!$self->{fw}->is_available()) {
+        $self->log_msg('warn', sprintf(
+            'Firewall driver "%s" unavailable; falling back to implicit dry-run. ' .
+            'Detected backends on this server: %s',
+            $self->{fw}->driver(),
+            (join(', ', TrapGuard::Firewall::available_drivers()) || 'none'),
+        ));
+    }
+    else {
+        $self->log_msg('info', "Ban backend: " . $self->{fw}->driver());
+    }
+
+    if (!$self->{watcher}) {
+        $self->{watcher} = TrapGuard::LogWatcher->new(
+            watch_dirs     => $cfg->{watch_dirs},
+            watch_files    => $cfg->{watch_files},
+            max_open_files => $cfg->{max_open_files},
+            logger         => $logger,
+        );
+        $self->{watcher}->discover(seek_eof => 1);
+    }
+    else {
+        # Update watched directories/files without resetting existing offsets;
+        # prune any files whose parent directories were removed from config.
+        $self->{watcher}{watch_dirs}     = $cfg->{watch_dirs};
+        $self->{watcher}{watch_files}    = $cfg->{watch_files};
+        $self->{watcher}{max_open_files} = $cfg->{max_open_files};
+        $self->{watcher}->discover(seek_eof => 0, prune => 1);
+    }
+
+    my $mode = TrapGuard::Config::to_bool($cfg->{dry_run})
+        ? 'DRY-RUN'
+        : ('ACTIVE/' . uc($cfg->{ban_mode}));
+
+    $self->log_msg('info', sprintf(
+        'Configuration loaded (mode=%s, enabled=%s, rules=%d, exclusions=%d, watched_logs=%d)',
+        $mode,
+        TrapGuard::Config::to_bool($cfg->{enabled}) ? 'yes' : 'no',
+        $self->{rules}->rule_count(),
+        $self->{rules}->exclusion_count(),
+        $self->{watcher}->watched_count(),
+    ));
+
+    $self->write_status();
+    return 1;
+}
+
+sub process_line {
+    my ($self, $line, $source_path, $now) = @_;
+    $self->{processed_lines}++;
+
+    return undef unless TrapGuard::Config::to_bool($self->{config}{enabled});
+
+    my $entry = TrapGuard::LogParser::parse_line($line, $source_path);
+    return undef unless $entry;
+
+    if ($entry->{status} && $self->{_ignore_status}{$entry->{status}}) {
+        return undef;
+    }
+
+    my ($norm_path_pre, $basename_pre) = TrapGuard::RuleEngine::normalize_url_path($entry->{target});
+
+    # 1. DECOY LOGIN HONEYPOT: any request touching the hidden decoy marker
+    #    endpoint is a bot interacting with a login page no genuine visitor
+    #    knows about -> immediate ban (immune to hit-threshold and burst rules)
+    if (TrapGuard::Config::to_bool($self->{config}{honeypot_enabled}) && $self->{config}{honeypot_marker}) {
+        if (TrapGuard::Honeypot::is_marker_hit($self->{config}{honeypot_marker}, $norm_path_pre)) {
+            $self->{matched_lines}++;
+            $self->log_msg('info', sprintf(
+                'HONEYPOT HIT: IP %s submitted decoy login (domain=%s, path=%s)',
+                $entry->{ip}, $entry->{domain}, $norm_path_pre,
+            ));
+            return $self->_dispatch_block(
+                $entry,
+                { rule => 'honeypot-decoy-login', type => 'honeypot', path => $norm_path_pre },
+                bypass_threshold => 1,
+                raw_line         => $line,
+                source_path      => $source_path,
+            );
+        }
+    }
+
+    # Fast path: check rules (path, query-string, and scanner User-Agent)
+    my $match = $self->{rules}->match($entry->{target}, $entry->{domain}, $entry->{user_agent});
+    $now //= CORE::time();
+
+    # If no static rule matched, evaluate behavioral burst-scan detection
+    # (catches ARTEX / ffuf / gobuster / nuclei machine-speed 404/403 directory fuzzing)
+    my $is_burst = 0;
+    if (!$match) {
+        if (TrapGuard::Config::to_bool($self->{config}{burst_scan_enabled})
+            && $entry->{status}
+            && $self->{_burst_status}{$entry->{status}})
+        {
+            my $norm_path = $norm_path_pre;
+            my $burst_hits = $self->_record_burst_error($entry->{ip}, $norm_path, $now);
+            my $burst_limit = int($self->{config}{burst_scan_threshold} || 30);
+            if ($burst_hits >= $burst_limit) {
+                $is_burst = 1;
+                my $win = int($self->{config}{burst_scan_window_sec} || 30);
+                delete $self->{_burst}{$entry->{ip}};
+                $match = {
+                    rule => "burst-scan:${burst_hits}-errors/${win}s",
+                    type => 'burst_scan',
+                    path => $norm_path,
+                };
+            }
+        }
+        return undef unless $match;
+    }
+
+    $self->{matched_lines}++;
+    return $self->_dispatch_block(
+        $entry,
+        $match,
+        bypass_threshold => $is_burst,
+        raw_line         => $line,
+        source_path      => $source_path,
+    );
+}
+
+sub _dispatch_block {
+    my ($self, $entry, $match, %opts) = @_;
+    my $now = CORE::time();
+
+    # Check IP protections (loopback, private, server IPs, allowlist, CSF lists, Cloudflare)
+    my ($protected, $reason) = $self->{ip_guard}->is_protected($entry->{ip});
+    if ($protected) {
+        $self->{protected_skips}++;
+        $self->log_msg('info', sprintf(
+            'Protected IP %s skipped (reason=%s, domain=%s, path=%s, rule=%s)',
+            $entry->{ip}, $reason, $entry->{domain}, $match->{path}, $match->{rule},
+        ));
+        return { status => 'protected', reason => $reason, ip => $entry->{ip} };
+    }
+
+    # Hit threshold handling (default 1 = immediate ban; honeypot and burst-scan hits always ban immediately)
+    my $threshold = int($self->{config}{hit_threshold} || 1);
+    if (!$opts{bypass_threshold} && $threshold > 1) {
+        my $window = int($self->{config}{hit_window_sec} || 60);
+        my $list = $self->{_hits}{$entry->{ip}} ||= [];
+        @{$list} = grep { ($now - $_) <= $window } @{$list};
+        push @{$list}, $now;
+
+        if (scalar(@{$list}) < $threshold) {
+            $self->log_msg('debug', sprintf(
+                'Threshold hit %d/%d for %s (domain=%s, path=%s, rule=%s)',
+                scalar(@{$list}), $threshold, $entry->{ip}, $entry->{domain}, $match->{path}, $match->{rule},
+            ));
+            return { status => 'below_threshold', hits => scalar(@{$list}), threshold => $threshold };
+        }
+        delete $self->{_hits}{$entry->{ip}};
+    }
+
+    # Circuit breaker: prevent CSF/kernel firewall lock storms or misconfigured
+    # catch-all rules from banning unbounded IPs per minute.
+    my $max_bpm = defined $self->{config}{max_bans_per_minute} ? int($self->{config}{max_bans_per_minute}) : 60;
+    if ($max_bpm > 0 && !TrapGuard::Config::to_bool($self->{config}{dry_run})) {
+        @{$self->{_ban_times}} = grep { ($now - $_) < 60 } @{$self->{_ban_times}};
+        if (scalar(@{$self->{_ban_times}}) >= $max_bpm) {
+            $self->{rate_limited}++;
+            $self->{_cb_active} = 1;
+            if (($now - $self->{_cb_last_warn}) >= 60) {
+                $self->{_cb_last_warn} = $now;
+                $self->log_msg('warn', "Ban rate circuit breaker tripped ($max_bpm bans/min reached); throttling new bans until window clears");
+                $self->write_status();
+                $self->_send_webhook_async('circuit_breaker', {
+                    title   => 'TrapGuard Circuit Breaker Tripped',
+                    message => "Reached $max_bpm bans/min; temporarily throttling new firewall inserts.",
+                }) if TrapGuard::Config::to_bool($self->{config}{webhook_on_circuit_breaker});
+            }
+            return { ok => 1, status => 'rate_limited', ip => $entry->{ip}, message => "Throttled by max_bans_per_minute ($max_bpm)" };
+        }
+        $self->{_cb_active} = 0;
+    }
+
+    # Progressive Ban Escalation: when running in temporary mode, automatically
+    # upgrade repeat offenders (>= escalation_threshold bans in window) to permanent!
+    my $mode_override;
+    if (($self->{config}{ban_mode} // '') eq 'temporary' && TrapGuard::Config::to_bool($self->{config}{progressive_escalation})) {
+        my $esc_thresh = int($self->{config}{escalation_threshold} || 3);
+        my $esc_win    = int($self->{config}{escalation_window_days} || 30) * 86400;
+        my $hist       = $self->{_offense_hist}{$entry->{ip}} ||= [];
+        @{$hist} = grep { ($now - $_) <= $esc_win } @{$hist};
+        if (scalar(@{$hist}) + 1 >= $esc_thresh) {
+            $mode_override = 'permanent';
+            $self->log_msg('info', "Progressive escalation: upgrading repeat offender $entry->{ip} to PERMANENT ban (offense #" . (scalar(@{$hist}) + 1) . ")");
+        }
+        push @{$hist}, $now unless $self->{fw}->in_cooldown($entry->{ip}, $now);
+    }
+
+    my $res = $self->{fw}->ban_ip(
+        ip         => $entry->{ip},
+        domain     => $entry->{domain},
+        path       => $match->{path},
+        rule       => $match->{rule},
+        method     => $entry->{method},
+        status     => $entry->{status},
+        user_agent => $entry->{user_agent},
+        now        => $now,
+        (defined $mode_override ? (ban_mode_override => $mode_override) : ()),
+    );
+
+    if ($res->{status} eq 'blocked' || $res->{status} eq 'dry_run') {
+        if ($res->{status} eq 'blocked') {
+            $self->{blocked_count}++;
+            push @{$self->{_ban_times}}, $now;
+            if (TrapGuard::Config::to_bool($self->{config}{webhook_on_critical})
+                && ($match->{rule} =~ /honeypot|^query:|eval-stdin|_ignition/i))
+            {
+                $self->_send_webhook_async('critical_block', {
+                    title   => "TrapGuard Critical Block: $entry->{ip}",
+                    ip      => $entry->{ip},
+                    domain  => $entry->{domain},
+                    path    => $match->{path},
+                    rule    => $match->{rule},
+                    driver  => $self->{fw}->driver(),
+                });
+            }
+        }
+        $self->log_msg('info', sprintf(
+            '%s IP %s (domain=%s, method=%s, status=%d, path=%s, rule=%s) -> %s',
+            $res->{status} eq 'dry_run' ? 'DRY-RUN MATCH' : 'BLOCKED',
+            $entry->{ip}, $entry->{domain}, $entry->{method}, $entry->{status},
+            $match->{path}, $match->{rule}, $res->{message},
+        ));
+        $self->write_status();
+    }
+    elsif ($res->{status} eq 'already_blocked') {
+        $self->log_msg('debug', "IP $entry->{ip} already blocked in CSF (path=$match->{path})");
+    }
+    elsif ($res->{status} eq 'csf_allowed') {
+        $self->log_msg('info', "IP $entry->{ip} allowed by CSF csf.allow (path=$match->{path})");
+    }
+
+    # Forward every block / dry-run event asynchronously to Master server with
+    # genuine LogWatcher proof (log_source_hash + sanitized raw log_excerpt).
+    if ($self->{master} && $self->{master}->is_enabled() && ref($res->{record}) eq 'HASH'
+        && ($res->{status} eq 'blocked' || $res->{status} eq 'already_blocked' || $res->{status} eq 'dry_run'))
+    {
+        require Digest::SHA;
+        my $excerpt = defined $opts{raw_line} ? $opts{raw_line} : ($entry->{raw} // '');
+        $excerpt =~ tr/\r\n/  /;
+        $excerpt =~ s/\btgdecoy[a-z0-9_]+\b/[decoy-login-trap]/ig;
+        $excerpt = substr($excerpt, 0, 320);
+        my $sp = (defined $opts{source_path} && $opts{source_path} ne '')
+            ? $opts{source_path}
+            : ($entry->{source_path} // 'trapguard-logwatcher');
+        my $src_hash = Digest::SHA::sha256_hex($sp);
+
+        # Preserve query string on query-rule hits so Master can verify SQLi/JNDI/SSRF evidence!
+        my $report_path = $res->{record}{path};
+        if (($match->{type} // '') eq 'query' || ($match->{rule} // '') =~ /\Aquery:/i) {
+            my $rt = defined $entry->{target} ? $entry->{target} : $report_path;
+            $rt =~ s/\btgdecoy[a-z0-9_]+\b/[decoy-login-trap]/ig;
+            $report_path = substr($rt, 0, 300);
+        }
+
+        $self->{master}->enqueue({
+            %{$res->{record}},
+            path            => $report_path,
+            source          => 'logwatcher',
+            log_source_hash => $src_hash,
+            log_excerpt     => $excerpt,
+        });
+        $self->{master}->flush_async();
+    }
+
+    return $res;
+}
+
+sub _record_burst_error {
+    my ($self, $ip, $norm_path, $now) = @_;
+    my $window = int($self->{config}{burst_scan_window_sec} || 30);
+
+    # Periodic GC so memory stays bounded under distributed botnets
+    if (($now - $self->{_last_burst_gc}) >= 60 || scalar(keys %{$self->{_burst}}) > 5000 || scalar(keys %{$self->{_hits}}) > 5000) {
+        $self->{_last_burst_gc} = $now;
+        for my $k (keys %{$self->{_burst}}) {
+            my $b = $self->{_burst}{$k};
+            if (!defined $b->{last_ts} || ($now - $b->{last_ts}) > $window) {
+                delete $self->{_burst}{$k};
+            }
+        }
+        my $hit_win = int($self->{config}{hit_window_sec} || 60);
+        for my $k (keys %{$self->{_hits}}) {
+            my @fresh = grep { ($now - $_) <= $hit_win } @{$self->{_hits}{$k} || []};
+            if (@fresh) {
+                $self->{_hits}{$k} = \@fresh;
+            }
+            else {
+                delete $self->{_hits}{$k};
+            }
+        }
+        # Hard cap under massive distributed floods
+        if (scalar(keys %{$self->{_burst}}) > 10000) {
+            my @by_age = sort { ($self->{_burst}{$a}{last_ts} // 0) <=> ($self->{_burst}{$b}{last_ts} // 0) } keys %{$self->{_burst}};
+            delete $self->{_burst}{$_} for @by_age[0 .. (@by_age - 5001)];
+        }
+        if (scalar(keys %{$self->{_hits}}) > 10000) {
+            my @ks = keys %{$self->{_hits}};
+            delete $self->{_hits}{$_} for @ks[0 .. (@ks - 5001)];
+        }
+    }
+
+    my $bucket = $self->{_burst}{$ip} ||= { paths => {}, last_ts => $now };
+    $bucket->{last_ts} = $now;
+    $bucket->{paths}{$norm_path} = $now;
+
+    # Prune expired paths for this IP
+    my $cutoff = $now - $window;
+    for my $p (keys %{$bucket->{paths}}) {
+        delete $bucket->{paths}{$p} if $bucket->{paths}{$p} < $cutoff;
+    }
+
+    return scalar keys %{$bucket->{paths}};
+}
+
+sub acquire_lock {
+    my ($self) = @_;
+    my $pid_file = $self->{paths}{pid_file};
+    return 1 unless defined $pid_file && $pid_file ne '';
+
+    my $lock_file = "$pid_file.lock";
+    my $dir = dirname($lock_file);
+    make_path($dir, { mode => 0755 }) unless -d $dir;
+
+    open my $lfh, '+>>', $lock_file or die "Cannot open lock file $lock_file: $!\n";
+    if (!flock($lfh, LOCK_EX | LOCK_NB)) {
+        close $lfh;
+        my $other = (-f $pid_file) ? TrapGuard::Config::read_text_file($pid_file) : '';
+        $other =~ s/\s+//g;
+        die "Another TrapGuard daemon instance is already running" . ($other ? " (PID $other)" : '') . "\n";
+    }
+    $self->{_lock_fh}   = $lfh;
+    $self->{_lock_file} = $lock_file;
+    return 1;
+}
+
+sub release_lock {
+    my ($self) = @_;
+    if (my $lfh = delete $self->{_lock_fh}) {
+        flock($lfh, LOCK_UN);
+        close $lfh;
+    }
+}
+
+sub write_pid {
+    my ($self) = @_;
+    my $pid_file = $self->{paths}{pid_file};
+    return unless defined $pid_file && $pid_file ne '';
+    eval { TrapGuard::Config::write_file_atomic($pid_file, "$$\n", 0644); };
+    $self->log_msg('warn', "Could not write PID file $pid_file: $@") if $@;
+}
+
+sub remove_pid {
+    my ($self) = @_;
+    my $pid_file = $self->{paths}{pid_file};
+    return unless defined $pid_file && -f $pid_file;
+    unlink $pid_file;
+}
+
+sub write_status {
+    my ($self) = @_;
+    my $status_file = $self->{paths}{status_file};
+    return unless defined $status_file && $status_file ne '';
+
+    my $cfg = $self->{config} || {};
+    my $payload = {
+        pid             => $$,
+        started_at      => $self->{started_at},
+        last_heartbeat  => CORE::time(),
+        enabled         => TrapGuard::Config::to_bool($cfg->{enabled}) ? JSON::PP::true : JSON::PP::false,
+        dry_run         => TrapGuard::Config::to_bool($cfg->{dry_run}) ? JSON::PP::true : JSON::PP::false,
+        ban_mode        => $cfg->{ban_mode} || 'permanent',
+        driver          => $self->{fw} ? $self->{fw}->driver() : 'unknown',
+        watched_files   => $self->{watcher} ? $self->{watcher}->watched_count() : 0,
+        rule_count      => $self->{rules}   ? $self->{rules}->rule_count()      : 0,
+        exclusion_count => $self->{rules}   ? $self->{rules}->exclusion_count() : 0,
+        processed_lines        => $self->{processed_lines},
+        matched_lines          => $self->{matched_lines},
+        blocked_count          => $self->{blocked_count},
+        protected_skips        => $self->{protected_skips},
+        rate_limited           => $self->{rate_limited},
+        circuit_breaker_active => $self->{_cb_active} ? JSON::PP::true : JSON::PP::false,
+        ip_protections         => $self->{ip_guard} ? $self->{ip_guard}->summary() : {},
+    };
+
+    eval {
+        my $json = JSON::PP->new->utf8->canonical->pretty->encode($payload);
+        TrapGuard::Config::write_file_atomic($status_file, $json, 0644);
+    };
+}
+
+sub step {
+    my ($self) = @_;
+    my $now = time();
+
+    if ($self->{reload_flag}) {
+        $self->{reload_flag} = 0;
+        $self->sd_notify("RELOADING=1\nSTATUS=Reloading TrapGuard configuration");
+        $self->log_msg('info', 'Received SIGHUP; reloading configuration, rules, and allowlists');
+        eval { $self->load_all(); };
+        $self->log_msg('error', "Reload failed (continuing with previous state): $@") if $@;
+        $self->sd_notify("READY=1\nSTATUS=Protecting (" . $self->{watcher}->watched_count() . " watched logs)");
+    }
+
+    my $cb = sub {
+        my ($line, $path) = @_;
+        $self->process_line($line, $path);
+    };
+
+    my $rescan_every = $self->{config}{rescan_interval_sec} || 5;
+    if (($now - $self->{_last_rescan}) >= $rescan_every) {
+        $self->{_last_rescan}    = $now;
+        $self->{_last_rot_check} = $now;
+        my $added = $self->{watcher}->discover(seek_eof => 0, callback => $cb);
+        if ($added > 0) {
+            $self->log_msg('debug', "Discovered $added new log file(s); total watched=" . $self->{watcher}->watched_count());
+        }
+    }
+    elsif (($now - $self->{_last_rot_check}) >= 1.0) {
+        $self->{_last_rot_check} = $now;
+        $self->{watcher}->check_rotations($cb);
+    }
+
+    my $lines = $self->{watcher}->poll($cb);
+
+    # Reaper for firewall backends with in-process expiry (iptables driver)
+    if (($now - $self->{_last_sweep}) >= 30) {
+        $self->{_last_sweep} = $now;
+        my $removed = $self->{fw}->sweep_expired(int($now));
+        $self->log_msg('debug', "Expired $removed temporary iptables ban(s)") if $removed;
+    }
+
+    # Auto-reload IP protections when CSF csf.allow/csf.ignore, allowlist.conf,
+    # or cloudflare_ips.conf change on disk (e.g. WHM CSF Quick Allow).
+    if (($now - $self->{_last_ip_watch}) >= 15) {
+        $self->{_last_ip_watch} = $now;
+        $self->_check_ip_file_changes();
+    }
+
+    if (($now - $self->{_last_status}) >= 10) {
+        $self->{_last_status} = $now;
+        $self->write_status();
+    }
+
+    # Pet systemd hardware/software watchdog every 15s (WatchdogSec=60s)
+    if (($now - $self->{_last_watchdog}) >= 15) {
+        $self->{_last_watchdog} = $now;
+        $self->sd_notify("WATCHDOG=1");
+    }
+
+    # Periodically drain Master server offline retry queue & reap finished background children
+    if ($self->{master} && $self->{master}->is_enabled() && ($now - $self->{_last_master}) >= 10) {
+        $self->{_last_master} = $now;
+        $self->{master}->flush_async();
+    }
+    $self->{master}->reap() if $self->{master};
+
+    # Reap forked webhook alert children so zero <defunct> zombies ever accumulate
+    if (ref($self->{_webhook_pids}) eq 'HASH' && %{$self->{_webhook_pids}}) {
+        require POSIX;
+        for my $wpid (keys %{$self->{_webhook_pids}}) {
+            delete $self->{_webhook_pids}{$wpid} if waitpid($wpid, POSIX::WNOHANG()) != 0;
+        }
+    }
+
+    # Deferred auto-registration: if server was installed offline with master_auto_register=true
+    # and has no master_api_key yet, retry registration every hour once uptime >= 15s.
+    if ($self->{master}
+        && TrapGuard::Config::to_bool($self->{config}{master_auto_register})
+        && ($self->{config}{master_url} // '') ne ''
+        && ($self->{config}{master_api_key} // '') eq ''
+        && ($now - $self->{started_at}) >= 15
+        && ($now - ($self->{_last_autoreg} || 0)) >= 3600)
+    {
+        $self->{_last_autoreg} = $now;
+        my ($rok, $rmsg, $resp) = $self->{master}->register_server(
+            driver => $self->{fw} ? $self->{fw}->driver() : 'auto',
+        );
+        if ($rok && ref($resp) eq 'HASH' && ($resp->{token} // '') ne '') {
+            my $cfg = $self->{config};
+            $cfg->{master_enabled}        = JSON::PP::true;
+            $cfg->{master_api_key}        = $resp->{token};
+            $cfg->{master_signing_secret} = $resp->{signing_secret} // '';
+            $cfg->{master_token_id}       = $resp->{token_id}       // '';
+            $cfg->{master_trust_tier}     = $resp->{trust_tier}     // 'probation';
+            $cfg->{master_node_name}      = $resp->{node}           if ($resp->{node} // '') ne '';
+            eval {
+                TrapGuard::Config::save_config($cfg, $self->{paths}{config_file});
+                chmod 0600, $self->{paths}{config_file};
+            };
+            $self->log_msg('info', "Deferred auto-registration succeeded: $rmsg");
+        }
+        else {
+            $self->log_msg('debug', "Deferred auto-registration pending: $rmsg");
+        }
+    }
+
+    # Auto-reload RuleEngine if background sync updated master_rules.conf on disk
+    if (TrapGuard::Config::to_bool($self->{config}{master_rules_sync})
+        && defined $self->{paths}{master_rules_file}
+        && -f $self->{paths}{master_rules_file})
+    {
+        my @mst = stat($self->{paths}{master_rules_file});
+        if (@mst && $mst[9] != $self->{_master_rule_mt}) {
+            $self->{_master_rule_mt} = $mst[9];
+            eval { $self->{rules}->reload(); };
+            $self->log_msg('info', 'Reloaded updated Master rules list (' . $self->{rules}->rule_count() . ' active rules)');
+        }
+    }
+
+    # Daily midnight UTC server registration / check-in & Master Rules sync
+    # (also performs one initial check-in ~10s after daemon startup so newly
+    # installed servers appear in the Master Admin Panel immediately!)
+    if ($self->{master} && ($self->{master}->is_enabled() || $self->{master}->rules_sync_enabled())) {
+        my $uptime = $now - $self->{started_at};
+        my $want_boot = (!$self->{_boot_checkedin} && $uptime >= 10) ? 1 : 0;
+        my $want_daily = (($now - $self->{_last_daily_chk}) >= 300 && $self->{master}->is_daily_window_due(int($now))) ? 1 : 0;
+        if ($want_boot || $want_daily) {
+            $self->{_boot_checkedin} = 1;
+            $self->{_last_daily_chk} = $now;
+            $self->_run_daily_master_sync_async();
+        }
+    }
+
+    return $lines;
+}
+
+sub _run_daily_master_sync_async {
+    my ($self) = @_;
+    return unless $self->{master};
+
+    my $stats = TrapGuard::CSF::compute_stats($self->{paths}{history_file});
+    my $hp    = TrapGuard::Honeypot::status(config => $self->{config}, paths => TrapGuard::Honeypot::default_paths());
+    my %tel   = (
+        driver         => $self->{fw} ? $self->{fw}->driver() : 'auto',
+        rules_count    => $self->{rules} ? $self->{rules}->rule_count() : 0,
+        watched_logs   => $self->{watcher} ? $self->{watcher}->watched_count() : 0,
+        blocked_24h    => $stats->{blocked_24h}   || 0,
+        total_blocked  => $stats->{total_blocked} || 0,
+        honeypot_sites => $hp->{deployed_sites}   || 0,
+        dry_run        => TrapGuard::Config::to_bool($self->{config}{dry_run}),
+        enabled        => TrapGuard::Config::to_bool($self->{config}{enabled}),
+    );
+
+    my $pid = fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        eval {
+            if ($self->{master}->is_enabled()) {
+                my ($cok, $cmsg) = $self->{master}->checkin(%tel);
+                $self->log_msg($cok ? 'info' : 'warn', $cmsg);
+            }
+            if ($self->{master}->rules_sync_enabled()) {
+                my ($rok, $changed, $rmsg) = $self->{master}->sync_rules();
+                $self->log_msg($rok ? 'info' : 'warn', $rmsg);
+                if ($rok && !$self->{master}->is_enabled()) {
+                    my $meta = $self->{master}->read_meta();
+                    $meta->{last_daily_date} = strftime('%Y-%m-%d', gmtime());
+                    $self->{master}->write_meta($meta);
+                }
+            }
+        };
+        POSIX::_exit(0);
+    }
+    # Reaped passively via non-blocking waitpid or SIGCHLD; track on master client
+    $self->{master}{_sync_pid} = $pid;
+    return 1;
+}
+
+# Non-blocking, rate-limited webhook alert (Slack/Discord/generic JSON compatible)
+sub _send_webhook_async {
+    my ($self, $event_type, $data) = @_;
+    my $url = $self->{config}{webhook_url} // '';
+    return 0 unless $url =~ m{\Ahttps?://\S+\z}i;
+
+    my $now = CORE::time();
+    return 0 if ($now - ($self->{_last_webhook_ts}{$event_type} || 0)) < 15;
+    $self->{_last_webhook_ts}{$event_type} = $now;
+
+    my $text = $data->{title} || "TrapGuard Alert ($event_type)";
+    $text .= " — $data->{message}" if $data->{message};
+    $text .= " ($data->{ip} hit $data->{path} via $data->{rule} on $data->{domain})" if $data->{ip};
+
+    my $payload = JSON::PP->new->utf8->canonical->encode({
+        event   => $event_type,
+        text    => $text,     # Slack-compatible
+        content => $text,     # Discord-compatible
+        ts      => $now,
+        details => $data,
+    });
+
+    # Cap concurrent forked webhook processes to prevent fork storms
+    return 0 if scalar(keys %{$self->{_webhook_pids} || {}}) >= 4;
+
+    my $pid = fork();
+    return 0 unless defined $pid;
+    if ($pid == 0) {
+        eval {
+            require HTTP::Tiny;
+            my $http = HTTP::Tiny->new(timeout => 4, verify_SSL => 0);
+            $http->post($url, {
+                headers => { 'Content-Type' => 'application/json', 'User-Agent' => "TrapGuard/$TrapGuard::Config::VERSION" },
+                content => $payload,
+            });
+        };
+        POSIX::_exit(0);
+    }
+    $self->{_webhook_pids}{$pid} = $now;
+    return 1;
+}
+
+sub _snapshot_ip_files {
+    my ($self) = @_;
+    my %sigs;
+    my @files = (
+        $self->{paths}{allowlist_file},
+        $self->{paths}{cloudflare_file},
+        @{$self->{config}{csf_list_files} || []},
+    );
+    my $im_dir = $ENV{TRAPGUARD_IMUNIFY_WHITELIST_DIR} || '/etc/imunify360/whitelist';
+    if (-d $im_dir && opendir(my $dh, $im_dir)) {
+        for my $f (grep { /\.txt\z/i } readdir($dh)) {
+            push @files, File::Spec->catfile($im_dir, $f);
+        }
+        closedir $dh;
+    }
+    for my $f (@files) {
+        next unless defined $f && $f ne '';
+        my @st = stat($f);
+        $sigs{$f} = @st ? "$st[9]:$st[7]" : 'missing';
+    }
+    return \%sigs;
+}
+
+sub _check_ip_file_changes {
+    my ($self) = @_;
+    my $cur  = $self->_snapshot_ip_files();
+    my $prev = $self->{_ip_file_sigs} || {};
+    my $changed = 0;
+
+    for my $k (keys %{$cur}) {
+        if (!exists $prev->{$k} || $prev->{$k} ne $cur->{$k}) {
+            $changed = 1;
+            last;
+        }
+    }
+    return 0 unless $changed;
+
+    $self->{_ip_file_sigs} = $cur;
+    $self->{ip_guard}->reload();
+    $self->log_msg('info', 'Detected change in allowlist/CSF/Cloudflare IP files; reloaded IP protections automatically');
+    return 1;
+}
+
+sub run {
+    my ($self) = @_;
+    $self->acquire_lock();
+    $self->{running} = 1;
+    $self->write_pid();
+
+    local $SIG{TERM} = sub { $self->{running} = 0; };
+    local $SIG{INT}  = sub { $self->{running} = 0; };
+    local $SIG{HUP}  = sub { $self->{reload_flag} = 1; };
+    local $SIG{PIPE} = 'IGNORE';
+
+    $self->log_msg('info', "TrapGuard daemon started (PID=$$)");
+    $self->sd_notify("READY=1\nSTATUS=Protecting (" . ($self->{watcher} ? $self->{watcher}->watched_count() : 0) . " watched logs)");
+
+    while ($self->{running}) {
+        eval { $self->step(); 1 };
+        if ($@) {
+            my $err = $@;
+            $err =~ s/\s+\z//;
+            $self->log_msg('error', "Recovered from transient loop error: $err");
+        }
+        last unless $self->{running};
+
+        my $poll_sec = ($self->{config}{poll_interval_ms} || 200) / 1000.0;
+        $poll_sec = 0.05 if $poll_sec < 0.05;
+        sleep($poll_sec);
+    }
+
+    $self->sd_notify("STOPPING=1\nSTATUS=Stopping cleanly");
+    $self->log_msg('info', "TrapGuard daemon stopping cleanly (PID=$$)");
+    $self->{watcher}->close_all() if $self->{watcher};
+    $self->write_status();
+    $self->remove_pid();
+    $self->release_lock();
+    return 0;
+}
+
+1;

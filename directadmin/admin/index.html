@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# DirectAdmin Plugin Admin Entrypoint (/CMD_PLUGINS_ADMIN/trapguard/index.html)
+# DirectAdmin executes this as user 'diradmin'. We delegate to the strictly
+# scoped root CGI binary via /etc/sudoers.d/trapguard-directadmin (no args).
+set -euo pipefail
+if [[ "$(id -u)" -eq 0 ]]; then
+    exec /usr/local/trapguard/bin/trapguard-da-cgi
+fi
+exec /usr/bin/sudo -n /usr/local/trapguard/bin/trapguard-da-cgi

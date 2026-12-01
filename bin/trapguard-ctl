@@ -1,0 +1,818 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use FindBin qw($RealBin);
+use lib "$RealBin/../lib", '/usr/local/trapguard/lib';
+use Getopt::Long qw(GetOptionsFromArray);
+use JSON::PP ();
+use POSIX qw(strftime);
+
+use TrapGuard::Config ();
+use TrapGuard::IP ();
+use TrapGuard::RuleEngine ();
+use TrapGuard::LogParser ();
+use TrapGuard::CSF ();
+use TrapGuard::Firewall ();
+use TrapGuard::CloudflareRealIP ();
+use TrapGuard::MasterClient ();
+use TrapGuard::LogDiscovery ();
+use TrapGuard::Compat ();
+use TrapGuard::UI ();
+
+my $paths = TrapGuard::Config::default_paths();
+my $cmd   = shift @ARGV || 'help';
+
+if ($cmd eq 'status') {
+    my $as_json = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+
+    my $cfg    = TrapGuard::Config::load_config($paths->{config_file});
+    my $st     = TrapGuard::UI::daemon_status($paths);
+    my $stats  = TrapGuard::CSF::compute_stats($paths->{history_file});
+    my $engine = TrapGuard::RuleEngine->new(
+        case_insensitive => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file       => $paths->{rules_file},
+        exclusions_file  => $paths->{exclusions_file},
+    );
+
+    my $resolved = TrapGuard::Firewall::resolve_driver($cfg->{driver} || 'auto', $cfg->{csf_bin});
+    if ($as_json) {
+        print JSON::PP->new->utf8->canonical->pretty->encode({
+            running         => $st->{running} ? JSON::PP::true : JSON::PP::false,
+            pid             => $st->{pid},
+            enabled         => TrapGuard::Config::to_bool($cfg->{enabled}) ? JSON::PP::true : JSON::PP::false,
+            dry_run         => TrapGuard::Config::to_bool($cfg->{dry_run}) ? JSON::PP::true : JSON::PP::false,
+            ban_mode        => $cfg->{ban_mode},
+            driver          => $resolved,
+            configured_driver => ($cfg->{driver} || 'auto'),
+            rule_count      => $engine->rule_count(),
+            exclusion_count => $engine->exclusion_count(),
+            watched_logs    => ($st->{telemetry}{watched_files} // 0),
+            circuit_breaker_active => TrapGuard::Config::to_bool($st->{telemetry}{circuit_breaker_active}) ? JSON::PP::true : JSON::PP::false,
+            stats           => $stats,
+        });
+        exit 0;
+    }
+
+    my $mode = TrapGuard::Config::to_bool($cfg->{dry_run})
+        ? 'DRY-RUN (log only)'
+        : ('ACTIVE (' . uc($cfg->{ban_mode}) . ')');
+
+    printf "TrapGuard Status\n";
+    printf "  Daemon:          %s%s\n", ($st->{running} ? 'RUNNING' : 'STOPPED'), ($st->{pid} ? " (PID $st->{pid})" : '');
+    printf "  Detection:       %s\n", TrapGuard::Config::to_bool($cfg->{enabled}) ? 'ENABLED' : 'PAUSED';
+    printf "  Mode:            %s\n", $mode;
+    printf "  Ban Backend:     %s (configured: %s)\n", $resolved, ($cfg->{driver} || 'auto');
+    printf "  CSF Binary:      %s (%s)\n", $cfg->{csf_bin}, (-x $cfg->{csf_bin} ? 'OK' : 'NOT FOUND');
+    printf "  Active Rules:    %d (exclusions: %d)\n", $engine->rule_count(), $engine->exclusion_count();
+    printf "  Watched Logs:    %d\n", ($st->{telemetry}{watched_files} // 0);
+    printf "  Blocked (24h):   %d\n", $stats->{blocked_24h};
+    printf "  Total Blocked:   %d (unique IPs: %d)\n", $stats->{total_blocked}, $stats->{unique_ips};
+    printf "  Dry-Run Matches: %d\n", $stats->{dry_run_matches};
+    exit 0;
+}
+
+if ($cmd eq 'detect') {
+    my $cfg = eval { TrapGuard::Config::load_config($paths->{config_file}) } || TrapGuard::Config::defaults();
+    my $det = TrapGuard::Firewall::detect(jail => ($cfg->{f2b_jail} // 'trapguard'));
+    my $configured = $cfg->{driver} // 'auto';
+    my $effective  = $configured eq 'auto' ? $det->{chosen} : $configured;
+
+    my $is_cpanel = -d '/var/cpanel' && -x '/usr/local/cpanel/bin/register_appconfig';
+
+    print "Environment Detection\n";
+    print "  Platform:        " . ($is_cpanel ? 'cPanel/WHM server' : 'standalone server') . "\n";
+    print "  Web servers:     " . _detect_webservers() . "\n";
+
+    my @watch = @{$cfg->{watch_dirs} || []};
+    my @present = grep { -d $_ } @watch;
+    printf "  Log dirs:        %d of %d configured present\n", scalar(@present), scalar(@watch);
+    printf "                   %s\n", (@present ? join(', ', @present) : '(none)');
+
+    print "Firewall Detection (selection order: CSF -> Imunify360 -> fail2ban -> iptables)\n";
+    printf "  CSF:             %s\n", _fw_line($det->{csf});
+    printf "  Imunify360:      %s\n", _fw_line($det->{imunify360});
+    printf "  fail2ban:        %s\n", _fw_line($det->{fail2ban});
+    printf "  iptables:        %s\n", _fw_line($det->{iptables});
+    printf "  Auto-selection:  %s\n", $det->{chosen};
+    printf "  Effective:       %s (configured: %s)%s\n",
+        $effective, $configured,
+        ($configured eq 'auto' && $effective ne $det->{chosen} ? ' MISMATCH!' : '');
+
+    my $im = TrapGuard::Compat::detect_imunify();
+    if ($im->{installed}) {
+        printf "  Imunify Suite:   %s detected (%s)\n", uc($im->{product}), $im->{cli};
+    }
+
+    my $cf_det = TrapGuard::CloudflareRealIP::detect();
+    print "Cloudflare Real-IP (CF-Connecting-IP restoration)\n";
+    if (!@{$cf_det->{servers}}) {
+        print "  Web servers:     (none detected)\n";
+    }
+    else {
+        for my $s (@{$cf_det->{servers}}) {
+            printf "  %-28s %s - %s\n",
+                $s->{label} . ':',
+                ($s->{configured} ? '[CONFIGURED]' : '[NOT CONFIGURED]'),
+                $s->{note};
+        }
+        if ($cf_det->{any_installable}) {
+            print "  Tip:             Run 'trapguard-ctl cloudflare-realip install' to enable Cloudflare Real-IP.\n";
+        }
+    }
+    exit 0;
+}
+
+sub _fw_line {
+    my ($d) = @_;
+    return '(not installed)' unless $d && $d->{path};
+    return $d->{path} . ($d->{usable} ? ' [USABLE]' : ' [UNUSABLE]') . ($d->{note} ? " - $d->{note}" : '');
+}
+
+sub _detect_webservers {
+    my @found;
+    push @found, 'cPanel(EA4/LiteSpeed)' if -d '/etc/apache2/logs/domlogs';
+    push @found, 'ea-nginx'              if -d '/var/log/nginx/domains';
+    push @found, 'nginx'                 if -d '/var/log/nginx' && !-d '/var/log/nginx/domains';
+    push @found, 'apache(deb)'           if -d '/var/log/apache2';
+    push @found, 'apache(rpm)'           if -d '/var/log/httpd';
+    push @found, 'litespeed/OLS'         if -d '/usr/local/lsws/logs' || -d '/var/log/lsws';
+    push @found, 'cPanel'                if -d '/var/cpanel';
+    return @found ? join(', ', @found) : 'none detected';
+}
+
+if ($cmd eq 'doctor') {
+    my $as_json = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+
+    my $issues = 0;
+    my $warns  = 0;
+    my @checks;
+    my $say = sub {
+        my ($level, $label, $detail) = @_;
+        $issues++ if $level eq 'FAIL';
+        $warns++  if $level eq 'WARN';
+        push @checks, { level => $level, check => $label, detail => $detail };
+        printf "  [%-4s] %-26s %s\n", $level, $label, $detail unless $as_json;
+    };
+
+    print "TrapGuard Health Check (doctor)\n" unless $as_json;
+
+    # 1. Config JSON & schema
+    my $cfg = eval { TrapGuard::Config::load_config($paths->{config_file}) };
+    if ($@) {
+        $say->('FAIL', 'Configuration', "Invalid config.json: $@");
+        exit 1;
+    }
+    $say->('OK', 'Configuration', "$paths->{config_file} valid");
+
+    # 2. Rules, Exclusions, Allowlist
+    my $ci = TrapGuard::Config::to_bool($cfg->{case_insensitive});
+    my ($rok, $rerr, $rcnt) = TrapGuard::RuleEngine::validate_rules_text(TrapGuard::Config::read_text_file($paths->{rules_file}), $ci);
+    my ($eok, $eerr, $ecnt) = TrapGuard::RuleEngine::validate_exclusions_text(TrapGuard::Config::read_text_file($paths->{exclusions_file}), $ci);
+    my ($aok, $aerr, $acnt) = TrapGuard::IP::validate_allowlist_text(TrapGuard::Config::read_text_file($paths->{allowlist_file}));
+    if ($rok && $eok && $aok) {
+        $say->('OK', 'Rules & Lists', "$rcnt rules, $ecnt exclusions, $acnt allowlist entries");
+    }
+    else {
+        $say->('FAIL', 'Rules & Lists', join('; ', @{$rerr}, @{$eerr}, @{$aerr}));
+    }
+
+    # 3. Daemon liveness & heartbeat freshness
+    my $st = TrapGuard::UI::daemon_status($paths);
+    if ($st->{running}) {
+        my $hb = $st->{telemetry}{last_heartbeat} || 0;
+        my $age = $hb ? (time() - $hb) : -1;
+        if ($age >= 0 && $age <= 60) {
+            $say->('OK', 'Daemon Process', "Running (PID $st->{pid}, heartbeat ${age}s ago)");
+        }
+        else {
+            $say->('WARN', 'Daemon Process', "Running (PID $st->{pid}), heartbeat stale (${age}s)");
+        }
+    }
+    else {
+        $say->('WARN', 'Daemon Process', 'Not running (start with: systemctl start trapguard)');
+    }
+
+    # 4. Watched log directories / files exist & readable
+    my @wdirs  = @{$cfg->{watch_dirs}  || []};
+    my @wfiles = @{$cfg->{watch_files} || []};
+    my $ok_targets = scalar(grep { -d $_ && -r $_ } @wdirs) + scalar(grep { -f $_ && -r $_ } @wfiles);
+    if ($ok_targets > 0) {
+        $say->('OK', 'Log Sources', "$ok_targets readable target(s) configured");
+    }
+    else {
+        $say->('WARN', 'Log Sources', 'No configured watch_dirs or watch_files exist on disk');
+    }
+
+    # 5. Firewall backend usability
+    my $fw_det  = TrapGuard::Firewall::detect(jail => ($cfg->{f2b_jail} // 'trapguard'));
+    my $eff_drv = TrapGuard::Firewall::resolve_driver($cfg->{driver} // 'auto', $cfg->{csf_bin});
+    if ($eff_drv eq 'noop') {
+        $say->('WARN', 'Firewall Backend', 'Resolved to noop (detection-only, no firewall binary found)');
+    }
+    elsif ($eff_drv eq 'fail2ban' && !$fw_det->{fail2ban}{usable}) {
+        $say->('FAIL', 'Firewall Backend', "fail2ban selected, but: $fw_det->{fail2ban}{note}");
+    }
+    else {
+        $say->('OK', 'Firewall Backend', "Active driver: $eff_drv");
+    }
+
+    # 6. CSF LFD pignore check (prevents false process alerts on cPanel)
+    if ($eff_drv eq 'csf' && -f '/etc/csf/csf.pignore') {
+        my $pi = TrapGuard::Config::read_text_file('/etc/csf/csf.pignore');
+        if ($pi =~ /trapguardd/) {
+            $say->('OK', 'CSF/LFD pignore', 'trapguardd registered in /etc/csf/csf.pignore');
+        }
+        else {
+            $say->('WARN', 'CSF/LFD pignore', 'trapguardd missing from /etc/csf/csf.pignore (LFD may email alerts)');
+        }
+    }
+
+    # 6b. Imunify360 / ImunifyAV coexistence check
+    my $im = TrapGuard::Compat::detect_imunify();
+    if ($im->{installed}) {
+        if ($im->{firewall} && $eff_drv eq 'iptables') {
+            $say->('WARN', 'Imunify360 Coexistence', 'Imunify360 detected while driver=iptables; recommend driver=imunify360 or driver=csf so iptables chains do not conflict');
+        }
+        else {
+            $say->('OK', 'Imunify Coexistence', uc($im->{product}) . " detected ($im->{cli}); compatible with driver=$eff_drv");
+        }
+    }
+
+    # 7. Cloudflare edge protection & Real-IP restoration
+    if (TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips})) {
+        my $cf_cnt = scalar(@{ TrapGuard::IP::cloudflare_cidrs($paths->{cloudflare_file}) });
+        $say->('OK', 'Cloudflare Edges', "Protected ($cf_cnt IPv4/IPv6 CIDR ranges)");
+    }
+    else {
+        $say->('WARN', 'Cloudflare Edges', 'protect_cloudflare_ips is OFF');
+    }
+
+    my $cf_rip = TrapGuard::CloudflareRealIP::detect();
+    if (@{$cf_rip->{servers}}) {
+        if ($cf_rip->{any_missing}) {
+            $say->('WARN', 'Cloudflare Real-IP', 'At least one web server lacks CF-Connecting-IP restoration (run: trapguard-ctl cloudflare-realip install)');
+        }
+        else {
+            $say->('OK', 'Cloudflare Real-IP', 'All detected web servers restore CF-Connecting-IP');
+        }
+    }
+
+    # 8. Log file size check
+    my $log_size = (-f $paths->{log_file}) ? (stat($paths->{log_file}))[7] : 0;
+    if ($log_size > 50 * 1024 * 1024) {
+        $say->('WARN', 'Daemon Log Size', sprintf('%.1f MiB (check logrotate)', $log_size / 1048576));
+    }
+    else {
+        $say->('OK', 'Daemon Log Size', sprintf('%.2f MiB', $log_size / 1048576));
+    }
+
+    # 9. Config file permission & Master server token/queue health
+    if (-f $paths->{config_file} && ($cfg->{master_api_key} // '') ne '') {
+        my $cmode = (stat($paths->{config_file}))[2] & 0777;
+        if ($cmode & 0004) {
+            $say->('WARN', 'Config Permissions', sprintf('%s is world-readable (%04o); run chmod 0600 to protect unique server token', $paths->{config_file}, $cmode));
+        }
+        else {
+            $say->('OK', 'Config Permissions', sprintf('%04o (token protected)', $cmode));
+        }
+        if (($cfg->{master_token_id} // '') ne '') {
+            $say->('OK', 'Master Server Token', "$cfg->{master_token_id} (tier: " . uc($cfg->{master_trust_tier} || 'probation') . ", HMAC: " . (($cfg->{master_signing_secret} // '') ne '' ? 'active' : 'missing') . ")");
+        }
+    }
+    if (defined $paths->{master_queue_file} && -f $paths->{master_queue_file}) {
+        my $qsz = (stat($paths->{master_queue_file}))[7] || 0;
+        if ($qsz > 256 * 1024) {
+            $say->('WARN', 'Master Offline Queue', sprintf('%.1f KiB queued (check Master connectivity / rate limits)', $qsz / 1024));
+        }
+    }
+
+    if ($as_json) {
+        print JSON::PP->new->utf8->canonical->pretty->encode({
+            ok       => $issues == 0 ? JSON::PP::true : JSON::PP::false,
+            errors   => $issues,
+            warnings => $warns,
+            checks   => \@checks,
+        });
+    }
+    else {
+        printf "\nSummary: %d error(s), %d warning(s)\n", $issues, $warns;
+    }
+    exit($issues > 0 ? 1 : 0);
+}
+
+if ($cmd eq 'validate') {
+    my $cfg = eval { TrapGuard::Config::load_config($paths->{config_file}) };
+    if ($@) {
+        print STDERR "CONFIG ERROR: $@";
+        exit 1;
+    }
+
+    my $ci = TrapGuard::Config::to_bool($cfg->{case_insensitive});
+    my ($rok, $rerr, $rcnt) = TrapGuard::RuleEngine::validate_rules_text(TrapGuard::Config::read_text_file($paths->{rules_file}), $ci);
+    my ($eok, $eerr, $ecnt) = TrapGuard::RuleEngine::validate_exclusions_text(TrapGuard::Config::read_text_file($paths->{exclusions_file}), $ci);
+    my ($aok, $aerr, $acnt) = TrapGuard::IP::validate_allowlist_text(TrapGuard::Config::read_text_file($paths->{allowlist_file}));
+
+    my @all_errs = (@{$rerr}, @{$eerr}, @{$aerr});
+    if (@all_errs) {
+        print STDERR "VALIDATION FAILED:\n" . join("\n", map { "  - $_" } @all_errs) . "\n";
+        exit 1;
+    }
+
+    printf "OK: config valid | %d rules | %d exclusions | %d allowlist entries\n", $rcnt, $ecnt, $acnt;
+    exit 0;
+}
+
+if ($cmd eq 'test-url') {
+    my $domain = 'example.com';
+    GetOptionsFromArray(\@ARGV, 'domain=s' => \$domain);
+    my $url = shift @ARGV or die "Usage: trapguard-ctl test-url <url> [--domain host]\n";
+
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $engine = TrapGuard::RuleEngine->new(
+        case_insensitive => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file       => $paths->{rules_file},
+        exclusions_file  => $paths->{exclusions_file},
+    );
+    my $res = $engine->explain($url, $domain);
+    printf "Input:      %s\n", $url;
+    printf "Domain:     %s\n", $domain;
+    printf "Normalized: %s (basename: %s)\n", $res->{normalized_path}, $res->{basename};
+    if ($res->{excluded}) {
+        printf "Verdict:    EXEMPT (excluded by: %s)\n", $res->{excluded_by};
+        exit 0;
+    }
+    if ($res->{matched}) {
+        printf "Verdict:    MATCH (rule: %s, type: %s)\n", $res->{matched_rule}, $res->{rule_type};
+        exit 0;
+    }
+    printf "Verdict:    NO MATCH\n";
+    exit 0;
+}
+
+if ($cmd eq 'test-line') {
+    my $line = join(' ', @ARGV);
+    die "Usage: trapguard-ctl test-line '<raw apache/nginx log line>'\n" if $line eq '';
+
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $res = TrapGuard::UI::_run_probe_test($cfg, $paths, $line, '');
+    if ($res->{error}) {
+        print STDERR "ERROR: $res->{error}\n";
+        exit 1;
+    }
+    printf "Parsed as:  %s\n", $res->{mode};
+    printf "IP:         %s%s\n", ($res->{ip} // '-'), ($res->{ip_protected} ? " (PROTECTED: $res->{ip_reason})" : '');
+    printf "Domain:     %s\n", $res->{domain};
+    printf "Path:       %s\n", $res->{normalized_path};
+    printf "Rule:       %s\n", ($res->{matched_rule} // '-');
+    printf "Excluded:   %s\n", ($res->{excluded_by}  // '-');
+    printf "Verdict:    %s\n", $res->{verdict};
+    exit 0;
+}
+
+if ($cmd eq 'blocks') {
+    my $limit  = 25;
+    my $search = '';
+    my $action = 'all';
+    GetOptionsFromArray(\@ARGV, 'limit=i' => \$limit, 'search=s' => \$search, 'action=s' => \$action);
+
+    my $events = TrapGuard::CSF::read_history($paths->{history_file}, limit => $limit, search => $search, action => $action);
+    if (!@{$events}) {
+        print "No events recorded.\n";
+        exit 0;
+    }
+    printf "%-20s %-18s %-10s %-24s %-28s %s\n", 'TIME (UTC)', 'IP', 'ACTION', 'DOMAIN', 'PATH', 'RULE';
+    for my $ev (@{$events}) {
+        printf "%-20s %-18s %-10s %-24s %-28s %s\n",
+            substr($ev->{iso_time} // '', 0, 20),
+            substr($ev->{ip}       // '', 0, 18),
+            substr(uc($ev->{action} // ''), 0, 10),
+            substr($ev->{domain}   // '', 0, 24),
+            substr($ev->{path}     // '', 0, 28),
+            ($ev->{rule} // '');
+    }
+    exit 0;
+}
+
+if ($cmd eq 'unban') {
+    my $ip = shift @ARGV or die "Usage: trapguard-ctl unban <ip>\n";
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $fw = TrapGuard::Firewall->new(config => $cfg, data_dir => $paths->{data_dir}, history_file => $paths->{history_file});
+    my $res = $fw->unban_ip($ip);
+    if ($res->{ok}) {
+        print "Unbanned $res->{ip} via " . $fw->driver . ": $res->{message}\n";
+        exit 0;
+    }
+    print STDERR "Failed to unban $ip: $res->{message}\n";
+    exit 1;
+}
+
+if ($cmd eq 'allow') {
+    my $cidr = shift @ARGV or die "Usage: trapguard-ctl allow <ip_or_cidr> [comment]\n";
+    my $comment = join(' ', @ARGV);
+    if (!TrapGuard::IP::parse_cidr($cidr)) {
+        print STDERR "Invalid IP or CIDR: $cidr\n";
+        exit 1;
+    }
+    my $current = TrapGuard::Config::read_text_file($paths->{allowlist_file});
+    $current .= "\n" if $current ne '' && substr($current, -1) ne "\n";
+    my $line = $comment ne '' ? "$cidr  # $comment\n" : "$cidr\n";
+    TrapGuard::Config::write_file_atomic($paths->{allowlist_file}, $current . $line, 0640);
+    my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+    print "Added $cidr to $paths->{allowlist_file}. $rmsg\n";
+    exit 0;
+}
+
+if ($cmd eq 'mode') {
+    my $mode = lc(shift @ARGV || '');
+    die "Usage: trapguard-ctl mode <active|dry-run>\n" unless $mode eq 'active' || $mode eq 'dry-run';
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    $cfg->{dry_run} = ($mode eq 'dry-run') ? JSON::PP::true : JSON::PP::false;
+    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+    my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+    print "Set mode to " . uc($mode) . ". $rmsg\n";
+    exit 0;
+}
+
+if ($cmd eq 'sync-cloudflare') {
+    my ($ok, $msg, $count) = TrapGuard::IP::sync_cloudflare_ips(cache_file => $paths->{cloudflare_file});
+    if (!$ok) {
+        print STDERR "ERROR: $msg\n";
+        exit 1;
+    }
+    my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+    print "$msg\n$rmsg\n";
+
+    my $cf_det = TrapGuard::CloudflareRealIP::detect();
+    if ($cf_det->{any_managed}) {
+        my ($iok, $imsg) = TrapGuard::CloudflareRealIP::install(
+            cloudflare_file => $paths->{cloudflare_file},
+            refresh_only    => 1,
+        );
+        print "Cloudflare Real-IP refresh: $imsg\n";
+    }
+    exit 0;
+}
+
+if ($cmd eq 'cloudflare-realip') {
+    my $sub = shift @ARGV || 'status';
+    if ($sub eq 'status') {
+        my $det = TrapGuard::CloudflareRealIP::detect();
+        print "Cloudflare Real-IP Status\n";
+        if (!@{$det->{servers}}) {
+            print "  No Apache, NGINX, or LiteSpeed configuration directories detected.\n";
+            exit 0;
+        }
+        for my $s (@{$det->{servers}}) {
+            printf "  %-34s %s\n", $s->{label}, ($s->{configured} ? 'CONFIGURED' : 'NOT CONFIGURED');
+            printf "    Detail: %s\n", $s->{note};
+        }
+        if ($det->{any_installable}) {
+            print "\nRun 'trapguard-ctl cloudflare-realip install' to configure automatically.\n";
+        }
+        exit 0;
+    }
+    elsif ($sub eq 'install') {
+        my ($ok, $msg) = TrapGuard::CloudflareRealIP::install(
+            cloudflare_file => $paths->{cloudflare_file},
+        );
+        print "$msg\n";
+        exit($ok ? 0 : 1);
+    }
+    elsif ($sub eq 'remove') {
+        my ($ok, $msg) = TrapGuard::CloudflareRealIP::remove();
+        print "$msg\n";
+        exit($ok ? 0 : 1);
+    }
+    else {
+        die "Usage: trapguard-ctl cloudflare-realip <status|install|remove>\n";
+    }
+}
+
+if ($cmd eq 'discover-logs') {
+    my $apply = 0;
+    GetOptionsFromArray(\@ARGV, 'apply' => \$apply);
+
+    my $disc = TrapGuard::LogDiscovery::discover_log_sources();
+    print "Detected Platform: $disc->{platform}{label}\n";
+    if (!@{$disc->{sources}}) {
+        print "No known web access log locations were found on disk.\n";
+        exit 0;
+    }
+    print "Discovered Access Log Sources:\n";
+    for my $s (@{$disc->{sources}}) {
+        printf "  [%-8s] %-42s (%s%s)\n",
+            uc($s->{type}), $s->{path}, $s->{tag},
+            (defined $s->{matched} ? ", $s->{matched} dir(s)" : '');
+    }
+
+    if ($apply) {
+        my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+        $cfg->{watch_dirs}  = $disc->{watch_dirs};
+        $cfg->{watch_files} = $disc->{watch_files};
+        TrapGuard::Config::save_config($cfg, $paths->{config_file});
+        my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+        print "\nUpdated $paths->{config_file} with discovered watch_dirs & watch_files.\n$rmsg\n";
+    }
+    else {
+        print "\nRun 'trapguard-ctl discover-logs --apply' to save these paths into $paths->{config_file} and reload.\n";
+    }
+    exit 0;
+}
+
+if ($cmd eq 'register') {
+    my ($opt_url, $opt_ekey, $opt_node, $opt_force) = ('', '', '', 0);
+    GetOptionsFromArray(
+        \@ARGV,
+        'master-url=s'     => \$opt_url,
+        'enrollment-key=s' => \$opt_ekey,
+        'node=s'           => \$opt_node,
+        'force'            => \$opt_force,
+    );
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    if (!$opt_force && ($cfg->{master_api_key} // '') =~ /\Atgs_[0-9a-f]{32,}\z/i) {
+        print "Server already has unique token $cfg->{master_token_id} (tier: " . uc($cfg->{master_trust_tier} || 'probation') . "). Pass --force to rotate.\n";
+        exit 0;
+    }
+    $cfg->{master_url} = $opt_url if $opt_url ne '';
+    my $mc = TrapGuard::MasterClient->new(
+        config            => $cfg,
+        queue_file        => $paths->{master_queue_file},
+        master_rules_file => $paths->{master_rules_file},
+        meta_file         => $paths->{master_meta_file},
+    );
+    my ($ok, $msg, $resp) = $mc->register_server(
+        url            => $cfg->{master_url},
+        enrollment_key => $opt_ekey,
+        node           => ($opt_node ne '' ? $opt_node : undef),
+        driver         => TrapGuard::Firewall::resolve_driver($cfg->{driver} // 'auto', $cfg->{csf_bin}),
+    );
+    print "$msg\n";
+    if ($ok && ref($resp) eq 'HASH' && ($resp->{token} // '') ne '') {
+        $cfg->{master_enabled}        = JSON::PP::true;
+        $cfg->{master_api_key}        = $resp->{token};
+        $cfg->{master_signing_secret} = $resp->{signing_secret} // '';
+        $cfg->{master_token_id}       = $resp->{token_id}       // '';
+        $cfg->{master_trust_tier}     = $resp->{trust_tier}     // 'probation';
+        $cfg->{master_node_name}      = $resp->{node}           if ($resp->{node} // '') ne '';
+        $cfg->{server_install_id}     = $mc->{install_id}       if ($mc->{install_id} // '') ne '';
+        TrapGuard::Config::save_config($cfg, $paths->{config_file});
+        chmod 0600, $paths->{config_file};
+        my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+        print "Saved unique token to $paths->{config_file} (mode 0600). $rmsg\n";
+    }
+    exit($ok ? 0 : 1);
+}
+
+if ($cmd eq 'sync-rules') {
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $mc  = TrapGuard::MasterClient->new(
+        config            => $cfg,
+        queue_file        => $paths->{master_queue_file},
+        master_rules_file => $paths->{master_rules_file},
+        meta_file         => $paths->{master_meta_file},
+    );
+    my ($ok, $changed, $msg) = $mc->sync_rules();
+    print "$msg\n";
+    if ($ok && $changed) {
+        my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+        print "$rmsg\n";
+    }
+    exit($ok ? 0 : 1);
+}
+
+if ($cmd eq 'checkin') {
+    my $cfg    = TrapGuard::Config::load_config($paths->{config_file});
+    my $st     = TrapGuard::UI::daemon_status($paths);
+    my $stats  = TrapGuard::CSF::compute_stats($paths->{history_file});
+    my $engine = TrapGuard::RuleEngine->new(
+        case_insensitive  => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file        => $paths->{rules_file},
+        master_rules_file => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file   => $paths->{exclusions_file},
+    );
+    my $mc = TrapGuard::MasterClient->new(
+        config            => $cfg,
+        queue_file        => $paths->{master_queue_file},
+        master_rules_file => $paths->{master_rules_file},
+        meta_file         => $paths->{master_meta_file},
+    );
+    my ($ok, $msg) = $mc->checkin(
+        driver        => TrapGuard::Firewall::resolve_driver($cfg->{driver} // 'auto', $cfg->{csf_bin}),
+        rules_count   => $engine->rule_count(),
+        watched_logs  => ($st->{telemetry}{watched_files} // 0),
+        blocked_24h   => $stats->{blocked_24h}   || 0,
+        total_blocked => $stats->{total_blocked} || 0,
+        dry_run       => TrapGuard::Config::to_bool($cfg->{dry_run}),
+        enabled       => TrapGuard::Config::to_bool($cfg->{enabled}),
+    );
+    print "$msg\n";
+    exit($ok ? 0 : 1);
+}
+
+if ($cmd eq 'test-master') {
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $mc  = TrapGuard::MasterClient->new(config => $cfg, queue_file => $paths->{master_queue_file});
+    my ($ok, $msg) = $mc->test_connection();
+    print "$msg\n";
+    if ($ok && $mc->is_enabled()) {
+        my ($fok, $cnt, $fmsg) = $mc->flush_sync();
+        print "Queue flush: $fmsg\n" if $cnt > 0;
+    }
+    exit($ok ? 0 : 1);
+}
+
+if ($cmd eq 'audit-rules') {
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $ci  = TrapGuard::Config::to_bool($cfg->{case_insensitive});
+    my $txt = TrapGuard::Config::read_text_file($paths->{rules_file});
+    my $res = TrapGuard::RuleEngine::audit_rules($txt, $ci);
+    print "Rule Audit ($paths->{rules_file}):\n";
+    print "  Active rules: $res->{rule_count}\n";
+    print "  Errors:       " . scalar(@{$res->{errors}}) . "\n";
+    print "  Warnings:     " . scalar(@{$res->{warnings}}) . "\n";
+    print "  [ERR]  $_\n" for @{$res->{errors}};
+    print "  [WARN] $_\n" for @{$res->{warnings}};
+    print "  Status: CLEAN (0 errors, 0 warnings, passed benign URL false-positive canaries)\n"
+        if $res->{valid} && !@{$res->{warnings}};
+    exit($res->{valid} ? 0 : 1);
+}
+
+if ($cmd eq 'benchmark') {
+    require Time::HiRes;
+    my $iters = 5000;
+    GetOptionsFromArray(\@ARGV, 'lines=i' => \$iters);
+    $iters = 1000 if $iters < 100;
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $eng = TrapGuard::RuleEngine->new(
+        case_insensitive  => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file        => $paths->{rules_file},
+        master_rules_file => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file   => $paths->{exclusions_file},
+    );
+    my @samples = (
+        '198.51.100.12 - - [01/Dec/2026:12:00:00 +0000] "GET /blog/welcome HTTP/1.1" 200 4120 "-" "Mozilla/5.0"',
+        '198.51.100.13 - - [01/Dec/2026:12:00:01 +0000] "GET /assets/style.css HTTP/1.1" 200 1820 "-" "Mozilla/5.0"',
+        '185.220.101.44 - - [01/Dec/2026:12:00:02 +0000] "GET /.env.production HTTP/1.1" 404 162 "-" "artex-enrich/1.0"',
+        '91.240.118.17 - - [01/Dec/2026:12:00:03 +0000] "GET /api/items?id=1 HTTP/1.1" 200 540 "-" "Mozilla/5.0"',
+    );
+    my $t0 = Time::HiRes::time();
+    my $hits = 0;
+    for (my $i = 0; $i < $iters; $i++) {
+        my $e = TrapGuard::LogParser::parse_line($samples[$i % 4], 'example.com');
+        $hits++ if $e && $eng->match($e->{target}, $e->{domain}, $e->{user_agent});
+    }
+    my $dt  = Time::HiRes::time() - $t0;
+    $dt = 0.0001 if $dt <= 0;
+    my $lps = int($iters / $dt);
+    printf "TrapGuard Benchmark: %d lines against %d active rules in %.3fs -> %d lines/sec (%d matches)\n",
+        $iters, $eng->rule_count(), $dt, $lps, $hits;
+    exit 0;
+}
+
+if ($cmd eq 'report') {
+    my $cfg   = TrapGuard::Config::load_config($paths->{config_file});
+    my $st    = TrapGuard::UI::daemon_status($paths);
+    my $stats = TrapGuard::CSF::compute_stats($paths->{history_file});
+    my $rows  = TrapGuard::CSF::read_history($paths->{history_file}, limit => 5000);
+    my (%by_ip, %by_rule, %by_dom);
+    for my $r (@{$rows}) {
+        next unless ($r->{action} // '') =~ /\A(?:permanent|temporary|dry_run)\z/;
+        $by_ip{$r->{ip}}++       if $r->{ip};
+        $by_rule{$r->{rule}}++   if $r->{rule};
+        $by_dom{$r->{domain}}++  if $r->{domain};
+    }
+    print "=== TrapGuard Executive Security Report ===\n";
+    printf "  Daemon:         %s\n", ($st->{running} ? "RUNNING (PID $st->{pid})" : 'STOPPED');
+    printf "  Firewall:       %s (mode: %s)\n",
+        TrapGuard::Firewall::resolve_driver($cfg->{driver} // 'auto', $cfg->{csf_bin}),
+        (TrapGuard::Config::to_bool($cfg->{dry_run}) ? 'DRY-RUN' : uc($cfg->{ban_mode} || 'permanent'));
+    printf "  Master Token:   %s\n", ($cfg->{master_token_id} ? "$cfg->{master_token_id} (" . uc($cfg->{master_trust_tier} || 'probation') . ")" : 'not registered');
+    printf "  Blocked (24h):  %d   |   Total Blocked: %d   |   Unique IPs: %d\n",
+        ($stats->{blocked_24h} || 0), ($stats->{total_blocked} || 0), ($stats->{unique_ips} || 0);
+    print "\n  Top Rules Triggered:\n";
+    my @tr = sort { $by_rule{$b} <=> $by_rule{$a} } keys %by_rule;
+    for my $k (@tr[0 .. ($#tr > 7 ? 7 : $#tr)]) { printf "    %-36s %d\n", $k, $by_rule{$k}; }
+    print "    (none yet)\n" unless @tr;
+    print "\n  Top Attacking IPs:\n";
+    my @ti = sort { $by_ip{$b} <=> $by_ip{$a} } keys %by_ip;
+    for my $k (@ti[0 .. ($#ti > 7 ? 7 : $#ti)]) { printf "    %-36s %d\n", $k, $by_ip{$k}; }
+    print "    (none yet)\n" unless @ti;
+    print "\n  Top Targeted Domains:\n";
+    my @td = sort { $by_dom{$b} <=> $by_dom{$a} } keys %by_dom;
+    for my $k (@td[0 .. ($#td > 7 ? 7 : $#td)]) { printf "    %-36s %d\n", $k, $by_dom{$k}; }
+    print "    (none yet)\n" unless @td;
+    exit 0;
+}
+
+if ($cmd eq 'export-blocks') {
+    my $fmt   = 'txt';
+    my $limit = 5000;
+    GetOptionsFromArray(\@ARGV, 'format=s' => \$fmt, 'limit=i' => \$limit);
+    $fmt = lc($fmt);
+    my $rows = TrapGuard::CSF::read_history($paths->{history_file}, limit => $limit);
+    my (@ips, %seen, @active_rows);
+    for my $r (@{$rows}) {
+        next unless ($r->{action} // '') =~ /\A(?:permanent|temporary)\z/;
+        push @active_rows, $r;
+        next if $seen{$r->{ip}}++;
+        push @ips, $r->{ip};
+    }
+    if ($fmt eq 'json') {
+        print JSON::PP->new->utf8->canonical->pretty->encode({ count => scalar(@ips), ips => \@ips, events => \@active_rows });
+    }
+    elsif ($fmt eq 'csv') {
+        print "iso_time,ip,action,driver,domain,method,path,rule\n";
+        for my $r (@active_rows) {
+            my @cols = map { my $v = defined $_ ? "$_" : ''; $v =~ s/"/""/g; "\"$v\"" }
+                ($r->{iso_time}, $r->{ip}, $r->{action}, $r->{driver}, $r->{domain}, $r->{method}, $r->{path}, $r->{rule});
+            print join(',', @cols) . "\n";
+        }
+    }
+    elsif ($fmt eq 'nginx') {
+        print "# TrapGuard local NGINX deny list (" . scalar(@ips) . " IPs)\n";
+        print "deny $_;\n" for @ips;
+    }
+    elsif ($fmt eq 'apache') {
+        print "<RequireAll>\n    Require all granted\n";
+        print "    Require not ip $_\n" for @ips;
+        print "</RequireAll>\n";
+    }
+    elsif ($fmt eq 'nftables') {
+        my @v4 = grep { $_ !~ /:/ } @ips;
+        my @v6 = grep { $_ =~ /:/ } @ips;
+        print "add table inet trapguard\n";
+        print "add set inet trapguard blocked_v4 { type ipv4_addr; flags timeout; }\n";
+        print "add set inet trapguard blocked_v6 { type ipv6_addr; flags timeout; }\n";
+        print "add element inet trapguard blocked_v4 { " . join(', ', @v4) . " }\n" if @v4;
+        print "add element inet trapguard blocked_v6 { " . join(', ', @v6) . " }\n" if @v6;
+    }
+    else {
+        print "$_\n" for @ips;
+    }
+    exit 0;
+}
+
+if ($cmd eq 'lookup') {
+    my $raw_ip = shift @ARGV or die "Usage: trapguard-ctl lookup <ip>\n";
+    my $ip = TrapGuard::IP::normalize_ip($raw_ip) or die "Invalid IP address: $raw_ip\n";
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $url = ($cfg->{master_url} || 'https://trapguardfirewall.com');
+    $url =~ s{/+\z}{};
+    require HTTP::Tiny;
+    my $res = HTTP::Tiny->new(timeout => 8, verify_SSL => 0)->get("$url/api/lookup?ip=$ip");
+    die "Lookup failed (HTTP $res->{status} $res->{reason})\n" unless $res->{success};
+    my $d = eval { JSON::PP->new->utf8->decode($res->{content}) } || {};
+    if (!$d->{found}) {
+        print "IP $ip: CLEAN (0 recorded incidents across TrapGuard fleet)\n";
+        exit 0;
+    }
+    my $s = $d->{summary} || {};
+    printf "IP %s: %s (Risk: %d/100, Hits: %d, First: %s, Last: %s)\n",
+        $ip, uc($s->{status} || 'blocked'), ($s->{risk_score} || 0), ($s->{hit_count} || 0),
+        ($s->{first_seen} || '-'), ($s->{last_seen} || '-');
+    print "  Categories: " . join(', ', @{$s->{categories} || []}) . "\n";
+    print "  Platforms:  " . join(', ', @{$s->{platforms}  || []}) . "\n";
+    print "  Rules:      " . join(', ', @{$s->{reasons}    || []}) . "\n";
+    exit 0;
+}
+
+if ($cmd eq 'reload') {
+    my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+    print "$rmsg\n";
+    exit($rok ? 0 : 1);
+}
+
+print <<'HELP';
+TrapGuard CLI (trapguard-ctl)
+
+Usage:
+  trapguard-ctl status                              Show daemon status & block stats
+  trapguard-ctl detect                              Detect platform, web servers & firewall
+  trapguard-ctl discover-logs [--apply]             Auto-discover all web access log paths (cPanel/Plesk/DA/OLS/NGINX/Apache)
+  trapguard-ctl doctor                              Run full health & stability check
+  trapguard-ctl validate                            Validate config, rules, allowlist, exclusions
+  trapguard-ctl blocks [--limit N] [--search STR]   List recent blocked IPs and matches
+  trapguard-ctl unban <ip>                          Remove IP from CSF deny/temp lists
+  trapguard-ctl allow <ip|cidr> [comment]           Add IP/CIDR to TrapGuard allowlist & reload
+  trapguard-ctl mode <active|dry-run>               Switch between active CSF blocking and dry-run
+  trapguard-ctl test-url <url> [--domain host]      Test a URL path against current rules
+  trapguard-ctl test-line '<log line>'              Test a raw Apache/Nginx access log line
+  trapguard-ctl sync-cloudflare                     Refresh official Cloudflare IPv4/IPv6 ranges & reload
+  trapguard-ctl register [--master-url URL] [--enrollment-key KEY] [--force]
+                                                    Obtain a unique per-server token + HMAC signing secret from Master
+  trapguard-ctl test-master                         Test connection to central Master Server & flush queue
+  trapguard-ctl sync-rules                          Download & validate latest Master Rules immediately
+  trapguard-ctl checkin                             Register / check in this server with Master Admin Panel
+  trapguard-ctl cloudflare-realip <status|install|remove>
+                                                    Check/install Apache & NGINX Cloudflare Real-IP config
+  trapguard-ctl report                              Executive security report (top attackers, rules, domains)
+  trapguard-ctl lookup <ip>                         Query TrapGuard global threat database for an IP
+  trapguard-ctl export-blocks [--format txt|csv|json|nginx|apache|nftables]
+                                                    Export local blocked IPs in firewall/SIEM format
+  trapguard-ctl audit-rules                         Audit rules for duplicates & benign URL false positives
+  trapguard-ctl benchmark [--lines N]               Benchmark local LogParser + RuleEngine throughput
+  trapguard-ctl reload                              Reload running trapguardd daemon (SIGHUP)
+HELP
+exit($cmd eq 'help' || $cmd eq '-h' || $cmd eq '--help' ? 0 : 1);

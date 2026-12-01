@@ -1,0 +1,21 @@
+# macOS & OS clutter
+.DS_Store
+._*
+Thumbs.db
+
+# Runtime state, secrets & logs (never commit)
+website/storage/
+trapguard_data/
+admin_token
+agent_key
+csrf_secret
+ui_token
+ui_secret
+*.log
+*.pid
+*.lock
+*.jsonl
+*.tmp
+*.bak
+*.swp
+*~

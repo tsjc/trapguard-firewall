@@ -1,0 +1,918 @@
+package TrapGuard::Firewall;
+
+use strict;
+use warnings;
+use POSIX qw(strftime WNOHANG);
+use JSON::PP ();
+use File::Spec ();
+
+use TrapGuard::Config ();
+use TrapGuard::IP ();
+use TrapGuard::CSF ();
+
+# Pluggable ban backend used by the TrapGuard daemon.
+#
+# Drivers:
+#   csf        -> ConfigServer Security & Firewall (csf -d / -td)       [cPanel edition]
+#   imunify360 -> Imunify360 Firewall (imunify360-agent ip-list local)  [cPanel/Plesk/standalone]
+#   fail2ban   -> fail2ban-client set <jail> banip/unbanip              [standalone]
+#   iptables   -> direct iptables/ip6tables rules + expiry reaper       [standalone]
+#   noop       -> never executes anything (explicit dry-run driver)
+#
+# All drivers share: IP validation, cooldown dedup, event history
+# (blocks.jsonl), dry-run support, and the standard block-event schema.
+
+sub _log2 { return }
+
+my %BIN_SEARCH_PATHS = (
+    csf          => ['/usr/sbin/csf', '/usr/local/csf/bin/csf', '/usr/bin/csf'],
+    imunify360   => ['/usr/bin/imunify360-agent', '/usr/sbin/imunify360-agent', '/usr/local/bin/imunify360-agent'],
+    fail2ban     => ['/usr/bin/fail2ban-client', '/usr/local/bin/fail2ban-client'],
+    fail2ban_bin => ['/usr/bin/fail2ban-client', '/usr/local/bin/fail2ban-client'],
+    nftables     => ['/usr/sbin/nft', '/sbin/nft', '/usr/bin/nft', '/bin/nft'],
+    iptables     => ['/usr/sbin/iptables', '/sbin/iptables', '/usr/bin/iptables', '/bin/iptables'],
+    ip6tables    => ['/usr/sbin/ip6tables', '/sbin/ip6tables', '/usr/bin/ip6tables', '/bin/ip6tables'],
+);
+
+# Actual on-disk file name for each logical tool (differs from list keys).
+my %FILE_FOR = (
+    csf          => 'csf',
+    imunify360   => 'imunify360-agent',
+    fail2ban     => 'fail2ban-client',
+    fail2ban_bin => 'fail2ban-client',
+    nftables     => 'nft',
+    iptables     => 'iptables',
+    ip6tables    => 'ip6tables',
+);
+
+sub find_binary {
+    my ($name) = @_;
+    my $filename = $FILE_FOR{$name} // $name;
+
+    my @candidates;
+    if ($ENV{PATH}) {
+        for my $dir (split /:+/, $ENV{PATH}) {
+            next if $dir eq '';
+            push @candidates, File::Spec->catfile($dir, $filename);
+        }
+    }
+    push @candidates, @{$BIN_SEARCH_PATHS{$name} || []};
+    for my $c (@candidates) {
+        return $c if defined $c && -x $c;
+    }
+    return undef;
+}
+
+sub available_drivers {
+    my @found;
+    push @found, 'csf'        if find_binary('csf');
+    push @found, 'imunify360' if find_binary('imunify360');
+    push @found, 'fail2ban'   if find_binary('fail2ban_bin');
+    push @found, 'nftables'   if find_binary('nftables');
+    push @found, 'iptables'   if find_binary('iptables');
+    return wantarray ? @found : [@found];
+}
+
+# Deep detection for reporting: what firewalls exist on this box, and any
+# usability caveats (missing fail2ban jail, etc.). Used by trapguard-ctl
+# detect and the installers' chosen-backend explanation.
+sub detect {
+    my (%opts) = @_;
+    my $wanted_jail = $opts{jail} || 'trapguard';
+
+    my $out = {
+        chosen     => undef,
+        ordered    => [],
+        csf        => undef,
+        imunify360 => undef,
+        fail2ban   => undef,
+        iptables   => undef,
+    };
+
+    my $csf = find_binary('csf');
+    if ($csf) {
+        $out->{csf} = { path => $csf, usable => 1, note => '' };
+    }
+    else {
+        $out->{csf} = { path => undef, usable => 0, note => 'not installed' };
+    }
+
+    my $im = find_binary('imunify360');
+    if ($im) {
+        $out->{imunify360} = { path => $im, usable => 1, note => 'Imunify360 Firewall (ip-list drop)' };
+    }
+    else {
+        $out->{imunify360} = { path => undef, usable => 0, note => 'not installed' };
+    }
+
+    my $f2b = find_binary('fail2ban_bin');
+    if ($f2b) {
+        my $note = '';
+        my $usable = 1;
+        # Jail existence matters for banip acceptance; probe it if the
+        # daemon is reachable.
+        my $probe = _probe_fail2ban_jail($f2b, $wanted_jail);
+        if (defined $probe) {
+            if ($probe == 0) {
+                $note = "jail '$wanted_jail' present";
+            }
+            else {
+                $usable = 0;
+                $note = "jail '$wanted_jail' MISSING - create it (see standalone/fail2ban/) or bans will error";
+            }
+        }
+        else {
+            $note = "fail2ban service not answering; jail '$wanted_jail' presence unverified";
+        }
+        $out->{fail2ban} = { path => $f2b, usable => $usable, note => $note };
+    }
+    else {
+        $out->{fail2ban} = { path => undef, usable => 0, note => 'not installed' };
+    }
+
+    my $nft = find_binary('nftables');
+    if ($nft) {
+        $out->{nftables} = { path => $nft, usable => 1, note => 'O(1) kernel hash-set (IPv4 + IPv6 + native timeouts)' };
+    }
+    else {
+        $out->{nftables} = { path => undef, usable => 0, note => 'not installed' };
+    }
+
+    my $ipt = find_binary('iptables');
+    if ($ipt) {
+        my $ip6 = find_binary('ip6tables');
+        $out->{iptables} = {
+            path  => $ipt,
+            ip6   => $ip6,
+            usable => 1,
+            note  => $ip6 ? 'IPv4 + IPv6' : 'IPv4 only (ip6tables not found)',
+        };
+    }
+    else {
+        $out->{iptables} = { path => undef, usable => 0, note => 'not installed' };
+    }
+
+    # Selection order: CSF -> Imunify360 -> fail2ban -> nftables -> iptables.
+    if ($out->{csf}{usable}) {
+        $out->{chosen} = 'csf';
+    }
+    elsif ($out->{imunify360}{usable}) {
+        $out->{chosen} = 'imunify360';
+    }
+    elsif ($out->{fail2ban}{usable}) {
+        $out->{chosen} = 'fail2ban';
+    }
+    elsif ($out->{nftables}{usable}) {
+        $out->{chosen} = 'nftables';
+    }
+    elsif ($out->{iptables}{usable}) {
+        $out->{chosen} = 'iptables';
+    }
+    else {
+        $out->{chosen} = 'noop';
+    }
+
+    $out->{ordered} = [
+        map { $out->{$_}{usable} ? $_ : () } qw(csf imunify360 fail2ban nftables iptables)
+    ];
+    return $out;
+}
+
+sub _probe_fail2ban_jail {
+    my ($client, $jail) = @_;
+    return undef unless defined $client && -x $client;
+
+    pipe(my $rfh, my $wfh) or return undef;
+    my $pid = fork();
+    if (!defined $pid) {
+        close $rfh; close $wfh;
+        return undef;
+    }
+
+    if ($pid == 0) {
+        close $rfh;
+        open(STDIN,  '<', '/dev/null');
+        open(STDOUT, '>&', $wfh);
+        open(STDERR, '>&', $wfh);
+        close $wfh;
+        {
+            no warnings 'exec';
+            exec { $client } ($client, 'get', $jail, 'actions');
+        }
+        POSIX::_exit(127);
+    }
+    close $wfh;
+
+    my $out = '';
+    my $timed_out = 0;
+    eval {
+        local $SIG{ALRM} = sub { die "TIMEOUT\n" };
+        alarm(5);
+        while (my $line = <$rfh>) {
+            $out .= $line if length($out) < 4096;
+        }
+        alarm(0);
+    };
+    my $err = $@;
+    alarm(0);
+    close $rfh;
+
+    if ($err && $err eq "TIMEOUT\n") {
+        $timed_out = 1;
+        kill('TERM', $pid);
+        select(undef, undef, undef, 0.2);
+        kill('KILL', $pid) if waitpid($pid, WNOHANG) == 0;
+    }
+    waitpid($pid, 0);
+    return undef if $timed_out || ($? & 127);
+    return undef if $out =~ /failed\s+to\s+access\s+socket|is\s+fail2ban\s+running/i;
+    return ($? >> 8);
+}
+
+sub resolve_driver {
+    my ($wanted, $csf_bin) = @_;
+    return 'noop' unless defined $wanted && $wanted ne '';
+    return $wanted if $wanted ne 'auto';
+
+    # A configured, executable csf_bin wins immediately (covers custom
+    # CSF locations such as the daemon test harnesses).
+    if (defined $csf_bin && length $csf_bin && -x $csf_bin) {
+        return 'csf';
+    }
+
+    # Full order: CSF -> Imunify360 -> fail2ban -> iptables. iptables is the
+    # deliberate FALLBACK so an untouched VPS still gets real blocking.
+    return 'csf'        if find_binary('csf');
+    return 'imunify360' if find_binary('imunify360');
+    return 'fail2ban'   if find_binary('fail2ban_bin');
+    return 'nftables'   if find_binary('nftables');
+    return 'iptables'   if find_binary('iptables');
+    return 'noop';
+}
+
+sub new {
+    my ($class, %opts) = @_;
+    my $cfg = $opts{config} || TrapGuard::Config::defaults();
+
+    my $driver = resolve_driver(($opts{driver} // ($cfg->{driver} || 'auto')), $cfg->{csf_bin});
+
+    my $self = bless {
+        driver              => $driver,
+        csf_bin             => $cfg->{csf_bin} || '/usr/sbin/csf',
+        csf_timeout_sec     => $cfg->{csf_timeout_sec} || 15,
+        imunify_bin         => find_binary('imunify360'),
+        f2b_jail            => $cfg->{f2b_jail} || 'trapguard',
+        f2b_client          => find_binary('fail2ban_bin'),
+        nft_bin             => find_binary('nftables'),
+        iptables_bin        => find_binary('iptables'),
+        ip6tables_bin       => find_binary('ip6tables'),
+        ban_mode            => $cfg->{ban_mode} || 'permanent',
+        temp_ban_ttl        => $cfg->{temp_ban_ttl} || 86400,
+        dry_run                => TrapGuard::Config::to_bool($cfg->{dry_run}),
+        protect_cloudflare_ips => defined $opts{protect_cloudflare_ips}
+            ? ($opts{protect_cloudflare_ips} ? 1 : 0)
+            : TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips}),
+        cloudflare_file        => $opts{cloudflare_file}
+            || File::Spec->catfile(($opts{data_dir} || TrapGuard::Config::default_paths()->{data_dir}), 'cloudflare_ips.conf'),
+        cooldown_sec           => defined $cfg->{cooldown_sec} ? $cfg->{cooldown_sec} : 3600,
+        history_file        => $opts{history_file} || TrapGuard::Config::default_paths()->{history_file},
+        iptables_state_file => File::Spec->catfile(
+            ($opts{data_dir} || TrapGuard::Config::default_paths()->{data_dir}), 'iptables_state.json'),
+        max_history_entries => $cfg->{max_history_entries} || 5000,
+        logger              => $opts{logger} || \&_log2,
+        _cooldown           => {},
+        _ipt_expiry         => {},
+        _writes_since_trim  => 0,
+    }, $class;
+
+    $self->_load_iptables_state();
+    return $self;
+}
+
+sub driver { return $_[0]->{driver}; }
+
+sub is_available {
+    my ($self) = @_;
+    my $d = $self->{driver};
+    return 1 if $d eq 'noop';
+    return 1 if $d eq 'csf' && (find_binary('csf') || (-x $self->{csf_bin}));
+    return 1 if $d eq 'imunify360' && defined $self->{imunify_bin};
+    return 1 if $d eq 'fail2ban' && defined $self->{f2b_client};
+    return 1 if $d eq 'nftables' && defined $self->{nft_bin};
+    return 1 if $d eq 'iptables' && defined $self->{iptables_bin};
+    return 0;
+}
+
+sub sanitize_comment {
+    my ($text) = @_;
+    return 'TrapGuard' unless defined $text && $text ne '';
+    my $s = $text;
+    $s =~ tr/\r\n\t/   /;
+    $s =~ s/[^A-Za-z0-9._\/:@#()\[\] \-]/_/g;
+    $s =~ s/\s+/ /g;
+    $s =~ s/\A\s+//;
+    $s =~ s/\s+\z//;
+    $s = substr($s, 0, 100) if length($s) > 100;
+    return $s ne '' ? $s : 'TrapGuard';
+}
+
+sub _prune_cooldown {
+    my ($self, $now) = @_;
+    my $ttl = $self->{cooldown_sec};
+    if ($ttl) {
+        for my $ip (keys %{$self->{_cooldown}}) {
+            delete $self->{_cooldown}{$ip} if ($now - $self->{_cooldown}{$ip}) >= $ttl;
+        }
+    }
+    # Hard ceiling so memory stays strictly bounded under distributed attacks
+    if (scalar(keys %{$self->{_cooldown}}) > 20000) {
+        my @oldest = sort { $self->{_cooldown}{$a} <=> $self->{_cooldown}{$b} } keys %{$self->{_cooldown}};
+        delete $self->{_cooldown}{$_} for @oldest[0 .. (@oldest - 10001)];
+    }
+}
+
+sub in_cooldown {
+    my ($self, $ip, $now) = @_;
+    $now //= time();
+    my $last = $self->{_cooldown}{$ip};
+    return 0 unless defined $last;
+    return 0 unless $self->{cooldown_sec};
+    if (($now - $last) >= $self->{cooldown_sec}) {
+        delete $self->{_cooldown}{$ip};
+        return 0;
+    }
+    return 1;
+}
+
+sub clear_cooldown {
+    my ($self, $ip) = @_;
+    delete $self->{_cooldown}{$ip} if defined $ip;
+}
+
+# ---------------------------------------------------------------------------
+# Public: ban_ip(%args) / unban_ip($ip) / sweep_expired($now)
+# ---------------------------------------------------------------------------
+
+sub ban_ip {
+    my ($self, %args) = @_;
+    my $now = $args{now} // time();
+    my $ip  = TrapGuard::IP::normalize_ip($args{ip});
+    if (!defined $ip) {
+        return { ok => 0, status => 'invalid_ip', message => 'Invalid IP address' };
+    }
+
+    # Defense-in-depth safety net: never pass a Cloudflare edge IP to any
+    # firewall backend when protect_cloudflare_ips is enabled.
+    if ($self->{protect_cloudflare_ips} && TrapGuard::IP::is_cloudflare_ip($ip, $self->{cloudflare_file})) {
+        $self->{logger}->('warn', "[$self->{driver}] Refused to ban Cloudflare edge IP $ip");
+        return {
+            ok      => 1,
+            status  => 'protected',
+            reason  => 'cloudflare',
+            ip      => $ip,
+            message => 'Refused: Cloudflare edge IP is protected',
+        };
+    }
+
+    $self->_prune_cooldown($now) if scalar(keys %{$self->{_cooldown}}) > 2000;
+
+    if ($self->in_cooldown($ip, $now)) {
+        return { ok => 1, status => 'cooldown', ip => $ip,
+                 message => 'Already handled within cooldown window' };
+    }
+
+    my $domain = defined $args{domain} ? $args{domain} : 'unknown';
+    my $path   = defined $args{path}   ? $args{path}   : '/';
+    my $rule   = defined $args{rule}   ? $args{rule}   : 'unknown';
+    my $method = defined $args{method} ? $args{method} : 'GET';
+    my $status = defined $args{status} ? int($args{status}) : 0;
+    my $ua     = defined $args{user_agent} ? substr($args{user_agent}, 0, 200) : '';
+
+    my $eff_mode = defined $args{ban_mode_override} ? $args{ban_mode_override} : $self->{ban_mode};
+    my $ban_mode = ($eff_mode eq 'temporary') ? 'temporary' : 'permanent';
+    my $comment  = sanitize_comment("TrapGuard: $path on $domain (rule:$rule)");
+
+    my ($ok, $res_status, $action, $msg) = (1, 'blocked', $ban_mode, '');
+    my $ttl = 0;
+
+    if ($self->{dry_run} || $self->{driver} eq 'noop') {
+        ($res_status, $action) = ('dry_run', 'dry_run');
+        $msg = "Dry-run match (driver=$self->{driver}, would ban $ip)";
+    }
+    elsif ($self->{driver} eq 'csf') {
+        ($ok, $res_status, $action, $msg) = $self->_ban_csf($ip, $ban_mode, $comment, \%args);
+        $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
+    }
+    elsif ($self->{driver} eq 'imunify360') {
+        ($ok, $res_status, $action, $msg) = $self->_ban_imunify360($ip, $ban_mode, $comment, $now);
+        $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
+    }
+    elsif ($self->{driver} eq 'fail2ban') {
+        ($ok, $res_status, $action, $msg) = $self->_ban_fail2ban($ip);
+        # f2b applies its own bantime; record nominal ttl for reporting only
+        $ttl = int($self->{temp_ban_ttl}) if $ban_mode eq 'temporary';
+    }
+    elsif ($self->{driver} eq 'nftables') {
+        ($ok, $res_status, $action, $msg) = $self->_ban_nftables($ip, $ban_mode);
+        $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
+    }
+    elsif ($self->{driver} eq 'iptables') {
+        ($ok, $res_status, $action, $msg) = $self->_ban_iptables($ip, $ban_mode, $comment, $now);
+        $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
+    }
+    else {
+        ($ok, $res_status, $action) = (0, 'csf_error', 'error');
+        $msg = "Unknown firewall driver $self->{driver}";
+    }
+
+    if ($ok && $res_status ne 'csf_allowed') {
+        $self->{_cooldown}{$ip} = $now;
+    }
+    if (!$ok) {
+        $self->{logger}->('error', "[$self->{driver}] failed banning $ip: $msg");
+    }
+
+    my $record = {
+        ts         => $now,
+        iso_time   => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($now)),
+        ip         => $ip,
+        domain     => $domain,
+        path       => $path,
+        method     => $method,
+        status     => $status,
+        rule       => $rule,
+        action     => $action,
+        driver     => $self->{driver},
+        ban_mode   => $ban_mode,
+        ttl        => $ttl,
+        csf_ok     => $ok ? JSON::PP::true : JSON::PP::false,
+        message    => substr($msg, 0, 300),
+        user_agent => $ua,
+    };
+    $self->_record_event($record);
+
+    return {
+        ok      => $ok,
+        status  => $res_status,
+        ip      => $ip,
+        action  => $action,
+        message => $msg,
+        record  => $record,
+    };
+}
+
+sub unban_ip {
+    my ($self, $raw_ip) = @_;
+    my $ip = TrapGuard::IP::normalize_ip($raw_ip);
+    if (!defined $ip) {
+        return { ok => 0, message => 'Invalid IP address' };
+    }
+
+    my @outputs;
+    my $any_ok = 0;
+
+    if ($self->{driver} eq 'csf') {
+        my ($rc_p, $out_p) = $self->_run_csf_tool('-dr', $ip);
+        my ($rc_t, $out_t) = $self->_run_csf_tool('-tr', $ip);
+        $any_ok = 1 if $rc_p == 0 || $rc_t == 0;
+        push @outputs, $out_p, $out_t;
+    }
+    elsif ($self->{driver} eq 'imunify360') {
+        my ($rc, $out) = $self->_run_tool($self->{imunify_bin}, 'ip-list', 'local', 'delete', '--purpose', 'drop', $ip);
+        $any_ok = 1 if $rc == 0;
+        push @outputs, $out;
+    }
+    elsif ($self->{driver} eq 'fail2ban') {
+        my ($rc, $out) = $self->_run_tool($self->{f2b_client}, 'set', $self->{f2b_jail}, 'unbanip', $ip);
+        $any_ok = 1 if $rc == 0;
+        push @outputs, $out;
+    }
+    elsif ($self->{driver} eq 'nftables') {
+        my $set = ($ip =~ /:/) ? 'blocked_v6' : 'blocked_v4';
+        my ($rc, $out) = $self->_run_tool($self->{nft_bin}, 'delete', 'element', 'inet', 'trapguard', $set, "{ $ip }");
+        $any_ok = 1 if $rc == 0;
+        push @outputs, $out;
+    }
+    elsif ($self->{driver} eq 'iptables') {
+        my ($v4, $v6) = $self->_iptables_family($ip);
+        my $stored = $self->{_ipt_expiry}{$ip};
+        my $stored_comment = (ref($stored) eq 'HASH') ? $stored->{comment} : undef;
+
+        if ($v4 && defined $self->{iptables_bin}) {
+            my ($ok_d, $out_d) = $self->_delete_iptables_rule($self->{iptables_bin}, $ip, $stored_comment);
+            $any_ok = 1 if $ok_d;
+            push @outputs, $out_d;
+        }
+        if ($v6 && defined $self->{ip6tables_bin}) {
+            my ($ok_d, $out_d) = $self->_delete_iptables_rule($self->{ip6tables_bin}, $ip, $stored_comment);
+            $any_ok = 1 if $ok_d;
+            push @outputs, $out_d;
+        }
+        delete $self->{_ipt_expiry}{$ip};
+        $self->_save_iptables_state();
+    }
+    elsif ($self->{driver} eq 'noop') {
+        $any_ok = 1;
+        push @outputs, 'noop driver: nothing to unban';
+    }
+
+    $self->clear_cooldown($ip);
+
+    my $combined = join(' | ', grep { defined $_ && $_ ne '' } map { my $x = $_; $x =~ s/\s+\z//; $x } @outputs);
+    my $now = time();
+    $self->_record_event({
+        ts => $now, iso_time => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($now)),
+        ip => $ip, domain => '-', path => '-', method => '-', status => 0,
+        rule => 'manual-unban', action => 'unban', driver => $self->{driver},
+        ban_mode => 'unban', ttl => 0,
+        csf_ok => $any_ok ? JSON::PP::true : JSON::PP::false,
+        message => substr(($combined || 'Removed'), 0, 300),
+        user_agent => '',
+    });
+
+    return { ok => $any_ok, ip => $ip, message => $combined || 'Removed' };
+}
+
+# Reaper for the iptables driver's temporary bans. Called periodically by
+# the daemon; cheap no-op for csf/fail2ban/noop (those manage expiry
+# themselves).
+sub _ipt_entry_expiry {
+    my ($entry) = @_;
+    return 0 unless defined $entry;
+    return ref($entry) eq 'HASH' ? int($entry->{expiry} || 0) : int($entry);
+}
+
+sub _delete_iptables_rule {
+    my ($self, $bin, $ip, $comment) = @_;
+    my @outs;
+    # On real Linux iptables, -D must match the exact -m comment spec used at -I time.
+    if (defined $comment && $comment ne '') {
+        my ($rc_c, $out_c) = $self->_run_tool($bin, '-D', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5', '-m', 'comment', '--comment', $comment);
+        return (1, $out_c) if $rc_c == 0;
+        push @outs, $out_c if defined $out_c && $out_c ne '';
+    }
+    my ($rc_p, $out_p) = $self->_run_tool($bin, '-D', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5');
+    return (1, $out_p) if $rc_p == 0;
+    push @outs, $out_p if defined $out_p && $out_p ne '';
+    return (0, join(' | ', @outs));
+}
+
+sub sweep_expired {
+    my ($self, $now) = @_;
+    $now //= time();
+    return 0 unless $self->{driver} eq 'iptables';
+    return 0 unless scalar keys %{$self->{_ipt_expiry}};
+
+    my @expired = grep {
+        my $exp = _ipt_entry_expiry($self->{_ipt_expiry}{$_});
+        $exp > 0 && $exp <= $now;
+    } keys %{$self->{_ipt_expiry}};
+
+    my $removed = 0;
+    for my $ip (@expired) {
+        my ($v4, $v6) = $self->_iptables_family($ip);
+        my $stored = $self->{_ipt_expiry}{$ip};
+        my $stored_comment = (ref($stored) eq 'HASH') ? $stored->{comment} : undef;
+
+        if ($v4 && defined $self->{iptables_bin}) {
+            my ($ok_d) = $self->_delete_iptables_rule($self->{iptables_bin}, $ip, $stored_comment);
+            $removed++ if $ok_d;
+        }
+        if ($v6 && defined $self->{ip6tables_bin}) {
+            my ($ok_d) = $self->_delete_iptables_rule($self->{ip6tables_bin}, $ip, $stored_comment);
+            $removed++ if $ok_d;
+        }
+        delete $self->{_ipt_expiry}{$ip};
+        $self->{logger}->('debug', "[$self->{driver}] temporary ban expired for $ip") if $removed;
+    }
+    $self->_save_iptables_state() if $removed || @expired;
+    return $removed;
+}
+
+sub iptables_pending {
+    my ($self) = @_;
+    return scalar grep { _ipt_entry_expiry($self->{_ipt_expiry}{$_}) > 0 } keys %{$self->{_ipt_expiry}};
+}
+
+# ---------------------------------------------------------------------------
+# Driver internals
+# ---------------------------------------------------------------------------
+
+sub _ban_csf {
+    my ($self, $ip, $ban_mode, $comment, $args) = @_;
+    $args ||= {};
+
+    my $csf = TrapGuard::CSF->new(
+        csf_bin         => $self->{csf_bin},
+        csf_timeout_sec => $self->{csf_timeout_sec},
+        ban_mode        => $ban_mode,
+        temp_ban_ttl    => $self->{temp_ban_ttl},
+        dry_run         => 0,
+        cooldown_sec    => 0,           # Firewall owns cooldown
+        record_history  => 0,           # Firewall owns history
+        history_file    => $self->{history_file},
+        logger          => $self->{logger},
+    );
+
+    my $res = $csf->ban_ip(
+        ip         => $ip,
+        domain     => ($args->{domain} // '-'),
+        path       => ($args->{path}   // '-'),
+        rule       => ($args->{rule}   // '-'),
+        method     => ($args->{method} // '-'),
+        status     => ($args->{status} // 0),
+        now        => ($args->{now}    // time()),
+    );
+
+    # Retry once if CSF was briefly busy holding /var/run/csf.lock (e.g. LFD running simultaneously)
+    if (!$res->{ok} && ($res->{message} // '') =~ /another\s+instance|csf\.lock|lockfile|busy/i) {
+        select(undef, undef, undef, 0.5);
+        $res = $csf->ban_ip(
+            ip         => $ip,
+            domain     => ($args->{domain} // '-'),
+            path       => ($args->{path}   // '-'),
+            rule       => ($args->{rule}   // '-'),
+            method     => ($args->{method} // '-'),
+            status     => ($args->{status} // 0),
+            now        => ($args->{now}    // time()),
+        );
+    }
+
+    my $status = $res->{status};
+    my $ok     = $res->{ok};
+    # Normalize a couple of statuses for the generic schema
+    $status = 'blocked' if $status eq 'blocked';
+    return ($ok, $status, $ban_mode, $res->{message} || 'via CSF');
+}
+
+sub _ban_imunify360 {
+    my ($self, $ip, $ban_mode, $comment, $now) = @_;
+    return (0, 'csf_error', 'error', 'imunify360-agent not found') unless defined $self->{imunify_bin};
+
+    my @args = ('ip-list', 'local', 'add', '--purpose', 'drop', $ip, '--comment', $comment);
+    if ($ban_mode eq 'temporary') {
+        my $exp = $now + int($self->{temp_ban_ttl});
+        push @args, '--expiration', "$exp";
+    }
+
+    my ($rc, $out) = $self->_run_tool($self->{imunify_bin}, @args);
+    $out =~ s/\s+\z//;
+
+    if ($rc == 0) {
+        return (1, 'blocked', $ban_mode, $out || 'added to Imunify360 drop list');
+    }
+    if ($out =~ /already\s+(?:in|exists|present|blocked)/i) {
+        return (1, 'already_blocked', $ban_mode, $out);
+    }
+    if ($out =~ /white\s*list/i) {
+        return (1, 'csf_allowed', 'skipped_csf_allow', $out);
+    }
+    return (0, 'csf_error', 'error', $out || "imunify360-agent exited $rc");
+}
+
+sub _ban_fail2ban {
+    my ($self, $ip) = @_;
+    return (0, 'csf_error', 'error', 'fail2ban-client not found') unless defined $self->{f2b_client};
+
+    my ($rc, $out) = $self->_run_tool(
+        $self->{f2b_client}, 'set', $self->{f2b_jail}, 'banip', $ip);
+
+    $out =~ s/\s+\z//;
+
+    if ($rc == 0) {
+        return (1, 'blocked', $self->{ban_mode}, $out || "banned in fail2ban jail $self->{f2b_jail}");
+    }
+    if ($out =~ /already\s+banned/i) {
+        return (1, 'already_blocked', $self->{ban_mode}, $out);
+    }
+    if ($out =~ /not\s+(?:found|a\s+valid\s+jail)/i) {
+        return (0, 'csf_error', 'error',
+            "fail2ban jail '$self->{f2b_jail}' does not exist - create it (see standalone/fail2ban/)");
+    }
+    return (0, 'csf_error', 'error', $out || "fail2ban-client exited $rc");
+}
+
+sub _ensure_nftables_schema {
+    my ($self) = @_;
+    return 1 if $self->{_nft_ready};
+    return 0 unless defined $self->{nft_bin};
+    my ($rc) = $self->_run_tool($self->{nft_bin}, 'list', 'table', 'inet', 'trapguard');
+    if ($rc != 0) {
+        $self->_run_tool($self->{nft_bin}, 'add', 'table', 'inet', 'trapguard');
+        $self->_run_tool($self->{nft_bin}, 'add', 'set', 'inet', 'trapguard', 'blocked_v4', '{ type ipv4_addr; flags timeout; }');
+        $self->_run_tool($self->{nft_bin}, 'add', 'set', 'inet', 'trapguard', 'blocked_v6', '{ type ipv6_addr; flags timeout; }');
+        $self->_run_tool($self->{nft_bin}, 'add', 'chain', 'inet', 'trapguard', 'input', '{ type filter hook input priority -10; policy accept; }');
+        $self->_run_tool($self->{nft_bin}, 'add', 'rule', 'inet', 'trapguard', 'input', 'ip', 'saddr', '@blocked_v4', 'drop');
+        $self->_run_tool($self->{nft_bin}, 'add', 'rule', 'inet', 'trapguard', 'input', 'ip6', 'saddr', '@blocked_v6', 'drop');
+    }
+    $self->{_nft_ready} = 1;
+    return 1;
+}
+
+sub _ban_nftables {
+    my ($self, $ip, $ban_mode) = @_;
+    return (0, 'csf_error', 'error', 'nft binary not found') unless defined $self->{nft_bin};
+    $self->_ensure_nftables_schema();
+
+    my $set = ($ip =~ /:/) ? 'blocked_v6' : 'blocked_v4';
+    my $elem = ($ban_mode eq 'temporary')
+        ? "{ $ip timeout " . int($self->{temp_ban_ttl}) . 's }'
+        : "{ $ip }";
+
+    my ($rc, $out) = $self->_run_tool($self->{nft_bin}, 'add', 'element', 'inet', 'trapguard', $set, $elem);
+    $out =~ s/\s+\z//;
+    # Self-heal if inet trapguard table/set was flushed externally (e.g. firewalld reload)
+    if ($rc != 0 && $out =~ /No such file or directory|does not exist/i) {
+        $self->{_nft_ready} = 0;
+        $self->_ensure_nftables_schema();
+        ($rc, $out) = $self->_run_tool($self->{nft_bin}, 'add', 'element', 'inet', 'trapguard', $set, $elem);
+        $out =~ s/\s+\z//;
+    }
+    return (1, 'blocked', $ban_mode, $out || "added $ip to nftables inet trapguard $set ($ban_mode)") if $rc == 0;
+    return (1, 'already_blocked', $ban_mode, $out) if $out =~ /exists/i;
+    return (0, 'csf_error', 'error', $out || "nft exited $rc");
+}
+
+sub _ban_iptables {
+    my ($self, $ip, $ban_mode, $comment, $now) = @_;
+
+    my ($v4, $v6) = $self->_iptables_family($ip);
+    return (0, 'csf_error', 'error', 'iptables binary not found') unless ($v4 && defined $self->{iptables_bin})
+                                                                       || ($v6 && defined $self->{ip6tables_bin});
+
+    # Already present? Check exact stored comment rule first, then plain rule (-w 5 waits for xtables lock)
+    my $have = 0;
+    my $prev = $self->{_ipt_expiry}{$ip};
+    my $prev_comment = (ref($prev) eq 'HASH') ? $prev->{comment} : undef;
+
+    if ($v4 && defined $self->{iptables_bin}) {
+        if (defined $prev_comment && $prev_comment ne '') {
+            my ($rc_c) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5', '-m', 'comment', '--comment', $prev_comment);
+            $have = 1 if $rc_c == 0;
+        }
+        if (!$have) {
+            my ($rc) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5');
+            $have = 1 if $rc == 0;
+        }
+    }
+    if (!$have && $v6 && defined $self->{ip6tables_bin}) {
+        if (defined $prev_comment && $prev_comment ne '') {
+            my ($rc_c) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5', '-m', 'comment', '--comment', $prev_comment);
+            $have = 1 if $rc_c == 0;
+        }
+        if (!$have) {
+            my ($rc) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5');
+            $have = 1 if $rc == 0;
+        }
+    }
+
+    if ($have) {
+        $self->_note_ipt_expiry($ip, $ban_mode, $now, $prev_comment || $comment);
+        return (1, 'already_blocked', $ban_mode, 'rule already present');
+    }
+
+    my @insert_rc;
+    if ($v4 && defined $self->{iptables_bin}) {
+        my ($rc, $out) = $self->_run_tool($self->{iptables_bin},
+            '-I', 'INPUT', '1', '-s', $ip, '-j', 'DROP', '-w', '5',
+            '-m', 'comment', '--comment', $comment);
+        push @insert_rc, $rc;
+    }
+    if ($v6 && defined $self->{ip6tables_bin}) {
+        my ($rc, $out) = $self->_run_tool($self->{ip6tables_bin},
+            '-I', 'INPUT', '1', '-s', $ip, '-j', 'DROP', '-w', '5',
+            '-m', 'comment', '--comment', $comment);
+        push @insert_rc, $rc;
+    }
+
+    if (grep { $_ != 0 } @insert_rc) {
+        return (0, 'csf_error', 'error', 'iptables insert failed');
+    }
+
+    $self->_note_ipt_expiry($ip, $ban_mode, $now, $comment);
+    return (1, 'blocked', $ban_mode, 'dropped via iptables INPUT');
+}
+
+sub _note_ipt_expiry {
+    my ($self, $ip, $ban_mode, $now, $comment) = @_;
+    my $expiry = ($ban_mode eq 'temporary') ? ($now + int($self->{temp_ban_ttl})) : 0;
+    $self->{_ipt_expiry}{$ip} = {
+        expiry  => $expiry,
+        comment => (defined $comment ? $comment : ''),
+    };
+    $self->_save_iptables_state();
+}
+
+sub _iptables_family {
+    my ($self, $ip) = @_;
+    my ($family, undef) = TrapGuard::IP::pack_ip($ip);
+    return (1, 0) if $family == 4;
+    return (0, 1) if $family == 6;
+    return (0, 0);
+}
+
+sub _run_csf_tool {
+    my ($self, @args) = @_;
+    my $csf = TrapGuard::CSF->new(
+        csf_bin => $self->{csf_bin},
+        record_history => 0,
+        history_file => $self->{history_file},
+    );
+    my ($rc, $out) = $csf->_run_csf(@args);
+    return ($rc, $out);
+}
+
+sub _run_tool {
+    my ($self, $bin, @args) = @_;
+    return (127, 'binary not set') unless defined $bin && -x $bin;
+
+    pipe(my $rfh, my $wfh) or return (1, "pipe() failed: $!");
+    my $pid = fork();
+    if (!defined $pid) {
+        close $rfh; close $wfh;
+        return (1, "fork() failed: $!");
+    }
+
+    if ($pid == 0) {
+        close $rfh;
+        open(STDIN,  '<', '/dev/null');
+        open(STDOUT, '>&', $wfh) or POSIX::_exit(126);
+        open(STDERR, '>&', $wfh) or POSIX::_exit(126);
+        close $wfh;
+        {
+            no warnings 'exec';
+            exec { $bin } ($bin, @args);
+        }
+        print STDERR "exec($bin) failed: $!\n";
+        POSIX::_exit(127);
+    }
+
+    close $wfh;
+    my $output = '';
+    my $timeout = 15;
+    eval {
+        local $SIG{ALRM} = sub { die "TIMEOUT\n" };
+        alarm($timeout);
+        while (my $line = <$rfh>) {
+            $output .= $line if length($output) < 8192;
+        }
+        alarm(0);
+    };
+    my $err = $@;
+    alarm(0);
+    close $rfh;
+
+    if ($err && $err eq "TIMEOUT\n") {
+        kill('TERM', $pid);
+        select(undef, undef, undef, 0.2);
+        kill('KILL', $pid) if waitpid($pid, WNOHANG) == 0;
+    }
+    waitpid($pid, 0);
+    return ($? >> 8, $output);
+}
+
+# ---------------------------------------------------------------------------
+# iptables temporary-ban state persistence
+# ---------------------------------------------------------------------------
+
+sub _load_iptables_state {
+    my ($self) = @_;
+    my $file = $self->{iptables_state_file};
+    return unless defined $file && -f $file;
+    my $raw = TrapGuard::Config::read_text_file($file);
+    my $parsed = eval { JSON::PP->new->utf8->decode($raw) };
+    $self->{_ipt_expiry} = (ref($parsed) eq 'HASH') ? {%{$parsed}} : {};
+}
+
+sub _save_iptables_state {
+    my ($self) = @_;
+    my $file = $self->{iptables_state_file};
+    return unless defined $file && $file ne '';
+    my $json = JSON::PP->new->utf8->canonical->encode($self->{_ipt_expiry});
+    eval { TrapGuard::Config::write_file_atomic($file, $json . "\n", 0600); };
+}
+
+# ---------------------------------------------------------------------------
+# Shared event history (same schema the CSF driver/WHM UI already uses)
+# ---------------------------------------------------------------------------
+
+sub _record_event {
+    my ($self, $record) = @_;
+    my $file = $self->{history_file};
+    return unless defined $file && $file ne '';
+
+    my $line = JSON::PP->new->utf8->canonical->encode($record) . "\n";
+    eval { TrapGuard::Config::append_line_locked($file, $line, 0640); };
+    if ($@) {
+        $self->{logger}->('error', "Failed writing history event to $file: $@");
+        return;
+    }
+
+    $self->{_writes_since_trim}++;
+    if ($self->{_writes_since_trim} >= 100) {
+        $self->{_writes_since_trim} = 0;
+        TrapGuard::CSF::trim_history_file($self->{history_file}, $self->{max_history_entries});
+    }
+}
+
+1;

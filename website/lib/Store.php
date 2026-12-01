@@ -1,0 +1,2285 @@
+<?php
+declare(strict_types=1);
+
+namespace TrapGuard;
+
+final class Store
+{
+    public string $dataDir;
+    private string $blacklistFile;
+    private string $nodesFile;
+    private string $tokensFile;
+    private string $securityFile;
+    private string $allowlistFile;
+    private string $rateLimitsFile;
+    private string $regRateLimitFile;
+    private string $nonceCacheFile;
+    private string $submitterBlocksFile;
+    private string $submitterAbuseFile;
+    private string $rulesFile;
+    private string $rulesMetaFile;
+    private string $dailyDir;
+    private string $ipDir;
+    private string $lockFile;
+
+    private const CLOUDFLARE_CIDRS = [
+        // IPv4 (15 official ranges)
+        '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+        '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+        '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+        '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+        // IPv6 (7 official ranges)
+        '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32',
+        '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
+    ];
+
+    private const MASTER_PROTECTED_CIDRS = [
+        // Private / loopback / non-routable
+        '127.0.0.0/8', '0.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
+        '100.64.0.0/10', '169.254.0.0/16', '224.0.0.0/4', '240.0.0.0/4',
+        '::1/128', '::/128', 'fe80::/10', 'ff00::/8', 'fc00::/7',
+        // Major Public DNS resolvers
+        '1.1.1.1/32', '1.0.0.1/32', '8.8.8.8/32', '8.8.4.4/32',
+        '9.9.9.9/32', '149.112.112.112/32', '208.67.222.222/32', '208.67.220.220/32',
+        '2606:4700:4700::1111/128', '2606:4700:4700::1001/128',
+        '2001:4860:4860::8888/128', '2001:4860:4860::8844/128',
+        // Major verified search crawlers (Googlebot / Bingbot)
+        '66.249.64.0/19', '157.55.39.0/24', '40.77.167.0/24', '207.46.13.0/24',
+    ];
+
+    private const BENIGN_PATHS = [
+        '/', '/index.html', '/index.htm', '/index.php', '/robots.txt',
+        '/favicon.ico', '/sitemap.xml', '/ads.txt', '/humans.txt',
+    ];
+
+    private const VALID_HTTP_METHODS = [
+        'GET', 'POST', 'HEAD', 'PUT', 'DELETE', 'OPTIONS', 'PATCH', 'PROPFIND', 'CONNECT', 'TRACE',
+    ];
+
+    public function __construct(?string $dataDir = null)
+    {
+        if ($dataDir === null || $dataDir === '') {
+            $parent = dirname(__DIR__, 2);
+            $outside = $parent . '/trapguard_data';
+            if ((is_dir($outside) && is_writable($outside)) || (is_writable($parent) && @mkdir($outside, 0750, true))) {
+                $dataDir = $outside;
+            } else {
+                $dataDir = dirname(__DIR__) . '/storage';
+            }
+        }
+
+        $this->dataDir             = rtrim($dataDir, '/');
+        $this->blacklistFile       = $this->dataDir . '/master_blacklist.json';
+        $this->nodesFile           = $this->dataDir . '/nodes.json';
+        $this->tokensFile          = $this->dataDir . '/tokens.json';
+        $this->securityFile        = $this->dataDir . '/security_settings.json';
+        $this->allowlistFile       = $this->dataDir . '/master_allowlist.conf';
+        $this->rateLimitsFile      = $this->dataDir . '/rate_limits.json';
+        $this->regRateLimitFile    = $this->dataDir . '/reg_ratelimit.json';
+        $this->nonceCacheFile      = $this->dataDir . '/nonce_cache.json';
+        $this->submitterBlocksFile = $this->dataDir . '/submitter_blocks.json';
+        $this->submitterAbuseFile  = $this->dataDir . '/submitter_abuse.json';
+        $this->rulesFile           = $this->dataDir . '/master_rules.conf';
+        $this->rulesMetaFile       = $this->dataDir . '/master_rules.meta.json';
+        $this->dailyDir            = $this->dataDir . '/daily';
+        $this->ipDir               = $this->dataDir . '/ip_history';
+        $this->lockFile            = $this->dataDir . '/store.lock';
+
+        foreach ([$this->dataDir, $this->dailyDir, $this->ipDir] as $d) {
+            if (!is_dir($d)) {
+                @mkdir($d, 0750, true);
+            }
+        }
+
+        $this->seedMasterRulesIfMissing();
+        $this->seedAllowlistIfMissing();
+    }
+
+    public static function defaultSecuritySettings(): array
+    {
+        return [
+            'open_registration'         => true,
+            'quorum_required'           => 2,
+            'require_log_proof'         => true,
+            'probation_per_min'         => 10,
+            'probation_per_hour'        => 50,
+            'probation_per_day'         => 200,
+            'probation_max_batch'       => 25,
+            'trusted_per_min'           => 30,
+            'trusted_per_hour'          => 250,
+            'trusted_per_day'           => 1500,
+            'trusted_max_batch'         => 100,
+            'dup_cooldown_sec'          => 600,
+            'fraud_strikes_probation'   => 10,
+            'fraud_strikes_trusted'     => 50,
+            'submitter_block_threshold' => 10,
+            'auto_blacklist_flooders'   => true,
+            'reg_per_ip_24h'            => 3,
+            'reg_per_subnet_24h'        => 5,
+            'ip_decay_days'             => 0,
+            'public_api_per_min'        => 60,
+        ];
+    }
+
+    public function getOrCreateSecret(string $name): string
+    {
+        $file = $this->dataDir . '/' . preg_replace('/[^a-z0-9_]/', '', $name);
+        if (is_file($file)) {
+            $s = trim((string)@file_get_contents($file));
+            if (strlen($s) >= 32) return $s;
+        }
+        $secret = bin2hex(random_bytes(32));
+        $this->writeAtomic($file, $secret . "\n", 0600);
+        return $secret;
+    }
+
+    public static function normalizeIp(?string $raw): ?string
+    {
+        if ($raw === null) return null;
+        $ip = trim($raw);
+        if (preg_match('/^\[([^\]]+)\]$/', $ip, $m)) $ip = $m[1];
+        $ip = preg_replace('/%\S+$/', '', $ip);
+        if ($ip === '' || strlen($ip) > 64) return null;
+
+        $packed = @inet_pton($ip);
+        if ($packed === false) return null;
+
+        // Unwrap IPv4-mapped IPv6 ::ffff:a.b.c.d
+        if (strlen($packed) === 16 && substr($packed, 0, 12) === str_repeat("\x00", 10) . "\xff\xff") {
+            return inet_ntop(substr($packed, 12, 4)) ?: null;
+        }
+        $norm = @inet_ntop($packed);
+        return $norm !== false ? strtolower($norm) : null;
+    }
+
+    public static function ipInCidr(string $rawIp, string $cidr): bool
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return false;
+        $ipBin = @inet_pton($ip);
+        if ($ipBin === false) return false;
+
+        $parts = explode('/', trim($cidr), 2);
+        $netIp = self::normalizeIp($parts[0]);
+        if ($netIp === null) return false;
+        $netBin = @inet_pton($netIp);
+        if ($netBin === false || strlen($netBin) !== strlen($ipBin)) return false;
+
+        $maxBits = strlen($ipBin) * 8;
+        $bits = isset($parts[1]) ? (int)$parts[1] : $maxBits;
+        if ($bits < 0 || $bits > $maxBits) return false;
+
+        $fullBytes = intdiv($bits, 8);
+        $remBits   = $bits % 8;
+
+        if ($fullBytes > 0 && substr($ipBin, 0, $fullBytes) !== substr($netBin, 0, $fullBytes)) {
+            return false;
+        }
+        if ($remBits > 0) {
+            $mask = (0xFF << (8 - $remBits)) & 0xFF;
+            if ((ord($ipBin[$fullBytes]) & $mask) !== (ord($netBin[$fullBytes]) & $mask)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static function isCloudflareIp(?string $rawIp): bool
+    {
+        if ($rawIp === null || $rawIp === '') return false;
+        foreach (self::CLOUDFLARE_CIDRS as $c) {
+            if (self::ipInCidr($rawIp, $c)) return true;
+        }
+        return false;
+    }
+
+    public static function ipSubnetKey(?string $rawIp): string
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return 'unknown';
+        $bin = @inet_pton($ip);
+        if ($bin === false) return 'unknown';
+        if (strlen($bin) === 4) {
+            $o = unpack('C4', $bin);
+            return "{$o[1]}.{$o[2]}.{$o[3]}.0/24";
+        }
+        $g = unpack('n8', $bin);
+        return sprintf('%x:%x:%x::/48', $g[1], $g[2], $g[3]);
+    }
+
+    public static function sanitizePublicPath(?string $path): string
+    {
+        if ($path === null || $path === '') return '/';
+        return (string)preg_replace('/\btgdecoy[a-z0-9_]+\b/i', '[decoy-login-trap]', $path);
+    }
+
+    // -----------------------------------------------------------------------
+    // Security Settings & Master Protected Allowlist
+    // -----------------------------------------------------------------------
+    private function seedAllowlistIfMissing(): void
+    {
+        if (is_file($this->allowlistFile)) return;
+        $seed = "# TrapGuard Master Protected Allowlist\n"
+              . "# One IPv4/IPv6 address or CIDR per line. These can NEVER be blacklisted.\n"
+              . "# Built-in protections (RFC1918, Loopback, all 22 Cloudflare CIDRs, Public DNS,\n"
+              . "# Googlebot/Bingbot, and active registered servers) are always enforced.\n";
+        $this->writeAtomic($this->allowlistFile, $seed, 0640);
+    }
+
+    public function getSecuritySettings(): array
+    {
+        return array_merge(self::defaultSecuritySettings(), $this->readJsonHash($this->securityFile));
+    }
+
+    public function saveSecuritySettings(array $in): array
+    {
+        $s = $this->getSecuritySettings();
+        foreach (['open_registration', 'require_log_proof', 'auto_blacklist_flooders'] as $bk) {
+            if (array_key_exists($bk, $in)) $s[$bk] = !empty($in[$bk]);
+        }
+        $bounds = [
+            'quorum_required'           => [1, 10],
+            'probation_per_min'         => [1, 500],
+            'probation_per_hour'        => [1, 5000],
+            'probation_per_day'         => [1, 20000],
+            'probation_max_batch'       => [1, 200],
+            'trusted_per_min'           => [1, 1000],
+            'trusted_per_hour'          => [1, 10000],
+            'trusted_per_day'           => [1, 50000],
+            'trusted_max_batch'         => [1, 200],
+            'dup_cooldown_sec'          => [0, 86400],
+            'fraud_strikes_probation'   => [2, 100],
+            'fraud_strikes_trusted'     => [5, 500],
+            'submitter_block_threshold' => [3, 200],
+            'reg_per_ip_24h'            => [1, 50],
+            'reg_per_subnet_24h'        => [1, 100],
+            'ip_decay_days'             => [0, 3650],
+            'public_api_per_min'        => [10, 600],
+        ];
+        foreach ($bounds as $k => [$lo, $hi]) {
+            if (isset($in[$k]) && is_numeric($in[$k])) {
+                $v = (int)$in[$k];
+                $s[$k] = max($lo, min($hi, $v));
+            }
+        }
+        return $this->withLock(function () use ($s): array {
+            $this->writeJsonHash($this->securityFile, $s);
+            return [true, 'Saved anti-abuse & per-server throttling settings.', $s];
+        });
+    }
+
+    public function getMasterAllowlist(): string
+    {
+        return is_file($this->allowlistFile) ? (string)@file_get_contents($this->allowlistFile) : '';
+    }
+
+    public function saveMasterAllowlist(string $text): array
+    {
+        $text = str_replace("\r\n", "\n", $text);
+        if ($text !== '' && !str_ends_with($text, "\n")) $text .= "\n";
+        $cnt = 0;
+        $errs = [];
+        foreach (preg_split('/\n/', $text) ?: [] as $i => $raw) {
+            $line = trim((string)preg_replace('/#.*$/', '', $raw));
+            if ($line === '') continue;
+            $parts = explode('/', $line, 2);
+            $ip = self::normalizeIp($parts[0]);
+            if ($ip === null) {
+                $errs[] = 'Line ' . ($i + 1) . ": invalid IP/CIDR '$line'";
+                continue;
+            }
+            if (isset($parts[1])) {
+                $max = str_contains($ip, ':') ? 128 : 32;
+                if (!ctype_digit($parts[1]) || (int)$parts[1] > $max) {
+                    $errs[] = 'Line ' . ($i + 1) . ": invalid prefix length in '$line'";
+                    continue;
+                }
+            }
+            $cnt++;
+        }
+        if ($errs) return [false, 'Invalid allowlist: ' . implode(' | ', $errs)];
+        return $this->withLock(function () use ($text, $cnt): array {
+            $this->writeAtomic($this->allowlistFile, $text, 0640);
+            return [true, "Saved Master Protected Allowlist ($cnt custom entries)."];
+        });
+    }
+
+    public function isProtectedIp(string $rawIp, string $remoteAddr = '', ?array $tokens = null, bool $skipFleet = false): array
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return [true, 'invalid_ip'];
+
+        foreach (self::MASTER_PROTECTED_CIDRS as $c) {
+            if (self::ipInCidr($ip, $c)) return [true, "protected_range:$c"];
+        }
+        if (self::isCloudflareIp($ip)) {
+            return [true, 'cloudflare_edge'];
+        }
+        if (is_file($this->allowlistFile)) {
+            $lines = @file($this->allowlistFile, FILE_IGNORE_NEW_LINES) ?: [];
+            foreach ($lines as $raw) {
+                $line = trim((string)preg_replace('/#.*$/', '', $raw));
+                if ($line !== '' && self::ipInCidr($ip, $line)) {
+                    return [true, "master_allowlist:$line"];
+                }
+            }
+        }
+        if (!$skipFleet) {
+            if ($remoteAddr !== '') {
+                $ra = self::normalizeIp($remoteAddr);
+                if ($ra !== null && $ra === $ip) return [true, 'submitter_self_ip'];
+            }
+            $serverIp = self::normalizeIp((string)($_SERVER['SERVER_ADDR'] ?? ''));
+            if ($serverIp !== null && $serverIp === $ip) return [true, 'master_server_ip'];
+
+            $toks = $tokens ?? $this->readJsonHash($this->tokensFile);
+            foreach ($toks as $t) {
+                if (($t['status'] ?? '') !== 'active') continue;
+                $rip = self::normalizeIp((string)($t['registered_ip'] ?? ''));
+                if ($rip !== null && $rip === $ip) return [true, 'registered_server_ip'];
+            }
+        }
+        return [false, ''];
+    }
+
+    // -----------------------------------------------------------------------
+    // Unique Per-Install Server Tokens, HMAC Verification & Submitter Blocks
+    // -----------------------------------------------------------------------
+    public function tierQuotas(string $tier): array
+    {
+        $s = $this->getSecuritySettings();
+        if ($tier === 'trusted') {
+            return [
+                'per_min'   => (int)($s['trusted_per_min']   ?? 30),
+                'per_hour'  => (int)($s['trusted_per_hour']  ?? 250),
+                'per_day'   => (int)($s['trusted_per_day']   ?? 1500),
+                'max_batch' => (int)($s['trusted_max_batch'] ?? 100),
+            ];
+        }
+        return [
+            'per_min'   => (int)($s['probation_per_min']   ?? 10),
+            'per_hour'  => (int)($s['probation_per_hour']  ?? 50),
+            'per_day'   => (int)($s['probation_per_day']   ?? 200),
+            'max_batch' => (int)($s['probation_max_batch'] ?? 25),
+        ];
+    }
+
+    public function registerServerToken(array $payload, string $remoteAddr = '', bool $enrolled = false, bool $adminMint = false): array
+    {
+        $s   = $this->getSecuritySettings();
+        $now = time();
+
+        if (!$adminMint && $remoteAddr !== '') {
+            [$blk, $brec] = $this->isSubmitterBlocked($remoteAddr);
+            if ($blk) {
+                return ['ok' => false, 'http_code' => 403, 'error' => 'submitter_ip_blocked', 'reason' => (string)($brec['reason'] ?? 'Blocked for abuse')];
+            }
+        }
+
+        if (!$adminMint && !$enrolled && empty($s['open_registration'])) {
+            if ($remoteAddr !== '') $this->recordSubmitterAbuse($remoteAddr, 2, 'registration_closed');
+            return ['ok' => false, 'http_code' => 403, 'error' => 'registration_closed', 'reason' => 'Master server requires an enrollment key to register new servers.'];
+        }
+
+        return $this->withLock(function () use ($payload, $remoteAddr, $enrolled, $adminMint, $s, $now): array {
+            if (!$adminMint && !$enrolled && $remoteAddr !== '') {
+                $rl     = $this->readJsonHash($this->regRateLimitFile);
+                $subnet = self::ipSubnetKey($remoteAddr);
+                $cutoff = $now - 86400;
+                $ipTs   = array_values(array_filter((array)($rl["ip:$remoteAddr"] ?? []), fn($t) => (int)$t > $cutoff));
+                $subTs  = array_values(array_filter((array)($rl["sub:$subnet"]    ?? []), fn($t) => (int)$t > $cutoff));
+
+                $maxIp  = (int)($s['reg_per_ip_24h']     ?? 3);
+                $maxSub = (int)($s['reg_per_subnet_24h'] ?? 5);
+                if (count($ipTs) >= $maxIp || count($subTs) >= $maxSub) {
+                    $this->recordSubmitterAbuseUnlocked($remoteAddr, 5, 'registration_flood', $now, $s);
+                    return [
+                        'ok'          => false,
+                        'http_code'   => 429,
+                        'error'       => 'registration_rate_limited',
+                        'reason'      => "Too many server registrations from this IP/subnet (max $maxIp/24h per IP, $maxSub/24h per subnet)",
+                        'retry_after' => 3600,
+                    ];
+                }
+                $ipTs[]  = $now;
+                $subTs[] = $now;
+                $rl["ip:$remoteAddr"] = $ipTs;
+                $rl["sub:$subnet"]    = $subTs;
+                $this->writeJsonHash($this->regRateLimitFile, $rl, 0600);
+            }
+
+            $rawToken      = 'tgs_' . bin2hex(random_bytes(32));
+            $tokenHash     = hash('sha256', $rawToken);
+            $tokenId       = substr($rawToken, 0, 12);
+            $signingSecret = bin2hex(random_bytes(32));
+
+            $tokens = $this->readJsonHash($this->tokensFile);
+            $nodes  = $this->readJsonHash($this->nodesFile);
+
+            $baseNode = $this->cleanNode((string)($payload['node'] ?? $payload['hostname'] ?? ('server-' . substr($tokenId, 4))));
+            $used = [];
+            foreach ($tokens as $tk) { $used[(string)($tk['node'] ?? '')] = true; }
+            $node = isset($used[$baseNode]) ? $this->cleanNode($baseNode . '-' . substr($tokenId, 4, 6)) : $baseNode;
+
+            $tier = ($adminMint && (($payload['trust_tier'] ?? '') === 'probation')) ? 'probation'
+                  : (($adminMint || $enrolled) ? 'trusted' : 'probation');
+
+            $iso    = gmdate('Y-m-d\TH:i:s\Z', $now);
+            $subnet = $remoteAddr !== '' ? self::ipSubnetKey($remoteAddr) : 'admin-minted';
+            $plat   = $this->cleanStr((string)($payload['platform'] ?? 'Linux'), 100);
+            $panel  = $this->cleanStr((string)($payload['panel'] ?? 'Standalone Linux'), 64);
+            $driver = strtolower($this->cleanStr((string)($payload['driver'] ?? 'auto'), 24));
+
+            $tokens[$tokenHash] = [
+                'token_id'          => $tokenId,
+                'token_hash'        => $tokenHash,
+                'signing_secret'    => $signingSecret,
+                'node'              => $node,
+                'hostname'          => $this->cleanStr((string)($payload['hostname'] ?? $node), 120),
+                'install_id'        => $this->cleanStr((string)($payload['install_id'] ?? ''), 64),
+                'platform'          => $plat,
+                'panel'             => $panel,
+                'driver'            => $driver,
+                'version'           => $this->cleanStr((string)($payload['version'] ?? '1.0.0'), 24),
+                'trust_tier'        => $tier,
+                'status'            => 'active',
+                'registered_ip'     => $remoteAddr,
+                'registered_subnet' => $subnet,
+                'source_ips_24h'    => $remoteAddr !== '' ? [$remoteAddr => $now] : [],
+                'created_at'        => $iso,
+                'created_ts'        => $now,
+                'last_used_at'      => $iso,
+                'last_used_ts'      => $now,
+                'total_submitted'   => 0,
+                'total_accepted'    => 0,
+                'total_rejected'    => 0,
+                'total_throttled'   => 0,
+                'fraud_strikes'     => 0,
+                'suspend_reason'    => '',
+            ];
+            $this->writeJsonHash($this->tokensFile, $tokens, 0600);
+
+            $nodes[$node] = [
+                'node'            => $node,
+                'token_id'        => $tokenId,
+                'trust_tier'      => $tier,
+                'token_status'    => 'active',
+                'hostname'        => $this->cleanStr((string)($payload['hostname'] ?? $node), 120),
+                'platform'        => $plat,
+                'panel'           => $panel,
+                'last_driver'     => $driver,
+                'version'         => $this->cleanStr((string)($payload['version'] ?? '1.0.0'), 24),
+                'first_seen'      => $iso,
+                'last_seen'       => $iso,
+                'last_ts'         => $now,
+                'last_checkin'    => $iso,
+                'last_checkin_ts' => $now,
+                'total_events'    => 0,
+                'remote_addr'     => $remoteAddr,
+            ];
+            $this->writeJsonHash($this->nodesFile, $nodes);
+
+            return [
+                'ok'              => true,
+                'http_code'       => 201,
+                'token'           => $rawToken,
+                'token_id'        => $tokenId,
+                'signing_secret'  => $signingSecret,
+                'node'            => $node,
+                'trust_tier'      => $tier,
+                'quotas'          => $this->tierQuotas($tier),
+                'quorum_required' => (int)($s['quorum_required'] ?? 2),
+            ];
+        });
+    }
+
+    public function authenticateAgent(string $rawToken, string $remoteAddr, string $legacyAgentKey, bool $countAbuse = true): array
+    {
+        $now = time();
+        if ($remoteAddr !== '') {
+            [$blk, $brec] = $this->isSubmitterBlocked($remoteAddr);
+            if ($blk) {
+                return ['ok' => false, 'http_code' => 403, 'error' => 'submitter_ip_blocked', 'reason' => (string)($brec['reason'] ?? 'Submitter IP blocked for abuse')];
+            }
+        }
+        if ($rawToken === '') {
+            if ($remoteAddr !== '' && $countAbuse) $this->recordSubmitterAbuse($remoteAddr, 1, 'missing_auth');
+            return ['ok' => false, 'http_code' => 401, 'error' => 'unauthorized'];
+        }
+
+        if (preg_match('/^tgs_[0-9a-f]{32,128}$/i', $rawToken)) {
+            $hash = hash('sha256', $rawToken);
+            return $this->withLock(function () use ($hash, $remoteAddr, $countAbuse, $now): array {
+                $tokens = $this->readJsonHash($this->tokensFile);
+                $t = $tokens[$hash] ?? null;
+                if (!is_array($t)) {
+                    if ($remoteAddr !== '' && $countAbuse) {
+                        $this->recordSubmitterAbuseUnlocked($remoteAddr, 2, 'invalid_token', $now, $this->getSecuritySettings());
+                    }
+                    return ['ok' => false, 'http_code' => 401, 'error' => 'invalid_token'];
+                }
+                if (($t['status'] ?? '') !== 'active') {
+                    return [
+                        'ok'        => false,
+                        'http_code' => 403,
+                        'error'     => 'token_' . ($t['status'] ?? 'revoked'),
+                        'reason'    => (string)($t['suspend_reason'] ?: 'Server token is not active'),
+                    ];
+                }
+                if ($remoteAddr !== '') {
+                    $sips = is_array($t['source_ips_24h'] ?? null) ? $t['source_ips_24h'] : [];
+                    $cutoff = $now - 86400;
+                    foreach ($sips as $k => $ts) { if ((int)$ts < $cutoff) unset($sips[$k]); }
+                    $sips[$remoteAddr] = $now;
+                    $t['source_ips_24h'] = $sips;
+
+                    if (count($sips) > 4) {
+                        $t['status']         = 'suspended';
+                        $t['suspend_reason'] = 'Auto-suspended: token used from ' . count($sips) . ' distinct IPs in 24h (possible theft/sharing)';
+                        $tokens[$hash] = $t;
+                        $this->writeJsonHash($this->tokensFile, $tokens, 0600);
+                        return ['ok' => false, 'http_code' => 403, 'error' => 'token_suspended', 'reason' => $t['suspend_reason']];
+                    }
+                    if (($t['registered_ip'] ?? '') === '') {
+                        $t['registered_ip']     = $remoteAddr;
+                        $t['registered_subnet'] = self::ipSubnetKey($remoteAddr);
+                    }
+                }
+                $t['last_used_at'] = gmdate('Y-m-d\TH:i:s\Z', $now);
+                $t['last_used_ts'] = $now;
+                $tokens[$hash] = $t;
+                $this->writeJsonHash($this->tokensFile, $tokens, 0600);
+
+                return [
+                    'ok'                => true,
+                    'token_id'          => (string)$t['token_id'],
+                    'token_hash'        => $hash,
+                    'node'              => (string)$t['node'],
+                    'trust_tier'        => (string)($t['trust_tier'] ?? 'probation'),
+                    'signing_secret'    => (string)($t['signing_secret'] ?? ''),
+                    'is_legacy_key'     => false,
+                    'registered_subnet' => (string)($t['registered_subnet'] ?: self::ipSubnetKey($remoteAddr)),
+                ];
+            });
+        }
+
+        if ($legacyAgentKey !== '' && hash_equals($legacyAgentKey, $rawToken)) {
+            return [
+                'ok'                => true,
+                'token_id'          => 'legacy_agent_key',
+                'token_hash'        => 'legacy_agent_key',
+                'node'              => '',
+                'trust_tier'        => 'trusted',
+                'signing_secret'    => '',
+                'is_legacy_key'     => true,
+                'registered_subnet' => self::ipSubnetKey($remoteAddr),
+            ];
+        }
+
+        if ($remoteAddr !== '' && $countAbuse) $this->recordSubmitterAbuse($remoteAddr, 2, 'invalid_token');
+        return ['ok' => false, 'http_code' => 401, 'error' => 'unauthorized'];
+    }
+
+    public function verifyRequestSignature(array $auth, string $rawBody, string $remoteAddr): array
+    {
+        if (!empty($auth['is_legacy_key']) || ($auth['signing_secret'] ?? '') === '') {
+            return [true, ''];
+        }
+        $ts    = trim((string)($_SERVER['HTTP_X_TRAPGUARD_TIMESTAMP'] ?? ''));
+        $nonce = trim((string)($_SERVER['HTTP_X_TRAPGUARD_NONCE'] ?? ''));
+        $sig   = trim((string)($_SERVER['HTTP_X_TRAPGUARD_SIGNATURE'] ?? ''));
+
+        if (!preg_match('/^\d{9,12}$/', $ts) || !preg_match('/^[0-9a-fA-F]{12,64}$/', $nonce) || !preg_match('/^[0-9a-fA-F]{64}$/', $sig)) {
+            if ($remoteAddr !== '') $this->recordSubmitterAbuse($remoteAddr, 3, 'missing_or_malformed_hmac_signature');
+            return [false, 'Missing or malformed X-TrapGuard HMAC signature headers (must come from TrapGuard agent)'];
+        }
+        $now = time();
+        if (abs($now - (int)$ts) > 300) {
+            if ($remoteAddr !== '') $this->recordSubmitterAbuse($remoteAddr, 2, 'expired_hmac_timestamp');
+            return [false, 'Request timestamp outside +/-300s window'];
+        }
+        $expected = hash_hmac('sha256', "$ts\n$nonce\n$rawBody", (string)$auth['signing_secret']);
+        if (!hash_equals(strtolower($expected), strtolower($sig))) {
+            if ($remoteAddr !== '') $this->recordSubmitterAbuse($remoteAddr, 3, 'invalid_hmac_signature');
+            return [false, 'Invalid X-TrapGuard-Signature HMAC'];
+        }
+
+        $isReplay = $this->withLock(function () use ($auth, $nonce, $now): bool {
+            $cache = $this->readJsonHash($this->nonceCacheFile);
+            $cutoff = $now - 600;
+            foreach ($cache as $k => $t) { if ((int)$t < $cutoff) unset($cache[$k]); }
+            $nk = $auth['token_id'] . ':' . strtolower($nonce);
+            if (isset($cache[$nk])) return true;
+            $cache[$nk] = $now;
+            $this->writeJsonHash($this->nonceCacheFile, $cache, 0600);
+            return false;
+        });
+        if ($isReplay) {
+            if ($remoteAddr !== '') $this->recordSubmitterAbuse($remoteAddr, 3, 'replayed_request_nonce');
+            return [false, 'Replayed request nonce rejected'];
+        }
+        return [true, ''];
+    }
+
+    public function isSubmitterBlocked(string $rawIp): array
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return [false, null];
+        $blks = $this->readJsonHash($this->submitterBlocksFile);
+        $rec  = $blks[$ip] ?? null;
+        if (!is_array($rec)) return [false, null];
+        if (empty($rec['permanent']) && (int)($rec['blocked_until'] ?? 0) <= time()) {
+            return [false, null];
+        }
+        return [true, $rec];
+    }
+
+    public function listSubmitterBlocks(): array
+    {
+        $blks = $this->readJsonHash($this->submitterBlocksFile);
+        $now  = time();
+        $out  = array_values(array_filter($blks, fn($r) => is_array($r) && (!empty($r['permanent']) || (int)($r['blocked_until'] ?? 0) > $now)));
+        usort($out, fn($a, $b) => ((int)($b['blocked_ts'] ?? 0)) <=> ((int)($a['blocked_ts'] ?? 0)));
+        return $out;
+    }
+
+    public function unblockSubmitterIp(string $rawIp): array
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return [false, 'Invalid IP address'];
+        return $this->withLock(function () use ($ip): array {
+            $blks  = $this->readJsonHash($this->submitterBlocksFile);
+            $abuse = $this->readJsonHash($this->submitterAbuseFile);
+            unset($blks[$ip], $abuse[$ip]);
+            $this->writeJsonHash($this->submitterBlocksFile, $blks, 0600);
+            $this->writeJsonHash($this->submitterAbuseFile, $abuse, 0600);
+            return [true, "Unblocked submitter IP $ip and cleared abuse score."];
+        });
+    }
+
+    public function recordSubmitterAbuse(string $rawIp, int $points, string $reason): bool
+    {
+        if ($rawIp === '') return false;
+        return (bool)$this->withLock(fn() => $this->recordSubmitterAbuseUnlocked($rawIp, $points, $reason, time(), $this->getSecuritySettings()));
+    }
+
+    private function recordSubmitterAbuseUnlocked(string $rawIp, int $points, string $reason, int $now, array $settings): bool
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return false;
+
+        $abuse  = $this->readJsonHash($this->submitterAbuseFile);
+        $cutoff = $now - 3600;
+        $rec    = is_array($abuse[$ip] ?? null) ? $abuse[$ip] : ['events' => [], 'score' => 0];
+        $fresh  = array_values(array_filter((array)($rec['events'] ?? []), fn($e) => (int)($e['ts'] ?? 0) > $cutoff));
+        $fresh[] = ['ts' => $now, 'pts' => $points, 'reason' => $reason];
+        if (count($fresh) > 100) $fresh = array_slice($fresh, -100);
+
+        $score = 0;
+        foreach ($fresh as $e) $score += (int)($e['pts'] ?? 0);
+        $abuse[$ip] = ['events' => $fresh, 'score' => $score, 'last_ts' => $now, 'last_reason' => $reason];
+        $this->writeJsonHash($this->submitterAbuseFile, $abuse, 0600);
+
+        $thresh = (int)($settings['submitter_block_threshold'] ?? 10);
+        if ($score >= $thresh) {
+            $this->blockSubmitterIpUnlocked($ip, $score, $reason, $now, $settings);
+            return true;
+        }
+        return false;
+    }
+
+    private function blockSubmitterIpUnlocked(string $ip, int $score, string $reason, int $now, array $settings): void
+    {
+        $blks     = $this->readJsonHash($this->submitterBlocksFile);
+        $prev     = is_array($blks[$ip] ?? null) ? $blks[$ip] : [];
+        $offenses = (int)($prev['offenses'] ?? 0) + 1;
+        $dur      = $offenses === 1 ? 86400 : ($offenses === 2 ? 7 * 86400 : 0);
+        $perm     = $offenses >= 3;
+        $iso      = gmdate('Y-m-d\TH:i:s\Z', $now);
+
+        $blks[$ip] = [
+            'ip'            => $ip,
+            'reason'        => "Auto-blocked for flooding/fake IP submissions ($reason; abuse_score=$score)",
+            'offenses'      => $offenses,
+            'abuse_score'   => $score,
+            'blocked_at'    => $iso,
+            'blocked_ts'    => $now,
+            'blocked_until' => $perm ? 0 : ($now + $dur),
+            'expires_at'    => $perm ? 'permanent' : gmdate('Y-m-d\TH:i:s\Z', $now + $dur),
+            'permanent'     => $perm,
+        ];
+        $this->writeJsonHash($this->submitterBlocksFile, $blks, 0600);
+
+        // Auto-suspend tokens tied to this abusive IP & purge uncorroborated IPs
+        $tokens = $this->readJsonHash($this->tokensFile);
+        $rogueIds = [];
+        $changedTok = false;
+        foreach ($tokens as $th => $t) {
+            $match = (($t['registered_ip'] ?? '') === $ip) || isset($t['source_ips_24h'][$ip]);
+            if ($match && ($t['status'] ?? '') === 'active') {
+                $t['status']         = 'suspended';
+                $t['suspend_reason'] = "Submitter IP $ip auto-blocked ($reason)";
+                $tokens[$th] = $t;
+                $rogueIds[] = (string)$t['token_id'];
+                $changedTok = true;
+            }
+        }
+        if ($changedTok) $this->writeJsonHash($this->tokensFile, $tokens, 0600);
+        if ($rogueIds) $this->purgeUncorroboratedForTokensUnlocked($rogueIds, $settings);
+
+        // Optionally auto-blacklist the abusive public submitter IP itself!
+        if (!empty($settings['auto_blacklist_flooders'])) {
+            [$prot] = $this->isProtectedIp($ip, '', null, true);
+            if (!$prot) {
+                $bl  = $this->readJsonHash($this->blacklistFile);
+                $day = gmdate('Y-m-d', $now);
+                $rec = $bl[$ip] ?? [
+                    'ip' => $ip, 'status' => 'blocked', 'first_ts' => $now, 'first_seen' => $iso,
+                    'last_ts' => $now, 'last_seen' => $iso, 'hit_count' => 0,
+                    'servers' => ['master-antifraud'], 'platforms' => ['TrapGuard Master'],
+                    'reasons' => ['master-api-fake-ip-flood'], 'categories' => ['API Abuse / Fake IP Flooder'],
+                    'paths' => ['/api/v1/events'], 'reporter_tokens' => ['master-antifraud'],
+                    'reporter_subnets' => ['master'], 'trusted_reports' => 1,
+                    'last_reason' => 'master-api-fake-ip-flood', 'last_path' => '/api/v1/events',
+                    'last_domain' => 'master', 'last_server' => 'master-antifraud',
+                    'last_platform' => 'TrapGuard Master', 'last_driver' => 'master',
+                    'last_action' => 'permanent', 'last_ua' => '',
+                ];
+                $rec['status']     = 'blocked';
+                $rec['last_ts']    = $now;
+                $rec['last_seen']  = $iso;
+                $rec['hit_count']  = (int)($rec['hit_count'] ?? 0) + 1;
+                $rec['risk_score'] = 95;
+                $bl[$ip] = $rec;
+                $this->writeJsonHash($this->blacklistFile, $bl);
+
+                $line = json_encode([
+                    'ts' => $now, 'iso_time' => $iso, 'day' => $day, 'node' => 'master-antifraud',
+                    'platform' => 'TrapGuard Master', 'ip' => $ip, 'action' => 'permanent', 'driver' => 'master',
+                    'ban_mode' => 'permanent', 'ttl' => 0, 'domain' => 'master', 'path' => '/api/v1/events',
+                    'method' => 'POST', 'status' => 403, 'rule' => 'master-api-fake-ip-flood',
+                    'reason' => 'master-api-fake-ip-flood', 'category' => 'API Abuse / Fake IP Flooder',
+                    'severity' => 'critical', 'message' => "Auto-blacklisted flooding submitter ($reason)",
+                    'user_agent' => '',
+                ], JSON_UNESCAPED_SLASHES) . "\n";
+                $this->appendLocked($this->dailyDir . "/$day.jsonl", $line);
+                $this->appendLocked($this->ipHistoryPath($ip), $line);
+            }
+        }
+    }
+
+    private function purgeUncorroboratedForTokensUnlocked(array $tokenIds, array $settings): int
+    {
+        if (!$tokenIds) return 0;
+        $bad = array_flip($tokenIds);
+        $bl  = $this->readJsonHash($this->blacklistFile);
+        $quorum = (int)($settings['quorum_required'] ?? 2);
+        $purged = 0;
+
+        foreach ($bl as $ip => $r) {
+            $rt = $r['reporter_tokens'] ?? [];
+            if (!is_array($rt)) continue;
+            $hadBad = false;
+            $rem = [];
+            foreach ($rt as $tid) {
+                if (isset($bad[$tid])) $hadBad = true; else $rem[] = $tid;
+            }
+            if (!$hadBad) continue;
+            $r['reporter_tokens'] = $rem;
+            if (!$rem) {
+                unset($bl[$ip]);
+                $purged++;
+            } elseif ((int)($r['trusted_reports'] ?? 0) === 0 && count($rem) < $quorum) {
+                $r['status'] = 'pending';
+                $bl[$ip] = $r;
+                $purged++;
+            } else {
+                $bl[$ip] = $r;
+            }
+        }
+        if ($purged > 0) $this->writeJsonHash($this->blacklistFile, $bl);
+        return $purged;
+    }
+
+    public function listTokens(): array
+    {
+        $tokens = $this->readJsonHash($this->tokensFile);
+        $rl     = $this->readJsonHash($this->rateLimitsFile);
+        $now    = time();
+        $out    = [];
+        foreach ($tokens as $t) {
+            $tid = (string)($t['token_id'] ?? '');
+            $tsl = (array)($rl['tokens'][$tid] ?? []);
+            $q   = $this->tierQuotas((string)($t['trust_tier'] ?? 'probation'));
+            unset($t['signing_secret']);
+            $t['used_hour']  = count(array_filter($tsl, fn($x) => (int)$x > $now - 3600));
+            $t['limit_hour'] = $q['per_hour'];
+            $t['used_day']   = count(array_filter($tsl, fn($x) => (int)$x > $now - 86400));
+            $t['limit_day']  = $q['per_day'];
+            $acc = (int)($t['total_accepted'] ?? 0);
+            $rej = (int)($t['total_rejected'] ?? 0);
+            $str = (int)($t['fraud_strikes']  ?? 0);
+            $rep = max(0, min(100, 80 + min(20, $acc) - ($rej * 2) - ($str * 10)));
+            $t['reputation_score'] = $rep;
+            $t['ready_to_promote'] = (($t['trust_tier'] ?? '') === 'probation' && ($t['status'] ?? '') === 'active' && $acc >= 10 && $str === 0);
+            $out[] = $t;
+        }
+        usort($out, fn($a, $b) => ((int)($b['last_used_ts'] ?? 0)) <=> ((int)($a['last_used_ts'] ?? 0)));
+        return $out;
+    }
+
+    public function updateTokenState(string $tokenId, string $op): array
+    {
+        if ($tokenId === '') return [false, 'Missing token ID'];
+        return $this->withLock(function () use ($tokenId, $op): array {
+            $tokens = $this->readJsonHash($this->tokensFile);
+            $nodes  = $this->readJsonHash($this->nodesFile);
+            $found  = null;
+            foreach ($tokens as $h => $t) {
+                if (($t['token_id'] ?? '') === $tokenId) { $found = $h; break; }
+            }
+            if ($found === null) return [false, "Token $tokenId not found"];
+            $t = $tokens[$found];
+
+            if ($op === 'trust') {
+                $t['trust_tier']     = 'trusted';
+                $t['status']         = 'active';
+                $t['suspend_reason'] = '';
+                $msg = "Promoted {$t['node']} ($tokenId) to TRUSTED tier.";
+            } elseif ($op === 'probation') {
+                $t['trust_tier'] = 'probation';
+                $msg = "Moved {$t['node']} ($tokenId) to PROBATION tier.";
+            } elseif ($op === 'unsuspend') {
+                $t['status']         = 'active';
+                $t['fraud_strikes']  = 0;
+                $t['suspend_reason'] = '';
+                $msg = "Reactivated {$t['node']} ($tokenId) and reset fraud strikes.";
+            } elseif ($op === 'revoke' || $op === 'revoke_purge') {
+                $t['status']         = 'revoked';
+                $t['suspend_reason'] = 'Revoked by Master Admin';
+                $purged = $op === 'revoke_purge'
+                    ? $this->purgeUncorroboratedForTokensUnlocked([$tokenId], $this->getSecuritySettings())
+                    : 0;
+                $msg = "Revoked {$t['node']} ($tokenId)" . ($op === 'revoke_purge' ? " and purged $purged uncorroborated IP(s)." : '.');
+            } else {
+                return [false, "Unknown operation '$op'"];
+            }
+
+            $tokens[$found] = $t;
+            $this->writeJsonHash($this->tokensFile, $tokens, 0600);
+            if (isset($nodes[$t['node']])) {
+                $nodes[$t['node']]['trust_tier']   = $t['trust_tier'];
+                $nodes[$t['node']]['token_status'] = $t['status'];
+                $this->writeJsonHash($this->nodesFile, $nodes);
+            }
+            return [true, $msg];
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Genuine LogWatcher Excerpt Parser & Attack Evidence Cross-Check
+    // -----------------------------------------------------------------------
+    public static function parseAccessLogExcerpt(string $line): ?array
+    {
+        $line = trim($line);
+        if (strlen($line) < 20) return null;
+
+        // 1. Native JSON access log lines (NGINX JSON / Caddy JSON / Traefik JSON)
+        if ($line[0] === '{') {
+            $obj = json_decode($line, true);
+            if (!is_array($obj)) return null;
+            $req = is_array($obj['request'] ?? null) ? $obj['request'] : [];
+            $rawIp = (string)($req['client_ip'] ?? $req['remote_ip'] ?? $obj['remote_addr'] ?? $obj['ClientHost'] ?? $obj['client_ip'] ?? $obj['ip'] ?? '');
+            $rawIp = (string)preg_replace('/:\d+$/', '', $rawIp);
+            $ip = self::normalizeIp($rawIp);
+            if ($ip === null) return null;
+
+            $method = strtoupper((string)($req['method'] ?? $obj['request_method'] ?? $obj['method'] ?? $obj['RequestMethod'] ?? ''));
+            $target = (string)($req['uri'] ?? $obj['request_uri'] ?? $obj['uri'] ?? $obj['RequestPath'] ?? '');
+            if (($method === '' || $target === '') && is_string($obj['request'] ?? null)) {
+                if (preg_match('/^([A-Z]+)\s+(.+?)(?:\s+HTTP\/[0-9.]+)?$/', $obj['request'], $rm)) {
+                    if ($method === '') $method = strtoupper($rm[1]);
+                    if ($target === '') $target = $rm[2];
+                }
+            }
+            if ($method === '' || $target === '') return null;
+            $st = (int)($obj['status'] ?? $obj['DownstreamStatus'] ?? $obj['OriginStatus'] ?? 0);
+            return ['ip' => $ip, 'method' => $method, 'path' => $target, 'status' => $st];
+        }
+
+        // 2. Standard Apache/NGINX/LiteSpeed Combined or Vhost-prefixed (lazy target supports literal spaces in SQLi!)
+        if (!preg_match('/^(?:[A-Za-z0-9._:\-]+\s+)?([0-9a-fA-F:.]+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"([A-Z]+)\s+(.+?)(?:\s+HTTP\/[0-9.]+)?"\s+(\d{3}|-)\b/', $line, $m)) {
+            if (!preg_match('/^"?([0-9a-fA-F:.]+)"?\s+\S+\s+\S+\s+\[[^\]]+\]\s+"([A-Z]+)\s+(.+?)(?:\s+HTTP\/[0-9.]+)?"\s+(\d{3}|-)\b/', $line, $m)) {
+                return null;
+            }
+        }
+        $ip = self::normalizeIp($m[1]);
+        if ($ip === null) return null;
+        return ['ip' => $ip, 'method' => strtoupper($m[2]), 'path' => $m[3], 'status' => ctype_digit($m[4]) ? (int)$m[4] : 0];
+    }
+
+    public static function normalizeUrlPath(?string $raw): string
+    {
+        if ($raw === null || trim($raw) === '') return '/';
+        $p = trim($raw);
+        if (preg_match('#^https?://[^/?\#]*(.*)$#i', $p, $m)) {
+            $p = $m[1] !== '' ? $m[1] : '/';
+        }
+        $p = (string)preg_replace('/[?#].*$/', '', $p);
+        for ($i = 0; $i < 3; $i++) {
+            $dec = rawurldecode($p);
+            if ($dec === $p) break;
+            $p = $dec;
+        }
+        $p = str_replace(["\x00", '\\'], ['', '/'], $p);
+        if (!str_starts_with($p, '/')) $p = '/' . $p;
+        $p = (string)preg_replace('#/+#', '/', $p);
+
+        $parts = [];
+        foreach (explode('/', $p) as $seg) {
+            $seg = (string)preg_replace('/;.*$/', '', $seg);
+            if ($seg === '' || $seg === '.') continue;
+            if ($seg === '..') { array_pop($parts); continue; }
+            $parts[] = $seg;
+        }
+        $hasSlash = strlen($p) > 1 && str_ends_with($p, '/');
+        $norm = '/' . implode('/', $parts);
+        if ($hasSlash && $norm !== '/') $norm .= '/';
+        return $norm;
+    }
+
+    private static function globToRegex(string $glob, bool $allowPrefixSlash = false): string
+    {
+        $quoted = preg_quote($glob, '/');
+        $core   = str_replace(['\*', '\?'], ['.*', '.'], $quoted);
+        return $allowPrefixSlash ? '/(?:^|\/)' . $core . '$/i' : '/^' . $core . '$/i';
+    }
+
+    public static function ruleMatchesEvent(string $rule, string $rawPath, string $ua): bool
+    {
+        $rule = trim($rule);
+        if ($rule === '' || str_starts_with($rule, '#')) return false;
+
+        $parts = explode('?', $rawPath, 2);
+        $path  = self::normalizeUrlPath($parts[0]);
+        $query = isset($parts[1]) ? rawurldecode(rawurldecode($parts[1])) : '';
+        $base  = basename(rtrim($path, '/'));
+
+        if (preg_match('/^ua:regex:(.+)$/i', $rule, $m)) {
+            return $ua !== '' && @preg_match('/' . str_replace('/', '\/', $m[1]) . '/i', $ua) === 1;
+        }
+        if (preg_match('/^ua:(.+)$/i', $rule, $m)) {
+            if ($ua === '') return false;
+            $pat = $m[1];
+            if (str_contains($pat, '*') || str_contains($pat, '?')) {
+                return @preg_match(self::globToRegex($pat), $ua) === 1;
+            }
+            return stripos($ua, $pat) !== false;
+        }
+        if (preg_match('/^query:(?:regex:)?(.+)$/i', $rule, $m)) {
+            return $query !== '' && @preg_match('/' . str_replace('/', '\/', $m[1]) . '/i', $query) === 1;
+        }
+        if (preg_match('/^regex:(.+)$/i', $rule, $m)) {
+            return @preg_match('/' . str_replace('/', '\/', $m[1]) . '/i', $path) === 1;
+        }
+        if (preg_match('/^exact:(.+)$/i', $rule, $m)) {
+            return strcasecmp($path, '/' . ltrim($m[1], '/')) === 0;
+        }
+        if (str_contains($rule, '*') || str_contains($rule, '?')) {
+            if (str_contains($rule, '/')) {
+                $rel = !str_starts_with($rule, '/') && !str_starts_with($rule, '*');
+                return @preg_match(self::globToRegex($rule, $rel), $path) === 1;
+            }
+            return @preg_match(self::globToRegex($rule), $base) === 1;
+        }
+        if (str_starts_with($rule, '/') && str_ends_with($rule, '/')) {
+            $pref = rtrim($rule, '/');
+            return strcasecmp($path, $pref) === 0 || stripos($path, $pref . '/') === 0;
+        }
+        if (str_starts_with($rule, '/')) {
+            return strcasecmp($path, $rule) === 0;
+        }
+        if (str_ends_with($rule, '/')) {
+            $seg = preg_quote(rtrim($rule, '/'), '/');
+            return @preg_match('/(?:^|\/)' . $seg . '(?:\/|$)/i', $path) === 1;
+        }
+        if (str_contains($rule, '/')) {
+            $seg = preg_quote($rule, '/');
+            return @preg_match('/(?:^|\/)' . $seg . '$/i', $path) === 1;
+        }
+        return strcasecmp($base, $rule) === 0;
+    }
+
+    public function verifyEventEvidence(array $ev, array $auth, array $settings): array
+    {
+        $ip     = (string)($ev['ip'] ?? '');
+        $rule   = (string)($ev['rule'] ?? '');
+        $path   = (string)($ev['path'] ?? '/');
+        $method = strtoupper((string)($ev['method'] ?? 'GET'));
+        $status = (int)($ev['status'] ?? 0);
+        $ua     = (string)($ev['user_agent'] ?? '');
+
+        if (!in_array($method, self::VALID_HTTP_METHODS, true)) return [false, 'invalid_method'];
+
+        // 1. Genuine LogWatcher Proof (required for per-install tgs_... tokens)
+        $parsedTarget = '';
+        if (!empty($settings['require_log_proof']) && empty($auth['is_legacy_key'])) {
+            $src = strtolower((string)($ev['source'] ?? ''));
+            $lh  = (string)($ev['log_source_hash'] ?? '');
+            $ex  = (string)($ev['log_excerpt'] ?? '');
+
+            if (!in_array($src, ['logwatcher', 'daemon'], true)) return [false, 'missing_log_proof'];
+            if (!preg_match('/^[0-9a-fA-F]{64}$/', $lh)) return [false, 'missing_log_proof'];
+            if (strlen($ex) < 20) return [false, 'missing_log_proof'];
+
+            $parsed = self::parseAccessLogExcerpt($ex);
+            if ($parsed === null) return [false, 'forged_log_excerpt'];
+            if ($parsed['ip'] !== $ip) return [false, 'log_ip_mismatch'];
+            if ($parsed['method'] !== $method) return [false, 'log_method_mismatch'];
+
+            // Normalize BOTH raw log_excerpt path and submitted path identically so
+            // double-encoded, Tomcat ;param, and absolute-URI attacks NEVER fail!
+            $parsedTarget = (string)$parsed['path'];
+            $lp = self::normalizeUrlPath(self::sanitizePublicPath($parsedTarget));
+            $sp = self::normalizeUrlPath(self::sanitizePublicPath($path));
+            if (strcasecmp($lp, $sp) !== 0) return [false, 'log_path_mismatch'];
+        }
+
+        // 2. Attack Rule Evidence Cross-Check
+        if (preg_match('/honeypot/i', $rule)) {
+            if (preg_match('/(?:tgdecoy|decoy-login-trap|login\.php|\/admin\b|\/wp-admin\b)/i', $path)
+                || ($parsedTarget !== '' && preg_match('/(?:tgdecoy|decoy-login-trap|login\.php)/i', $parsedTarget))) {
+                return [true, ''];
+            }
+            return [false, 'invalid_honeypot_evidence'];
+        }
+        if (preg_match('/^burst-scan:(\d+)-errors\/(\d+)s$/i', $rule, $m)) {
+            $cnt = (int)$m[1]; $win = (int)$m[2];
+            if ($cnt < 15 || $win < 5 || $win > 600) return [false, 'invalid_burst_evidence'];
+            if ($status > 0 && !in_array($status, [400, 401, 403, 404, 405, 429], true)) return [false, 'invalid_burst_status'];
+            return [true, ''];
+        }
+
+        $targets = [$path];
+        if ($parsedTarget !== '' && $parsedTarget !== $path) $targets[] = $parsedTarget;
+        $pathNoQ = strtolower(self::normalizeUrlPath($path));
+
+        // Test against active Master Rules
+        [$rulesTxt] = $this->getMasterRules();
+        foreach (preg_split('/\r?\n/', $rulesTxt) ?: [] as $rl) {
+            $rl = trim($rl);
+            if ($rl === '' || str_starts_with($rl, '#')) continue;
+            foreach ($targets as $t) {
+                if (self::ruleMatchesEvent($rl, $t, $ua)) return [true, ''];
+            }
+        }
+
+        // Test against server's claimed custom rule (rejecting catch-all or benign homepage paths)
+        if ($rule !== '' && $rule !== 'unknown') {
+            [$valid] = self::validateRulesText($rule . "\n");
+            if ($valid) {
+                foreach ($targets as $t) {
+                    if (self::ruleMatchesEvent($rule, $t, $ua)) {
+                        if (in_array($pathNoQ, self::BENIGN_PATHS, true) && !preg_match('/^(?:ua:|query:)/i', $rule)) {
+                            return [false, 'benign_path_rejected'];
+                        }
+                        return [true, ''];
+                    }
+                }
+            }
+        }
+        return [false, 'evidence_mismatch'];
+    }
+
+    private static function isSyntheticIpFlood(array $events): bool
+    {
+        if (count($events) < 5) return false;
+        $by24 = [];
+        foreach ($events as $ev) {
+            if (!is_array($ev) || empty($ev['ip'])) continue;
+            $ip = self::normalizeIp((string)$ev['ip']);
+            if ($ip !== null && preg_match('/^(\d+\.\d+\.\d+)\.(\d+)$/', $ip, $m)) {
+                $by24[$m[1]][(int)$m[2]] = true;
+            }
+        }
+        foreach ($by24 as $octs) {
+            if (count($octs) < 5) continue;
+            $nums = array_keys($octs);
+            sort($nums, SORT_NUMERIC);
+            $run = 1;
+            for ($i = 1; $i < count($nums); $i++) {
+                if ($nums[$i] === $nums[$i - 1] + 1) {
+                    if (++$run >= 5) return true;
+                } else {
+                    $run = 1;
+                }
+            }
+        }
+        return false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Classification, Risk Score & Master Rules
+    // -----------------------------------------------------------------------
+    public static function classifyAttack(string $rule, string $path, string $ua): array
+    {
+        if (preg_match('/master-api-fake-ip-flood/i', $rule)) {
+            return ['category' => 'API Abuse / Fake IP Flooder', 'slug' => 'api_abuse', 'severity' => 'critical', 'desc' => 'Attempted to flood or poison the TrapGuard Master API with fake IP submissions'];
+        }
+        if (preg_match('/honeypot/i', $rule) || preg_match('/tgdecoy|decoy-login-trap/i', $path)) {
+            return ['category' => 'Decoy Admin Login Trap', 'slug' => 'honeypot', 'severity' => 'critical', 'desc' => 'Submitted credentials to a hidden fictional admin login page'];
+        }
+        if (preg_match('/^burst-scan:/i', $rule)) {
+            return ['category' => 'Directory Burst Fuzzing', 'slug' => 'burst', 'severity' => 'high', 'desc' => 'Automated high-speed directory & file enumeration storm'];
+        }
+        if (preg_match('/^ua:/i', $rule)) {
+            return ['category' => 'AI / Exploit Scanner Agent', 'slug' => 'scanner_ua', 'severity' => 'high', 'desc' => 'Identified offensive security scanner or agentic attack tool (e.g. ARTEX, Nuclei, ffuf)'];
+        }
+        if (preg_match('/^query:/i', $rule) || preg_match('/union\s+select|\.\.\/|\/etc\/passwd|information_schema/i', $path)) {
+            return ['category' => 'SQLi / Path Traversal', 'slug' => 'injection', 'severity' => 'critical', 'desc' => 'Attempted SQL injection, local file inclusion, or directory traversal'];
+        }
+        if (preg_match('/(?:\.env|secrets|credentials|appsettings|web\.config|\.aws|\.azure|\.kube|id_rsa|id_ed25519|id_ecdsa|private\.key|server\.key|\.pgpass|\.my\.cnf|\.netrc|\.npmrc)/i', $rule)
+            || preg_match('/\/\.env|\/\.aws\/|\/\.ssh\/|id_rsa/i', $path)) {
+            return ['category' => 'Secret & .env Harvesting', 'slug' => 'secrets', 'severity' => 'high', 'desc' => 'Probed for environment secrets, cloud API keys, or private SSH/TLS keys'];
+        }
+        if (preg_match('/(?:password|passwd|creds|\.htpasswd)/i', $rule) || preg_match('/passwords?\.txt/i', $path)) {
+            return ['category' => 'Credential File Probing', 'slug' => 'credentials', 'severity' => 'high', 'desc' => 'Probed for plaintext password lists or credential dumps'];
+        }
+        if (preg_match('/(?:\.sql|backup|dump\.sql|site\.zip|www\.zip|public_html|home\.zip|\.sqlite)/i', $rule)
+            || preg_match('/backup.*\.(?:zip|tar|gz|sql)/i', $path)) {
+            return ['category' => 'Backup & DB Dumping', 'slug' => 'backups', 'severity' => 'high', 'desc' => 'Probed for full-site archive backups or raw SQL database dumps'];
+        }
+        if (preg_match('/(?:\.git|\.svn|\.hg|\.DS_Store|\.vscode|\.idea)/i', $rule) || preg_match('/\/\.git\//i', $path)) {
+            return ['category' => 'Source / VCS Exposure', 'slug' => 'vcs', 'severity' => 'medium', 'desc' => 'Attempted to download exposed Git/SVN source repositories or metadata'];
+        }
+        if (preg_match('/(?:wp-config|wlwmanifest|phpunit|eval-stdin|kcfinder|filemanager|phpinfo|configuration\.php)/i', $rule)) {
+            return ['category' => 'CMS & RCE Exploit Probing', 'slug' => 'cms_exploit', 'severity' => 'critical', 'desc' => 'Targeted known CMS config leaks, PHPUnit RCE, or file-upload exploits'];
+        }
+        if (preg_match('/\b(?:artex|norma\/|nuclei|ffuf|gobuster|feroxbuster|sqlmap|nikto|wpscan)\b/i', $ua)) {
+            return ['category' => 'AI / Exploit Scanner Agent', 'slug' => 'scanner_ua', 'severity' => 'high', 'desc' => 'Identified offensive security scanner or agentic attack tool (e.g. ARTEX, Nuclei, ffuf)'];
+        }
+        return ['category' => 'Web Exploit Probing', 'slug' => 'probe', 'severity' => 'medium', 'desc' => 'Probed restricted or sensitive web paths'];
+    }
+
+    public static function computeRiskScore(array $rec): int
+    {
+        if (($rec['status'] ?? '') === 'unbanned') return 15;
+        if (($rec['status'] ?? '') === 'pending')  return 35;
+        $hits    = (int)($rec['hit_count'] ?? 1);
+        $srvs    = count($rec['servers']   ?? []);
+        $plats   = count($rec['platforms'] ?? []);
+        $reasons = $rec['reasons'] ?? [];
+
+        $score = 55 + ($hits >= 10 ? 20 : $hits * 2) + ($srvs > 1 ? 12 : 0) + ($plats > 1 ? 8 : 0);
+        foreach ($reasons as $r) {
+            if (self::classifyAttack((string)$r, '', '')['severity'] === 'critical') { $score += 15; break; }
+        }
+        return min(100, $score);
+    }
+
+    public static function validateRulesText(string $text): array
+    {
+        $errors = []; $count = 0;
+        foreach (preg_split('/\r?\n/', $text) ?: [] as $idx => $raw) {
+            $ln = $idx + 1;
+            $line = trim($raw);
+            if ($line === '' || str_starts_with($line, '#')) continue;
+            if (in_array($line, ['*', '/*', '/', '**', 'exact:/'], true)) {
+                $errors[] = "Line $ln: catch-all rule '$line' is forbidden"; continue;
+            }
+            if (preg_match('/^(?:regex:|query:(?:regex:)?|ua:regex:)(.+)$/i', $line, $m)) {
+                $pat = $m[1];
+                if (preg_match('/\(\?\??\{/', $pat)) { $errors[] = "Line $ln: embedded code block forbidden"; continue; }
+                if (preg_match('/\((?:\\\\.|[^()\\\\])*(?<!\\\\)[+*](?:\\\\.|[^()\\\\])*\)[+*{]/', $pat)) { $errors[] = "Line $ln: nested quantifier forbidden"; continue; }
+                if (preg_match('/^regex:/i', $line) && preg_match('#^\^?(?:/(?:\.\*|\.\+|\[^/\]\*)?|\.\*|\.\+)\$?$#', $pat)) { $errors[] = "Line $ln: catch-all regex forbidden"; continue; }
+                if (@preg_match('/' . str_replace('/', '\/', $pat) . '/i', '') === false) { $errors[] = "Line $ln: invalid regex '$pat'"; continue; }
+            }
+            $count++;
+        }
+        return [count($errors) === 0, $errors, $count];
+    }
+
+    private function seedMasterRulesIfMissing(): void
+    {
+        if (is_file($this->rulesFile)) return;
+        $seed = dirname(__DIR__) . '/data/rules.conf';
+        $txt = is_file($seed)
+            ? (string)@file_get_contents($seed)
+            : "# TrapGuard Master Rules\npasswords.txt\nbackup.zip\n.env\n.env.*\n*/.git/*\nwp-config.php.bak\n*.sql.gz\nua:artex\nua:norma/\n";
+        $this->saveMasterRules($txt, true);
+    }
+
+    public function getMasterRules(): array
+    {
+        $txt  = is_file($this->rulesFile) ? (string)@file_get_contents($this->rulesFile) : '';
+        $meta = $this->readJsonHash($this->rulesMetaFile);
+        if (empty($meta['sha256']) && $txt !== '') {
+            [, , $cnt] = self::validateRulesText($txt);
+            $meta = ['sha256' => hash('sha256', $txt), 'rule_count' => $cnt, 'updated_at' => gmdate('Y-m-d\TH:i:s\Z')];
+        }
+        return [$txt, $meta];
+    }
+
+    public function saveMasterRules(string $text, bool $allowSmall = false): array
+    {
+        $text = str_replace("\r\n", "\n", $text);
+        if ($text !== '' && !str_ends_with($text, "\n")) $text .= "\n";
+        [$ok, $errs, $cnt] = self::validateRulesText($text);
+        if (!$ok) return [false, 'Invalid rule syntax: ' . implode(' | ', $errs), 0, []];
+        if (!$allowSmall && $cnt < 5) return [false, "Master rules list must contain at least 5 rules (got $cnt)", 0, []];
+
+        return $this->withLock(function () use ($text, $cnt): array {
+            $this->writeAtomic($this->rulesFile, $text, 0644);
+            $sha = hash('sha256', $text);
+            $meta = ['sha256' => $sha, 'rule_count' => $cnt, 'updated_at' => gmdate('Y-m-d\TH:i:s\Z'), 'updated_ts' => time()];
+            $this->writeJsonHash($this->rulesMetaFile, $meta);
+            return [true, "Published $cnt Master rules (sha256:" . substr($sha, 0, 12) . ")", $cnt, $meta];
+        });
+    }
+
+    public function recordCheckin(array $payload, string $remoteAddr = '', ?array $auth = null): array
+    {
+        $node = ($auth && empty($auth['is_legacy_key']) && ($auth['node'] ?? '') !== '')
+            ? (string)$auth['node']
+            : $this->cleanNode((string)($payload['node'] ?? $payload['hostname'] ?? 'unknown-node'));
+        $now = time();
+        $iso = gmdate('Y-m-d\TH:i:s\Z', $now);
+
+        return $this->withLock(function () use ($payload, $node, $now, $iso, $remoteAddr, $auth): array {
+            $nodes = $this->readJsonHash($this->nodesFile);
+            $nd = $nodes[$node] ?? ['node' => $node, 'first_seen' => $iso, 'total_events' => 0];
+            $nd['hostname']        = $this->cleanStr((string)($payload['hostname'] ?? $node), 120);
+            $nd['platform']        = $this->cleanStr((string)($payload['platform'] ?? ($nd['platform'] ?? 'Linux')), 100);
+            $nd['panel']           = $this->cleanStr((string)($payload['panel'] ?? ($nd['panel'] ?? 'Standalone Linux')), 64);
+            $nd['last_driver']     = strtolower($this->cleanStr((string)($payload['driver'] ?? ($nd['last_driver'] ?? 'auto')), 24));
+            $nd['version']         = $this->cleanStr((string)($payload['version'] ?? '1.0.0'), 24);
+            $nd['rules_count']     = (int)($payload['rules_count'] ?? 0);
+            $nd['watched_logs']    = (int)($payload['watched_logs'] ?? 0);
+            $nd['blocked_24h']     = (int)($payload['blocked_24h'] ?? 0);
+            $nd['total_blocked']   = (int)($payload['total_blocked'] ?? 0);
+            $nd['honeypot_sites']  = (int)($payload['honeypot_sites'] ?? 0);
+            $nd['dry_run']         = !empty($payload['dry_run']);
+            $nd['enabled']         = array_key_exists('enabled', $payload) ? (bool)$payload['enabled'] : true;
+            $nd['last_checkin']    = $iso;
+            $nd['last_checkin_ts'] = $now;
+            $nd['last_seen']       = $iso;
+            $nd['last_ts']         = $now;
+            if ($remoteAddr !== '') $nd['remote_addr'] = $this->cleanStr($remoteAddr, 64);
+            if ($auth && !empty($auth['token_id'])) {
+                $nd['token_id']     = (string)$auth['token_id'];
+                $nd['trust_tier']   = (string)($auth['trust_tier'] ?? 'trusted');
+                $nd['token_status'] = 'active';
+            }
+
+            $nodes[$node] = $nd;
+            $this->writeJsonHash($this->nodesFile, $nodes);
+            [, $rmeta] = $this->getMasterRules();
+            return [true, $node, $rmeta];
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Full Anti-Fraud, Log-Proof, Throttled & Quorum-Gated Event Ingestion
+    // -----------------------------------------------------------------------
+    public function ingestEvents(array $events, string $defaultNode = 'unknown-node', string $remoteAddr = '', ?array $auth = null): array
+    {
+        if (!$events) return ['ok' => true, 'http_code' => 200, 'accepted' => 0, 'rejected' => 0, 'deduped' => 0, 'throttled' => 0];
+        $defNode  = $this->cleanNode($defaultNode);
+        $isRemote = $auth !== null;
+        $now      = time();
+
+        return $this->withLock(function () use ($events, $defNode, $remoteAddr, $auth, $isRemote, $now): array {
+            $settings = $this->getSecuritySettings();
+            $bl       = $this->readJsonHash($this->blacklistFile);
+            $nodes    = $this->readJsonHash($this->nodesFile);
+            $tokens   = $this->readJsonHash($this->tokensFile);
+            $rl       = $this->readJsonHash($this->rateLimitsFile);
+            $rl['tokens'] = is_array($rl['tokens'] ?? null) ? $rl['tokens'] : [];
+            $rl['dedup']  = is_array($rl['dedup']  ?? null) ? $rl['dedup']  : [];
+
+            $tier   = $isRemote ? (string)($auth['trust_tier'] ?? 'probation') : 'trusted';
+            $tid    = $isRemote ? (string)($auth['token_id'] ?? 'legacy_agent_key') : 'internal';
+            $quotas = $this->tierQuotas($tier);
+            $quorum = (int)($settings['quorum_required'] ?? 2);
+            $dupCd  = (int)($settings['dup_cooldown_sec'] ?? 600);
+            $subnet = $isRemote
+                ? (string)(($auth['registered_subnet'] ?? '') ?: self::ipSubnetKey($remoteAddr))
+                : 'internal';
+
+            // Synthetic sequential IP flood detection
+            if ($isRemote && self::isSyntheticIpFlood($events)) {
+                $blockedNow = $remoteAddr !== ''
+                    ? $this->recordSubmitterAbuseUnlocked($remoteAddr, 6, 'synthetic_sequential_ip_flood', $now, $settings)
+                    : false;
+                if (empty($auth['is_legacy_key']) && isset($tokens[$auth['token_hash']])) {
+                    $t = $tokens[$auth['token_hash']];
+                    $t['fraud_strikes']  = (int)($t['fraud_strikes'] ?? 0) + 5;
+                    $t['total_rejected'] = (int)($t['total_rejected'] ?? 0) + count($events);
+                    $t['status']         = 'suspended';
+                    $t['suspend_reason'] = 'Auto-suspended: synthetic sequential IP flood detected';
+                    $tokens[$auth['token_hash']] = $t;
+                    $this->writeJsonHash($this->tokensFile, $tokens, 0600);
+                }
+                return [
+                    'ok' => false, 'http_code' => 403,
+                    'error' => $blockedNow ? 'submitter_ip_blocked' : 'synthetic_ip_flood',
+                    'reason' => 'Rejected batch: synthetic sequential IP flood detected',
+                    'accepted' => 0, 'rejected' => count($events), 'deduped' => 0, 'throttled' => 0,
+                    'submitter_blocked' => $blockedNow,
+                ];
+            }
+
+            $work = $events;
+            $batchThrottled = 0;
+            if ($isRemote && count($work) > $quotas['max_batch']) {
+                $batchThrottled = count($work) - $quotas['max_batch'];
+                $work = array_slice($work, 0, $quotas['max_batch']);
+            }
+
+            $freshTs = array_values(array_filter((array)($rl['tokens'][$tid] ?? []), fn($x) => (int)$x > $now - 86400));
+            if (count($rl['dedup']) > 5000) {
+                foreach ($rl['dedup'] as $dk => $dt) { if ((int)$dt < $now - $dupCd) unset($rl['dedup'][$dk]); }
+            }
+            $usedMin  = count(array_filter($freshTs, fn($x) => (int)$x > $now - 60));
+            $usedHour = count(array_filter($freshTs, fn($x) => (int)$x > $now - 3600));
+            $usedDay  = count($freshTs);
+
+            $accepted = 0; $pendingCnt = 0; $rejected = 0; $deduped = 0; $throttled = $batchThrottled;
+            $rejectReasons = [];
+            $abusePtsBatch = 0; $strikesBatch = 0; $lastAbuseReason = '';
+            $dailyBuf = []; $ipBuf = [];
+
+            foreach ($work as $ev) {
+                if (!is_array($ev)) { $rejected++; $rejectReasons['malformed'] = ($rejectReasons['malformed'] ?? 0) + 1; continue; }
+                $ip = self::normalizeIp(isset($ev['ip']) ? (string)$ev['ip'] : null);
+                if ($ip === null) { $rejected++; $rejectReasons['invalid_ip'] = ($rejectReasons['invalid_ip'] ?? 0) + 1; continue; }
+
+                $ts = (isset($ev['ts']) && is_numeric($ev['ts']) && (int)$ev['ts'] > 1000000000) ? (int)$ev['ts'] : $now;
+                if ($isRemote && $ts > $now + 86400) {
+                    $rejected++; $rejectReasons['future_timestamp'] = ($rejectReasons['future_timestamp'] ?? 0) + 1;
+                    $abusePtsBatch += 2; $strikesBatch++; $lastAbuseReason = 'future_timestamp';
+                    continue;
+                }
+
+                $node = ($isRemote && empty($auth['is_legacy_key']) && ($auth['node'] ?? '') !== '')
+                    ? (string)$auth['node']
+                    : $this->cleanNode((string)($ev['node'] ?? $defNode));
+
+                $action = strtolower($this->cleanStr((string)($ev['action'] ?? 'permanent'), 24));
+                if (!in_array($action, ['permanent', 'temporary', 'dry_run', 'unban', 'manual', 'error'], true)) $action = 'permanent';
+
+                if ($isRemote && ($action === 'unban' || $action === 'manual')) {
+                    $rejected++; $rejectReasons['forbidden_action'] = ($rejectReasons['forbidden_action'] ?? 0) + 1;
+                    $abusePtsBatch += 2; $strikesBatch++; $lastAbuseReason = 'forbidden_action';
+                    continue;
+                }
+
+                if ($isRemote) {
+                    [$isProt, $protWhy] = $this->isProtectedIp($ip, $remoteAddr, $tokens, false);
+                    if ($isProt) {
+                        $rejected++; $rejectReasons['protected_ip'] = ($rejectReasons['protected_ip'] ?? 0) + 1;
+                        $abusePtsBatch += 3; $strikesBatch += 2; $lastAbuseReason = "protected_ip:$protWhy";
+                        continue;
+                    }
+                }
+
+                $rule   = $this->cleanStr((string)($ev['rule'] ?? $ev['reason'] ?? 'unknown'), 120) ?: 'unknown';
+                $domain = $this->cleanStr((string)($ev['domain'] ?? 'unknown'), 120) ?: 'unknown';
+                $path   = $this->cleanStr((string)($ev['path'] ?? '/'), 300) ?: '/';
+                $method = strtoupper($this->cleanStr((string)($ev['method'] ?? 'GET'), 16)) ?: 'GET';
+                $status = (isset($ev['status']) && is_numeric($ev['status'])) ? (int)$ev['status'] : 0;
+                $driver = strtolower($this->cleanStr((string)($ev['driver'] ?? 'unknown'), 24)) ?: 'unknown';
+                $ua     = $this->cleanStr((string)($ev['user_agent'] ?? ''), 200);
+
+                if ($isRemote) {
+                    [$evOk, $evErr] = $this->verifyEventEvidence(array_merge($ev, [
+                        'ip' => $ip, 'rule' => $rule, 'path' => $path, 'method' => $method,
+                        'status' => $status, 'user_agent' => $ua, 'domain' => $domain,
+                    ]), $auth, $settings);
+                    if (!$evOk) {
+                        $rejected++; $rejectReasons[$evErr] = ($rejectReasons[$evErr] ?? 0) + 1;
+                        $abusePtsBatch += (preg_match('/log_|forged|missing_log/', $evErr) ? 3 : 2);
+                        $strikesBatch++; $lastAbuseReason = $evErr;
+                        continue;
+                    }
+                }
+
+                if ($isRemote && $dupCd > 0) {
+                    $dkey = "$tid|$node|$ip";
+                    if ((int)($rl['dedup'][$dkey] ?? 0) > $now - $dupCd) {
+                        $deduped++;
+                        continue;
+                    }
+                }
+
+                if ($isRemote) {
+                    if ($usedMin >= $quotas['per_min'] || $usedHour >= $quotas['per_hour'] || $usedDay >= $quotas['per_day']) {
+                        $throttled++;
+                        continue;
+                    }
+                    $freshTs[] = $now;
+                    $usedMin++; $usedHour++; $usedDay++;
+                    if ($dupCd > 0) $rl['dedup']["$tid|$node|$ip"] = $now;
+                }
+
+                $platform = $this->cleanStr((string)($ev['platform'] ?? ''), 80);
+                if ($platform === '') {
+                    $platform = match ($driver) {
+                        'csf'        => 'cPanel/WHM (CSF)',
+                        'imunify360' => 'Linux (Imunify360)',
+                        'fail2ban'   => 'Standalone Linux (fail2ban)',
+                        'iptables'   => 'Standalone Linux (iptables)',
+                        default      => 'Linux',
+                    };
+                }
+                $bmode = strtolower($this->cleanStr((string)($ev['ban_mode'] ?? $action), 24)) ?: $action;
+                $ttl   = (isset($ev['ttl']) && is_numeric($ev['ttl'])) ? (int)$ev['ttl'] : 0;
+                $msg   = $this->cleanStr((string)($ev['message'] ?? ''), 300);
+                $cls   = self::classifyAttack($rule, $path, $ua);
+                $iso   = gmdate('Y-m-d\TH:i:s\Z', $ts);
+                $day   = gmdate('Y-m-d', $ts);
+
+                $clean = [
+                    'ts' => $ts, 'iso_time' => $iso, 'day' => $day, 'node' => $node,
+                    'token_id' => $tid, 'trust_tier' => $tier, 'platform' => $platform,
+                    'ip' => $ip, 'action' => $action, 'driver' => $driver, 'ban_mode' => $bmode,
+                    'ttl' => $ttl, 'domain' => $domain, 'path' => $path, 'method' => $method,
+                    'status' => $status, 'rule' => $rule, 'reason' => $rule,
+                    'category' => $cls['category'], 'severity' => $cls['severity'],
+                    'message' => $msg, 'user_agent' => $ua,
+                    'log_verified' => ($isRemote && empty($auth['is_legacy_key'])),
+                ];
+
+                $line = json_encode($clean, JSON_UNESCAPED_SLASHES) . "\n";
+                $dailyBuf[$day] = ($dailyBuf[$day] ?? '') . $line;
+                $ipBuf[$ip]     = ($ipBuf[$ip] ?? '') . $line;
+
+                $rec = $bl[$ip] ?? [
+                    'ip' => $ip,
+                    'status' => ($action === 'unban' ? 'unbanned' : ($action === 'dry_run' ? 'observed' : ($tier === 'trusted' ? 'blocked' : 'pending'))),
+                    'first_ts' => $ts, 'first_seen' => $iso, 'last_ts' => $ts, 'last_seen' => $iso,
+                    'hit_count' => 0, 'servers' => [], 'platforms' => [], 'reasons' => [],
+                    'categories' => [], 'paths' => [], 'reporter_tokens' => [], 'reporter_subnets' => [],
+                    'trusted_reports' => 0, 'last_reason' => $rule, 'last_path' => $path,
+                    'last_domain' => $domain, 'last_server' => $node, 'last_platform' => $platform,
+                    'last_driver' => $driver, 'last_action' => $action, 'last_ua' => $ua,
+                ];
+                $rec['reporter_tokens']  = is_array($rec['reporter_tokens']  ?? null) ? $rec['reporter_tokens']  : [];
+                $rec['reporter_subnets'] = is_array($rec['reporter_subnets'] ?? null) ? $rec['reporter_subnets'] : [];
+
+                $this->addUniqueCapped($rec['reporter_tokens'],  $tid,    100);
+                $this->addUniqueCapped($rec['reporter_subnets'], $subnet, 100);
+                if ($tier === 'trusted' && $action !== 'unban') {
+                    $rec['trusted_reports'] = (int)($rec['trusted_reports'] ?? 0) + 1;
+                }
+
+                if ($action === 'unban') {
+                    $rec['status'] = 'unbanned';
+                } elseif (in_array($action, ['permanent', 'temporary', 'manual'], true)) {
+                    $rec['hit_count'] = (int)($rec['hit_count'] ?? 0) + 1;
+                    if ($tier === 'trusted' || !$isRemote) {
+                        $rec['status'] = 'blocked';
+                    } else {
+                        if (($rec['status'] ?? '') === 'blocked' || (count($rec['reporter_subnets']) >= $quorum && count($rec['reporter_tokens']) >= $quorum)) {
+                            $rec['status'] = 'blocked';
+                        } else {
+                            $rec['status'] = 'pending';
+                            $pendingCnt++;
+                        }
+                    }
+                } else {
+                    $rec['hit_count'] = (int)($rec['hit_count'] ?? 0) + 1;
+                }
+
+                if ($ts >= (int)($rec['last_ts'] ?? 0)) {
+                    $rec['last_ts'] = $ts; $rec['last_seen'] = $iso; $rec['last_server'] = $node;
+                    $rec['last_platform'] = $platform; $rec['last_driver'] = $driver; $rec['last_action'] = $action;
+                    if ($action !== 'unban') {
+                        $rec['last_reason'] = $rule; $rec['last_path'] = $path; $rec['last_domain'] = $domain;
+                        if ($ua !== '') $rec['last_ua'] = $ua;
+                    }
+                }
+                if ($ts < (int)($rec['first_ts'] ?? $ts)) { $rec['first_ts'] = $ts; $rec['first_seen'] = $iso; }
+
+                $this->addUniqueCapped($rec['servers'],   $node,     50);
+                $this->addUniqueCapped($rec['platforms'], $platform, 20);
+                if ($action !== 'unban') {
+                    $this->addUniqueCapped($rec['reasons'],    $rule, 30);
+                    $this->addUniqueCapped($rec['categories'], $cls['category'], 15);
+                    $this->addUniqueCapped($rec['paths'],      self::sanitizePublicPath($path), 12);
+                }
+                $rec['risk_score'] = self::computeRiskScore($rec);
+                $bl[$ip] = $rec;
+
+                $nd = $nodes[$node] ?? [
+                    'node' => $node, 'platform' => $platform, 'first_seen' => $iso,
+                    'last_seen' => $iso, 'last_ts' => $ts, 'total_events' => 0,
+                    'last_driver' => $driver, 'remote_addr' => $remoteAddr,
+                ];
+                $nd['total_events'] = (int)($nd['total_events'] ?? 0) + 1;
+                $nd['last_seen']    = $iso; $nd['last_ts'] = $ts;
+                if ($platform !== '') $nd['platform'] = $platform;
+                if ($driver !== 'unknown') $nd['last_driver'] = $driver;
+                if ($remoteAddr !== '') $nd['remote_addr'] = $remoteAddr;
+                if ($isRemote) { $nd['token_id'] = $tid; $nd['trust_tier'] = $tier; }
+                $nodes[$node] = $nd;
+
+                $accepted++;
+            }
+
+            if ($isRemote) {
+                $rl['tokens'][$tid] = $freshTs;
+                $this->writeJsonHash($this->rateLimitsFile, $rl, 0600);
+
+                if (empty($auth['is_legacy_key']) && isset($tokens[$auth['token_hash']])) {
+                    $t = $tokens[$auth['token_hash']];
+                    $t['total_submitted'] = (int)($t['total_submitted'] ?? 0) + count($events);
+                    $t['total_accepted']  = (int)($t['total_accepted']  ?? 0) + $accepted;
+                    $t['total_rejected']  = (int)($t['total_rejected']  ?? 0) + $rejected;
+                    $t['total_throttled'] = (int)($t['total_throttled'] ?? 0) + $throttled;
+                    $t['fraud_strikes']   = (int)($t['fraud_strikes']   ?? 0) + $strikesBatch;
+
+                    $maxStrikes = $tier === 'trusted'
+                        ? (int)($settings['fraud_strikes_trusted'] ?? 50)
+                        : (int)($settings['fraud_strikes_probation'] ?? 10);
+                    if ($t['fraud_strikes'] >= $maxStrikes && ($t['status'] ?? '') === 'active') {
+                        $t['status']         = 'suspended';
+                        $t['suspend_reason'] = "Auto-suspended: {$t['fraud_strikes']} fraud strikes ($lastAbuseReason)";
+                    }
+                    $tokens[$auth['token_hash']] = $t;
+                    $this->writeJsonHash($this->tokensFile, $tokens, 0600);
+                }
+            }
+
+            if ($accepted > 0) {
+                $dsumFile = $this->dataDir . '/daily_summary.json';
+                $dsum = $this->readJsonHash($dsumFile);
+                foreach ($dailyBuf as $day => $chunk) {
+                    $df = $this->dailyDir . "/$day.jsonl";
+                    $this->appendLocked($df, $chunk);
+                    $dsum[$day] = $this->summarizeDayFile($df, $day);
+                }
+                foreach ($ipBuf as $ip => $chunk) $this->appendLocked($this->ipHistoryPath($ip), $chunk);
+                $this->maybeAutoDecayUnlocked($bl, $settings, $now);
+                $this->writeJsonHash($dsumFile, $dsum);
+                $this->writeJsonHash($this->blacklistFile, $bl);
+                $this->writeJsonHash($this->nodesFile, $nodes);
+            }
+
+            $submitterBlockedNow = false;
+            if ($isRemote && $remoteAddr !== '' && $abusePtsBatch > 0) {
+                $submitterBlockedNow = $this->recordSubmitterAbuseUnlocked(
+                    $remoteAddr, $abusePtsBatch, ($lastAbuseReason ?: 'fake_ip_submission'), $now, $settings
+                );
+            }
+
+            $httpCode = 200; $errCode = ''; $retryAfter = 0;
+            if ($submitterBlockedNow) {
+                $httpCode = 403; $errCode = 'submitter_ip_blocked';
+            } elseif ($accepted === 0 && $throttled > 0 && $rejected === 0) {
+                $httpCode = 429; $errCode = 'rate_limit_exceeded';
+                $retryAfter = $usedMin >= $quotas['per_min'] ? 60 : ($usedHour >= $quotas['per_hour'] ? 900 : 3600);
+            }
+
+            $out = [
+                'ok'                => $httpCode === 200,
+                'http_code'         => $httpCode,
+                'accepted'          => $accepted,
+                'pending_quorum'    => $pendingCnt,
+                'rejected'          => $rejected,
+                'deduped'           => $deduped,
+                'throttled'         => $throttled,
+                'reject_reasons'    => $rejectReasons,
+                'submitter_blocked' => $submitterBlockedNow,
+                'quota'             => [
+                    'tier'           => $tier,
+                    'minute_used'    => $usedMin,
+                    'minute_limit'   => $quotas['per_min'],
+                    'hour_used'      => $usedHour,
+                    'hour_limit'     => $quotas['per_hour'],
+                    'hour_remaining' => max(0, $quotas['per_hour'] - $usedHour),
+                    'day_used'       => $usedDay,
+                    'day_limit'      => $quotas['per_day'],
+                    'day_remaining'  => max(0, $quotas['per_day'] - $usedDay),
+                ],
+            ];
+            if ($errCode !== '') $out['error'] = $errCode;
+            if ($retryAfter > 0) $out['retry_after'] = $retryAfter;
+            return $out;
+        });
+    }
+
+    public function setIpStatus(string $rawIp, string $newStatus, string $reason = ''): array
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return [false, 'Invalid IP address'];
+        $action = ($newStatus === 'unbanned') ? 'unban' : 'manual';
+        $this->ingestEvents([[
+            'ip' => $ip, 'node' => 'master-panel', 'platform' => 'Master Panel',
+            'action' => $action, 'driver' => 'master', 'ban_mode' => $action === 'unban' ? 'unban' : 'permanent',
+            'domain' => 'master', 'path' => $action === 'unban' ? '/master-unban' : '/master-blacklist',
+            'rule' => $reason ?: ($action === 'unban' ? 'master-unban' : 'master-manual-block'),
+            'message' => $action === 'unban' ? 'Marked unbanned in Master Blacklist' : 'Manually blacklisted / approved via Master Panel',
+        ]], 'master-panel', '', null);
+        return [true, $ip];
+    }
+
+    public function queryBlacklist(array $opts = []): array
+    {
+        $status   = strtolower((string)($opts['status'] ?? 'all'));
+        $search   = strtolower((string)($opts['search'] ?? ''));
+        $server   = strtolower((string)($opts['server'] ?? 'all'));
+        $platform = strtolower((string)($opts['platform'] ?? 'all'));
+        $category = strtolower((string)($opts['category'] ?? 'all'));
+        $limit    = (int)($opts['limit'] ?? 250);
+
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $rows = array_values($bl);
+        usort($rows, fn($a, $b) => ((int)($b['last_ts'] ?? 0) <=> (int)($a['last_ts'] ?? 0)) ?: strcmp((string)($a['ip'] ?? ''), (string)($b['ip'] ?? '')));
+
+        $out = [];
+        foreach ($rows as $r) {
+            if ($status !== '' && $status !== 'all' && strtolower((string)($r['status'] ?? '')) !== $status) continue;
+            if ($server !== '' && $server !== 'all') {
+                if (!in_array($server, array_map('strtolower', $r['servers'] ?? []), true)) continue;
+            }
+            if ($platform !== '' && $platform !== 'all') {
+                if (!in_array($platform, array_map('strtolower', $r['platforms'] ?? []), true)) continue;
+            }
+            if ($category !== '' && $category !== 'all') {
+                if (!in_array($category, array_map('strtolower', $r['categories'] ?? []), true)) continue;
+            }
+            if ($search !== '') {
+                $hay = strtolower(implode(' ', array_merge(
+                    [(string)($r['ip'] ?? ''), (string)($r['last_reason'] ?? ''), (string)($r['last_path'] ?? ''), (string)($r['last_domain'] ?? ''), (string)($r['last_server'] ?? '')],
+                    $r['servers'] ?? [], $r['platforms'] ?? [], $r['reasons'] ?? [], $r['categories'] ?? []
+                )));
+                if (strpos($hay, $search) === false) continue;
+            }
+            $out[] = $r;
+            if (count($out) >= $limit) break;
+        }
+        return $out;
+    }
+
+    public function exportActiveIps(): array
+    {
+        return array_map(fn($r) => (string)$r['ip'], $this->queryBlacklist(['status' => 'blocked', 'limit' => 50000]));
+    }
+
+    private function summarizeDayFile(string $path, string $date): array
+    {
+        $events = 0; $blocks = 0; $ips = [];
+        $fh = @fopen($path, 'r');
+        if ($fh) {
+            while (($line = fgets($fh)) !== false) {
+                if (trim($line) === '') continue;
+                $events++;
+                $obj = json_decode($line, true);
+                if (is_array($obj)) {
+                    if (!empty($obj['ip'])) $ips[$obj['ip']] = true;
+                    if (in_array($obj['action'] ?? '', ['permanent', 'temporary', 'manual'], true)) $blocks++;
+                }
+            }
+            fclose($fh);
+        }
+        return ['date' => $date, 'events' => $events, 'blocks' => $blocks, 'unique_ips' => count($ips), 'mtime' => (int)@filemtime($path)];
+    }
+
+    private function maybeAutoDecayUnlocked(array &$bl, array $settings, int $now): void
+    {
+        $days = (int)($settings['ip_decay_days'] ?? 0);
+        if ($days <= 0) return;
+        $marker = $this->dataDir . '/.last_decay_ts';
+        $last   = is_file($marker) ? (int)trim((string)@file_get_contents($marker)) : 0;
+        if (($now - $last) < 21600) return; // run at most once every 6 hours
+        $cutoff = $now - ($days * 86400);
+        foreach ($bl as $ip => &$r) {
+            if (($r['status'] ?? '') === 'blocked' && (int)($r['last_ts'] ?? 0) > 0 && (int)$r['last_ts'] < $cutoff) {
+                $r['status'] = 'expired';
+            }
+        }
+        unset($r);
+        $this->writeAtomic($marker, "$now\n", 0640);
+    }
+
+    public function listDays(): array
+    {
+        if (!is_dir($this->dailyDir)) return [];
+        $files = @scandir($this->dailyDir) ?: [];
+        rsort($files);
+
+        $dsumFile = $this->dataDir . '/daily_summary.json';
+        $cached   = $this->readJsonHash($dsumFile);
+        $dirty    = false;
+        $days     = [];
+
+        foreach ($files as $f) {
+            if (!preg_match('/^(\d{4}-\d{2}-\d{2})\.jsonl$/', $f, $m)) continue;
+            $date = $m[1];
+            $path = $this->dailyDir . '/' . $f;
+            $mt   = (int)@filemtime($path);
+            if (isset($cached[$date]) && is_array($cached[$date]) && (int)($cached[$date]['mtime'] ?? -1) === $mt) {
+                $days[] = $cached[$date];
+            } else {
+                $row = $this->summarizeDayFile($path, $date);
+                $cached[$date] = $row;
+                $days[] = $row;
+                $dirty = true;
+            }
+        }
+        if ($dirty) {
+            @$this->writeJsonHash($dsumFile, $cached);
+        }
+        return $days;
+    }
+
+    public function readDay(string $date, array $opts = []): array
+    {
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) return [];
+        $path = $this->dailyDir . "/$date.jsonl";
+        if (!is_file($path)) return [];
+
+        $search = strtolower((string)($opts['search'] ?? ''));
+        $server = strtolower((string)($opts['server'] ?? 'all'));
+        $limit  = (int)($opts['limit'] ?? 500);
+        $lines  = @file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+        $out    = [];
+
+        for ($i = count($lines) - 1; $i >= 0; $i--) {
+            $obj = json_decode($lines[$i], true);
+            if (!is_array($obj)) continue;
+            if ($server !== '' && $server !== 'all' && strtolower((string)($obj['node'] ?? '')) !== $server) continue;
+            if ($search !== '') {
+                $hay = strtolower(implode(' ', [
+                    $obj['ip'] ?? '', $obj['node'] ?? '', $obj['platform'] ?? '', $obj['domain'] ?? '',
+                    $obj['path'] ?? '', $obj['rule'] ?? '', $obj['user_agent'] ?? '', $obj['message'] ?? '',
+                ]));
+                if (strpos($hay, $search) === false) continue;
+            }
+            $out[] = $obj;
+            if (count($out) >= $limit) break;
+        }
+        return $out;
+    }
+
+    public function lookupIp(string $rawIp, int $limit = 500): array
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return ['valid' => false, 'error' => 'Invalid IPv4 or IPv6 address'];
+
+        $bl  = $this->readJsonHash($this->blacklistFile);
+        $rec = $bl[$ip] ?? null;
+
+        $history = [];
+        $ipf = $this->ipHistoryPath($ip);
+        if (is_file($ipf)) {
+            $lines = @file($ipf, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+            for ($i = count($lines) - 1; $i >= 0; $i--) {
+                $obj = json_decode($lines[$i], true);
+                if (is_array($obj)) $history[] = $obj;
+                if (count($history) >= $limit) break;
+            }
+        }
+        return ['valid' => true, 'ip' => $ip, 'found' => ($rec !== null || count($history) > 0), 'summary' => $rec, 'history' => $history];
+    }
+
+    public function listNodes(): array
+    {
+        $nodes = array_values($this->readJsonHash($this->nodesFile));
+        usort($nodes, fn($a, $b) => ((int)($b['last_ts'] ?? 0)) <=> ((int)($a['last_ts'] ?? 0)));
+        return $nodes;
+    }
+
+    public function computeStats(): array
+    {
+        $bl    = $this->readJsonHash($this->blacklistFile);
+        $nodes = $this->readJsonHash($this->nodesFile);
+        $blks  = $this->listSubmitterBlocks();
+        $days  = $this->listDays();
+        $today = gmdate('Y-m-d');
+
+        $active = 0; $pending = 0; $unbanned = 0; $hits = 0;
+        foreach ($bl as $r) {
+            $st = $r['status'] ?? '';
+            if ($st === 'blocked') $active++;
+            elseif ($st === 'pending') $pending++;
+            elseif ($st === 'unbanned') $unbanned++;
+            $hits += (int)($r['hit_count'] ?? 0);
+        }
+        $todayEv = 0; $todayBl = 0;
+        foreach ($days as $d) {
+            if ($d['date'] === $today) { $todayEv = $d['events']; $todayBl = $d['blocks']; break; }
+        }
+        return [
+            'active_blacklisted' => $active,
+            'pending_ips'        => $pending,
+            'unbanned_ips'       => $unbanned,
+            'total_unique_ips'   => count($bl),
+            'total_hits'         => $hits,
+            'today_date'         => $today,
+            'today_events'       => $todayEv,
+            'today_blocks'       => $todayBl,
+            'total_days'         => count($days),
+            'connected_nodes'    => count($nodes),
+            'blocked_submitters' => count($blks),
+        ];
+    }
+
+    public function categoryBreakdown(): array
+    {
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $counts = []; $total = 0;
+        foreach ($bl as $r) {
+            if (($r['status'] ?? '') !== 'blocked') continue;
+            $cats = !empty($r['categories']) ? $r['categories'] : [self::classifyAttack((string)($r['last_reason'] ?? ''), (string)($r['last_path'] ?? ''), '')['category']];
+            foreach ($cats as $c) { $counts[$c] = ($counts[$c] ?? 0) + 1; $total++; }
+        }
+        arsort($counts);
+        $out = [];
+        foreach ($counts as $cat => $cnt) {
+            $out[] = ['category' => $cat, 'count' => $cnt, 'pct' => $total > 0 ? (int)round($cnt * 100 / $total) : 0];
+        }
+        return $out;
+    }
+
+    public function platformBreakdown(): array
+    {
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $counts = [];
+        foreach ($bl as $r) {
+            if (($r['status'] ?? '') !== 'blocked') continue;
+            $pls = !empty($r['platforms']) ? $r['platforms'] : [(string)($r['last_platform'] ?? 'Linux')];
+            foreach ($pls as $pl) { $counts[$pl] = ($counts[$pl] ?? 0) + 1; }
+        }
+        arsort($counts);
+        $out = [];
+        foreach ($counts as $pl => $cnt) { $out[] = ['platform' => $pl, 'count' => $cnt]; }
+        return $out;
+    }
+
+    public static function publicIpRecord(array $rec, bool $showDomains = false): array
+    {
+        $cats  = !empty($rec['categories']) ? $rec['categories'] : [self::classifyAttack((string)($rec['last_reason'] ?? ''), (string)($rec['last_path'] ?? ''), '')['category']];
+        $plats = !empty($rec['platforms'])  ? $rec['platforms']  : [(string)($rec['last_platform'] ?? 'Linux')];
+        $paths = !empty($rec['paths'])      ? array_map([self::class, 'sanitizePublicPath'], $rec['paths']) : [self::sanitizePublicPath((string)($rec['last_path'] ?? '/'))];
+
+        $out = [
+            'ip'           => (string)$rec['ip'],
+            'status'       => (string)($rec['status'] ?? 'blocked'),
+            'risk_score'   => isset($rec['risk_score']) ? (int)$rec['risk_score'] : self::computeRiskScore($rec),
+            'hit_count'    => (int)($rec['hit_count'] ?? 0),
+            'first_seen'   => (string)($rec['first_seen'] ?? ''),
+            'last_seen'    => (string)($rec['last_seen'] ?? ''),
+            'platforms'    => $plats,
+            'server_count' => max(1, count($rec['servers'] ?? [])),
+            'categories'   => $cats,
+            'reasons'      => $rec['reasons'] ?? [(string)($rec['last_reason'] ?? 'probe')],
+            'paths'        => $paths,
+            'last_path'    => self::sanitizePublicPath((string)($rec['last_path'] ?? '/')),
+            'last_reason'  => (string)($rec['last_reason'] ?? 'probe'),
+            'last_driver'  => (string)($rec['last_driver'] ?? 'firewall'),
+        ];
+        if ($showDomains) $out['last_domain'] = (string)($rec['last_domain'] ?? '');
+        return $out;
+    }
+
+    // -----------------------------------------------------------------------
+    // v2.0 Analytics, Subnet Correlation, Appeals, Audit Log, Decay & Backup
+    // -----------------------------------------------------------------------
+    public function dailyTrend(int $daysCount = 14): array
+    {
+        $byDate = [];
+        foreach ($this->listDays() as $d) {
+            $byDate[$d['date']] = $d;
+        }
+        $out = [];
+        for ($i = $daysCount - 1; $i >= 0; $i--) {
+            $date = gmdate('Y-m-d', time() - $i * 86400);
+            $d = $byDate[$date] ?? ['date' => $date, 'events' => 0, 'blocks' => 0, 'unique_ips' => 0];
+            $out[] = $d;
+        }
+        return $out;
+    }
+
+    public function topSubnets(int $limit = 10): array
+    {
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $counts = []; $hits = [];
+        foreach ($bl as $r) {
+            if (($r['status'] ?? '') !== 'blocked') continue;
+            $sub = self::ipSubnetKey((string)$r['ip']);
+            if ($sub === 'unknown') continue;
+            $counts[$sub] = ($counts[$sub] ?? 0) + 1;
+            $hits[$sub]   = ($hits[$sub]   ?? 0) + (int)($r['hit_count'] ?? 1);
+        }
+        arsort($counts);
+        $out = [];
+        foreach ($counts as $sub => $cnt) {
+            $out[] = ['subnet' => $sub, 'ips' => $cnt, 'hits' => $hits[$sub] ?? $cnt];
+            if (count($out) >= $limit) break;
+        }
+        return $out;
+    }
+
+    public function topPaths(int $limit = 10): array
+    {
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $counts = [];
+        foreach ($bl as $r) {
+            if (($r['status'] ?? '') !== 'blocked') continue;
+            foreach ((array)($r['paths'] ?? [self::sanitizePublicPath((string)($r['last_path'] ?? '/'))]) as $p) {
+                $p = self::sanitizePublicPath((string)$p);
+                $counts[$p] = ($counts[$p] ?? 0) + 1;
+            }
+        }
+        arsort($counts);
+        $out = [];
+        foreach ($counts as $p => $cnt) {
+            $out[] = ['path' => $p, 'count' => $cnt];
+            if (count($out) >= $limit) break;
+        }
+        return $out;
+    }
+
+    public function relatedSubnetIps(string $rawIp, int $limit = 15): array
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return ['subnet' => '', 'peers' => []];
+        $sub = self::ipSubnetKey($ip);
+        $bl  = $this->readJsonHash($this->blacklistFile);
+        $peers = [];
+        foreach ($bl as $r) {
+            if (($r['status'] ?? '') !== 'blocked') continue;
+            if ((string)$r['ip'] === $ip) continue;
+            if (self::ipSubnetKey((string)$r['ip']) === $sub) {
+                $peers[] = self::publicIpRecord($r, false);
+                if (count($peers) >= $limit) break;
+            }
+        }
+        return ['subnet' => $sub, 'peers' => $peers];
+    }
+
+    public function exportHostileCidrs(int $minIps = 3): array
+    {
+        $out = [];
+        foreach ($this->topSubnets(2000) as $row) {
+            if ($row['ips'] >= $minIps && str_ends_with($row['subnet'], '/24')) {
+                $out[] = $row['subnet'];
+            }
+        }
+        return $out;
+    }
+
+    public function bulkLookup(array $rawIps, int $max = 50): array
+    {
+        $bl  = $this->readJsonHash($this->blacklistFile);
+        $out = [];
+        $seen = [];
+        foreach ($rawIps as $raw) {
+            $ip = self::normalizeIp((string)$raw);
+            if ($ip === null || isset($seen[$ip])) continue;
+            $seen[$ip] = true;
+            $rec = $bl[$ip] ?? null;
+            $out[] = [
+                'ip'         => $ip,
+                'found'      => $rec !== null,
+                'status'     => $rec !== null ? (string)($rec['status'] ?? 'blocked') : 'clean',
+                'risk_score' => $rec !== null ? (int)($rec['risk_score'] ?? self::computeRiskScore($rec)) : 0,
+                'hit_count'  => $rec !== null ? (int)($rec['hit_count'] ?? 0) : 0,
+                'categories' => $rec !== null ? (array)($rec['categories'] ?? []) : [],
+                'last_seen'  => $rec !== null ? (string)($rec['last_seen'] ?? '') : '',
+            ];
+            if (count($out) >= $max) break;
+        }
+        return $out;
+    }
+
+    public function checkPublicApiRateLimit(string $ip): array
+    {
+        $s   = $this->getSecuritySettings();
+        $max = max(10, (int)($s['public_api_per_min'] ?? 60));
+        $file = $this->dataDir . '/public_api_rl.json';
+        $lock = $file . '.lock';
+        $lfh = @fopen($lock, 'c+');
+        if (!$lfh) return [true, $max];
+        flock($lfh, LOCK_EX);
+        $data = $this->readJsonHash($file);
+        $now  = time();
+        $fresh = array_values(array_filter((array)($data[$ip] ?? []), fn($t) => ($now - (int)$t) < 60));
+        if (count($fresh) >= $max) {
+            flock($lfh, LOCK_UN);
+            fclose($lfh);
+            return [false, 0];
+        }
+        $fresh[] = $now;
+        $data[$ip] = $fresh;
+        if (count($data) > 2000) {
+            foreach ($data as $k => $arr) {
+                $f = array_values(array_filter((array)$arr, fn($t) => ($now - (int)$t) < 60));
+                if ($f) $data[$k] = $f; else unset($data[$k]);
+            }
+        }
+        $this->writeJsonHash($file, $data, 0600);
+        flock($lfh, LOCK_UN);
+        fclose($lfh);
+        return [true, max(0, $max - count($fresh))];
+    }
+
+    // --- Public False-Positive Delist Appeals ---
+    public function submitAppeal(string $rawIp, string $contact, string $reason, string $requesterIp): array
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return [false, 'Please enter a valid IPv4 or IPv6 address.'];
+        $contact = $this->cleanStr($contact, 120);
+        $reason  = $this->cleanStr($reason, 500);
+        if (strlen($reason) < 10) return [false, 'Please provide a brief explanation (at least 10 characters).'];
+
+        return $this->withLock(function () use ($ip, $contact, $reason, $requesterIp): array {
+            $file    = $this->dataDir . '/appeals.json';
+            $appeals = $this->readJsonHash($file);
+            $now     = time();
+            $recent  = 0;
+            foreach ($appeals as $a) {
+                if (($a['requester_ip'] ?? '') === $requesterIp && ($now - (int)($a['created_ts'] ?? 0)) < 86400) {
+                    $recent++;
+                }
+            }
+            if ($recent >= 3) {
+                return [false, 'Rate limit exceeded: max 3 delist appeals per 24 hours.'];
+            }
+            $id = 'apl_' . bin2hex(random_bytes(6));
+            $appeals[$id] = [
+                'id'           => $id,
+                'ip'           => $ip,
+                'contact'      => $contact,
+                'reason'       => $reason,
+                'requester_ip' => $requesterIp,
+                'status'       => 'open',
+                'created_at'   => gmdate('Y-m-d\TH:i:s\Z', $now),
+                'created_ts'   => $now,
+            ];
+            $this->writeJsonHash($file, $appeals, 0600);
+            return [true, "Appeal $id submitted for $ip. An administrator will review your delist request."];
+        });
+    }
+
+    public function listAppeals(): array
+    {
+        $appeals = array_values($this->readJsonHash($this->dataDir . '/appeals.json'));
+        usort($appeals, fn($a, $b) => ((int)($b['created_ts'] ?? 0)) <=> ((int)($a['created_ts'] ?? 0)));
+        return $appeals;
+    }
+
+    public function openAppealsCount(): int
+    {
+        return count(array_filter($this->listAppeals(), fn($a) => ($a['status'] ?? '') === 'open'));
+    }
+
+    public function resolveAppeal(string $id, string $decision): array
+    {
+        if ($id === '') return [false, 'Missing appeal ID'];
+        $res = $this->withLock(function () use ($id, $decision): array {
+            $file    = $this->dataDir . '/appeals.json';
+            $appeals = $this->readJsonHash($file);
+            if (!isset($appeals[$id])) return [false, "Appeal $id not found", ''];
+            $a = $appeals[$id];
+            $a['status']      = $decision === 'reject' ? 'rejected' : 'approved';
+            $a['resolved_at'] = gmdate('Y-m-d\TH:i:s\Z');
+            $appeals[$id]     = $a;
+            $this->writeJsonHash($file, $appeals, 0600);
+            return [true, (string)$a['ip'], $a['status']];
+        });
+        if (!$res[0]) return [false, $res[1]];
+        $ip = $res[1];
+        if ($decision === 'approve' || $decision === 'approve_allowlist') {
+            $this->setIpStatus($ip, 'unbanned', "appeal-approved:$id");
+            if ($decision === 'approve_allowlist') {
+                $cur = $this->getMasterAllowlist();
+                if (!str_contains($cur, $ip)) {
+                    $this->saveMasterAllowlist(rtrim($cur) . "\n$ip # Approved delist appeal $id\n");
+                }
+            }
+            return [true, "Approved appeal $id — marked $ip unbanned" . ($decision === 'approve_allowlist' ? ' and added to Master Protected Allowlist.' : '.')];
+        }
+        return [true, "Rejected appeal $id for $ip."];
+    }
+
+    // --- Stale IP Auto-Aging / Decay ---
+    public function pruneExpiredIps(): array
+    {
+        $s    = $this->getSecuritySettings();
+        $days = (int)($s['ip_decay_days'] ?? 0);
+        if ($days <= 0) $days = 90;    // manual prune falls back to a 90-day window
+        $cutoff = time() - ($days * 86400);
+        return $this->withLock(function () use ($cutoff, $days): array {
+            $bl = $this->readJsonHash($this->blacklistFile);
+            $pruned = 0;
+            foreach ($bl as $ip => $r) {
+                if (($r['status'] ?? '') === 'blocked' && (int)($r['last_ts'] ?? 0) > 0 && (int)$r['last_ts'] < $cutoff) {
+                    $r['status'] = 'expired';
+                    $bl[$ip] = $r;
+                    $pruned++;
+                }
+            }
+            if ($pruned > 0) $this->writeJsonHash($this->blacklistFile, $bl);
+            return [$pruned, "Expired $pruned stale IP(s) with no activity in the last $days day(s)."];
+        });
+    }
+
+    // --- Immutable Admin Audit Log & Snapshot Backup ---
+    public function appendAudit(string $action, string $detail, string $actorIp): void
+    {
+        $line = json_encode([
+            'ts'       => time(),
+            'iso_time' => gmdate('Y-m-d\TH:i:s\Z'),
+            'actor_ip' => $actorIp,
+            'action'   => $action,
+            'detail'   => $this->cleanStr($detail, 260),
+        ], JSON_UNESCAPED_SLASHES) . "\n";
+        $this->appendLocked($this->dataDir . '/admin_audit.jsonl', $line);
+    }
+
+    public function readAuditLog(int $limit = 60): array
+    {
+        $file = $this->dataDir . '/admin_audit.jsonl';
+        if (!is_file($file)) return [];
+        $lines = @file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+        $out = [];
+        for ($i = count($lines) - 1; $i >= 0; $i--) {
+            $obj = json_decode($lines[$i], true);
+            if (is_array($obj)) $out[] = $obj;
+            if (count($out) >= $limit) break;
+        }
+        return $out;
+    }
+
+    public function exportBackupSnapshot(): array
+    {
+        [$rulesTxt, $rulesMeta] = $this->getMasterRules();
+        return [
+            'exported_at'       => gmdate('Y-m-d\TH:i:s\Z'),
+            'stats'             => $this->computeStats(),
+            'security_settings' => $this->getSecuritySettings(),
+            'master_rules_meta' => $rulesMeta,
+            'master_rules_text' => $rulesTxt,
+            'master_allowlist'  => $this->getMasterAllowlist(),
+            'tokens'            => $this->listTokens(), // signing_secret already stripped!
+            'nodes'             => $this->listNodes(),
+            'submitter_blocks'  => $this->listSubmitterBlocks(),
+            'appeals'           => $this->listAppeals(),
+            'blacklist'         => $this->queryBlacklist(['limit' => 50000]),
+        ];
+    }
+
+    // --- Rate limiting for /admin/login ---
+    public function isLoginRateLimited(string $ip): bool
+    {
+        return (bool)$this->mutateRateLimit(fn(array &$d) => count($d[$ip] ?? []) >= 10);
+    }
+    public function recordLoginFailure(string $ip): void
+    {
+        $this->mutateRateLimit(function (array &$d, int $now) use ($ip) { $d[$ip][] = $now; return true; });
+    }
+    public function clearLoginFailures(string $ip): void
+    {
+        $this->mutateRateLimit(function (array &$d) use ($ip) { unset($d[$ip]); return true; });
+    }
+    private function mutateRateLimit(callable $cb): mixed
+    {
+        $file = $this->dataDir . '/admin_ratelimit.json';
+        $lock = $file . '.lock';
+        $lfh = @fopen($lock, 'c+');
+        if (!$lfh) return false;
+        flock($lfh, LOCK_EX);
+        $data = $this->readJsonHash($file);
+        $now = time();
+        foreach ($data as $k => $tsList) {
+            $fresh = array_values(array_filter((array)$tsList, fn($t) => ($now - (int)$t) < 60));
+            if ($fresh) $data[$k] = $fresh; else unset($data[$k]);
+        }
+        $ret = $cb($data, $now);
+        $this->writeJsonHash($file, $data, 0600);
+        flock($lfh, LOCK_UN);
+        fclose($lfh);
+        return $ret;
+    }
+
+    private function withLock(callable $cb): mixed
+    {
+        $lfh = fopen($this->lockFile, 'c+');
+        if (!$lfh) throw new \RuntimeException("Cannot open store lock");
+        flock($lfh, LOCK_EX);
+        try {
+            return $cb();
+        } finally {
+            flock($lfh, LOCK_UN);
+            fclose($lfh);
+        }
+    }
+
+    private function ipHistoryPath(string $ip): string
+    {
+        $safe = preg_replace('/[^0-9a-fA-F.]/', '_', $ip);
+        $pref = strlen($safe) >= 2 ? substr($safe, 0, 2) : '00';
+        $dir  = $this->ipDir . '/' . $pref;
+        if (!is_dir($dir)) @mkdir($dir, 0750, true);
+        return $dir . '/' . $safe . '.jsonl';
+    }
+
+    private function readJsonHash(string $file): array
+    {
+        if (!is_file($file)) return [];
+        $raw = (string)@file_get_contents($file);
+        if ($raw === '') return [];
+        $obj = json_decode($raw, true);
+        return is_array($obj) ? $obj : [];
+    }
+
+    private function writeJsonHash(string $file, array $hash, int $mode = 0640): void
+    {
+        $this->writeAtomic($file, json_encode($hash, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", $mode);
+    }
+
+    private function writeAtomic(string $path, string $content, int $mode = 0640): void
+    {
+        $dir = dirname($path);
+        if (!is_dir($dir)) @mkdir($dir, 0750, true);
+        $tmp = $dir . '/.tg_tmp_' . bin2hex(random_bytes(6));
+        file_put_contents($tmp, $content, LOCK_EX);
+        @chmod($tmp, $mode);
+        rename($tmp, $path);
+    }
+
+    private function appendLocked(string $path, string $chunk): void
+    {
+        $dir = dirname($path);
+        if (!is_dir($dir)) @mkdir($dir, 0750, true);
+        $fh = fopen($path, 'ab');
+        if (!$fh) return;
+        flock($fh, LOCK_EX);
+        fwrite($fh, $chunk);
+        fflush($fh);
+        flock($fh, LOCK_UN);
+        fclose($fh);
+        @chmod($path, 0640);
+    }
+
+    private function cleanStr(string $s, int $max): string
+    {
+        $s = trim(strtr($s, ["\r" => ' ', "\n" => ' ', "\t" => ' ']));
+        return strlen($s) > $max ? substr($s, 0, $max) : $s;
+    }
+
+    private function cleanNode(string $s): string
+    {
+        $s = preg_replace('/[^A-Za-z0-9._\-]/', '_', $this->cleanStr($s, 64));
+        return $s !== '' ? $s : 'unknown-node';
+    }
+
+    private function addUniqueCapped(array &$arr, string $val, int $cap): void
+    {
+        if ($val === '' || in_array($val, $arr, true)) return;
+        if (count($arr) < $cap) $arr[] = $val;
+    }
+}

@@ -1,0 +1,575 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+$| = 1;
+use FindBin qw($RealBin);
+use lib "$RealBin/../lib", '/usr/local/trapguard/lib';
+use Getopt::Long qw(GetOptions);
+use IO::Socket::INET;
+use Fcntl qw(:flock);
+use File::Spec ();
+use File::Path qw(make_path);
+use POSIX qw(WNOHANG);
+use JSON::PP ();
+
+use TrapGuard::Config ();
+use TrapGuard::UI ();
+use TrapGuard::MasterStore ();
+use TrapGuard::MasterUI ();
+
+# TrapGuard Central Master Blacklist Server (bin/trapguard-master)
+#
+# Collects blocked IPs & reasons from every cPanel/WHM and standalone server,
+# maintains a canonical Master Blacklist, daily UTC logs, and O(1) per-IP
+# threat history, and serves a sleek fleet Control Panel + JSON/TXT feeds.
+#
+# Two separate secrets for defense-in-depth:
+#   DATA_DIR/admin_token  -> unlocks the Master Admin Panel & exports
+#   DATA_DIR/agent_key    -> used by remote servers to POST /api/v1/events
+
+my $opt_data_dir = $ENV{TRAPGUARD_MASTER_DATA_DIR} || '/var/lib/trapguard-master';
+my $opt_host     = $ENV{TRAPGUARD_MASTER_HOST}     || '0.0.0.0';
+my $opt_port     = $ENV{TRAPGUARD_MASTER_PORT}     || 8383;
+my $opt_pub_url  = $ENV{TRAPGUARD_MASTER_PUBLIC_URL} || '';
+my $opt_help     = 0;
+
+GetOptions(
+    'data-dir=s'   => \$opt_data_dir,
+    'host=s'       => \$opt_host,
+    'port=i'       => \$opt_port,
+    'public-url=s' => \$opt_pub_url,
+    'help|h'       => \$opt_help,
+) or die "Usage: $0 [--host ADDR] [--port N] [--data-dir DIR] [--public-url URL]\n";
+
+if ($opt_help) {
+    print <<'USAGE';
+TrapGuard Central Master Blacklist Server
+
+Usage:
+  trapguard-master [--host 0.0.0.0] [--port 8383] [--data-dir /var/lib/trapguard-master]
+
+Endpoints:
+  GET  /                         Master Blacklist Panel (Admin Token)
+  GET  /healthz                  Unauthenticated health probe
+  GET  /api/v1/ping              Agent connectivity check (Agent Key)
+  POST /api/v1/events            Ingest block/unban events (Agent Key)
+  GET  /api/v1/blacklist.txt     Plain-text active blacklist (Admin Token or Agent Key)
+  GET  /api/v1/blacklist.json    JSON active blacklist (Admin Token or Agent Key)
+  GET  /api/v1/lookup?ip=X       IP lookup & full history JSON (Admin Token or Agent Key)
+  GET  /api/v1/daily?date=YYYY-MM-DD  Daily log JSON (Admin Token or Agent Key)
+USAGE
+    exit 0;
+}
+
+$opt_port = int($opt_port);
+die "Invalid port: $opt_port\n" if $opt_port < 1 || $opt_port > 65535;
+make_path($opt_data_dir, { mode => 0750 });
+
+my $store = TrapGuard::MasterStore->new(data_dir => $opt_data_dir);
+
+sub _load_or_gen_secret {
+    my ($file) = @_;
+    if (-f $file) {
+        my $s = TrapGuard::Config::read_text_file($file);
+        $s =~ s/\s+//g;
+        return $s if length($s) >= 32;
+    }
+    my $hex = '';
+    if (open my $ur, '<', '/dev/urandom') {
+        binmode($ur);
+        my $buf;
+        $hex = unpack('H*', $buf) if read($ur, $buf, 32);
+        close $ur;
+    }
+    $hex .= unpack('H32', $$ . time() . rand() . {}) while length($hex) < 64;
+    $hex = substr($hex, 0, 64);
+    TrapGuard::Config::write_file_atomic($file, "$hex\n", 0600);
+    return $hex;
+}
+
+my $admin_token = _load_or_gen_secret(File::Spec->catfile($opt_data_dir, 'admin_token'));
+my $agent_key   = _load_or_gen_secret(File::Spec->catfile($opt_data_dir, 'agent_key'));
+my $csrf_secret = _load_or_gen_secret(File::Spec->catfile($opt_data_dir, 'csrf_secret'));
+my $public_url  = $opt_pub_url || ("http://" . ($opt_host eq '0.0.0.0' ? 'YOUR-MASTER-IP' : $opt_host) . ":$opt_port");
+
+my $MAX_WORKERS  = 24;
+my %ACTIVE_WORKERS;
+my $KEEP_RUNNING = 1;
+
+$SIG{CHLD} = sub { while ((my $p = waitpid(-1, WNOHANG)) > 0) { delete $ACTIVE_WORKERS{$p}; } };
+$SIG{TERM} = sub { $KEEP_RUNNING = 0; };
+$SIG{INT}  = sub { $KEEP_RUNNING = 0; };
+$SIG{PIPE} = 'IGNORE';
+
+my $listener = IO::Socket::INET->new(
+    Listen    => 64,
+    LocalAddr => $opt_host,
+    LocalPort => $opt_port,
+    Proto     => 'tcp',
+    ReuseAddr => 1,
+) or die "Cannot bind Master server on $opt_host:$opt_port: $!\n";
+
+$0 = 'trapguard-master';
+print "TrapGuard Master Server listening on http://$opt_host:$opt_port\n";
+print "Data directory:  $opt_data_dir\n";
+print "Admin Panel URL: http://" . ($opt_host eq '0.0.0.0' ? '127.0.0.1' : $opt_host) . ":$opt_port/?token=$admin_token\n";
+print "Agent API Key:   $agent_key\n";
+
+while ($KEEP_RUNNING) {
+    my $client = $listener->accept or next;
+    while ((my $done = waitpid(-1, WNOHANG)) > 0) { delete $ACTIVE_WORKERS{$done}; }
+
+    if (scalar(keys %ACTIVE_WORKERS) >= $MAX_WORKERS) {
+        my $busy = "Master server busy; retry shortly.\n";
+        eval {
+            print {$client} "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nRetry-After: 2\r\nConnection: close\r\nContent-Length: " . length($busy) . "\r\n\r\n$busy";
+            close $client;
+        };
+        next;
+    }
+
+    my $child = fork();
+    if (!defined $child) { close $client; next; }
+    if ($child == 0) {
+        $SIG{CHLD} = 'DEFAULT';
+        $SIG{TERM} = 'DEFAULT';
+        $SIG{INT}  = 'DEFAULT';
+        close $listener;
+
+        eval {
+            local $SIG{ALRM} = sub { die "REQUEST_TIMEOUT\n" };
+            alarm(15);
+            serve_client($client);
+            alarm(0);
+            1;
+        };
+        my $err = $@;
+        alarm(0);
+        if ($err && $err ne "REQUEST_TIMEOUT\n") {
+            eval { http_response($client, 500, 'application/json', '{"ok":false,"error":"internal_error"}' . "\n"); };
+        }
+        else {
+            eval { close $client; };
+        }
+        exit 0;
+    }
+    $ACTIVE_WORKERS{$child} = time();
+    close $client;
+}
+
+close $listener;
+kill('TERM', keys %ACTIVE_WORKERS) if %ACTIVE_WORKERS;
+exit 0;
+
+sub serve_client {
+    my ($client) = @_;
+    binmode($client);
+    $client->timeout(10);
+
+    my $req = read_request($client);
+    return unless defined $req;
+
+    my $peer_ip  = eval { $client->peerhost() } || 'unknown';
+    # Only trust CF-Connecting-IP when the TCP peer is verified to be a Cloudflare edge IP!
+    if (defined $req->{headers}{'cf-connecting-ip'} && TrapGuard::IP::is_cloudflare_ip($peer_ip)) {
+        my $cf_ip = TrapGuard::IP::normalize_ip($req->{headers}{'cf-connecting-ip'});
+        $peer_ip = $cf_ip if defined $cf_ip;
+    }
+    my $is_https = (lc($req->{headers}{'x-forwarded-proto'} // '') eq 'https') ? 1 : 0;
+    my $sec_attr = $is_https ? '; Secure' : '';
+    my $path     = $req->{path};
+    my $method   = $req->{method};
+
+    # 1. Health probe
+    if ($path eq '/healthz') {
+        http_response($client, 200, 'text/plain; charset=utf-8', "ok\n");
+        return;
+    }
+
+    # 1b. Unique per-install Server Token Registration (anti-Sybil rate-limited)
+    if ($path eq '/api/v1/register') {
+        if ($method ne 'POST') {
+            http_response($client, 405, 'application/json', '{"ok":false,"error":"method_not_allowed"}' . "\n");
+            return;
+        }
+        my $payload = eval { JSON::PP->new->utf8->decode($req->{body}) };
+        if ($@ || ref($payload) ne 'HASH') {
+            http_response($client, 400, 'application/json', '{"ok":false,"error":"invalid_json"}' . "\n");
+            return;
+        }
+        my $bearer = _bearer_token($req);
+        my $ekey   = $payload->{enrollment_key} // $bearer // '';
+        my $enrolled = ($ekey ne '' && (_tok_eq($ekey, $agent_key) || _tok_eq($ekey, $admin_token))) ? 1 : 0;
+        my $res = $store->register_server_token($payload, remote_addr => $peer_ip, enrolled => $enrolled);
+        my $code = delete $res->{http_code} || ($res->{ok} ? 201 : 400);
+        my @hdrs;
+        push @hdrs, "Retry-After: $res->{retry_after}" if $res->{retry_after};
+        $res->{ok} = $res->{ok} ? JSON::PP::true : JSON::PP::false;
+        http_response($client, $code, 'application/json', JSON::PP->new->utf8->canonical->encode($res) . "\n", \@hdrs);
+        return;
+    }
+
+    # 2. Agent API: ping, check-in, & event ingestion (per-install token OR legacy agent_key)
+    if ($path eq '/api/v1/ping') {
+        my $auth = _auth_agent($req, $peer_ip, 1);
+        if (!$auth->{ok}) {
+            http_response($client, $auth->{http_code} || 401, 'application/json',
+                JSON::PP->new->utf8->canonical->encode({ ok => JSON::PP::false, error => $auth->{error}, ($auth->{reason} ? (reason => $auth->{reason}) : ()) }) . "\n");
+            return;
+        }
+        my $body = JSON::PP->new->utf8->canonical->encode({
+            ok         => JSON::PP::true,
+            service    => 'trapguard-master',
+            token_id   => $auth->{token_id},
+            trust_tier => $auth->{trust_tier},
+            node       => $auth->{node},
+        }) . "\n";
+        http_response($client, 200, 'application/json', $body);
+        return;
+    }
+
+    if ($path eq '/api/v1/checkin') {
+        if ($method ne 'POST') {
+            http_response($client, 405, 'application/json', '{"ok":false,"error":"method_not_allowed"}' . "\n");
+            return;
+        }
+        my $auth = _auth_agent($req, $peer_ip, 1);
+        if (!$auth->{ok}) {
+            http_response($client, $auth->{http_code} || 401, 'application/json',
+                JSON::PP->new->utf8->canonical->encode({ ok => JSON::PP::false, error => $auth->{error}, ($auth->{reason} ? (reason => $auth->{reason}) : ()) }) . "\n");
+            return;
+        }
+        my ($sig_ok, $sig_err) = $store->verify_request_signature($auth, $req->{body}, $req->{headers}, $peer_ip);
+        if (!$sig_ok) {
+            http_response($client, 401, 'application/json',
+                JSON::PP->new->utf8->canonical->encode({ ok => JSON::PP::false, error => 'invalid_signature', reason => $sig_err }) . "\n");
+            return;
+        }
+        my $payload = eval { JSON::PP->new->utf8->decode($req->{body}) };
+        if ($@ || ref($payload) ne 'HASH') {
+            http_response($client, 400, 'application/json', '{"ok":false,"error":"invalid_json"}' . "\n");
+            return;
+        }
+        my ($ok, $node, $rmeta) = $store->record_checkin($payload, $peer_ip, auth => $auth);
+        my $body = JSON::PP->new->utf8->canonical->encode({
+            ok               => $ok ? JSON::PP::true : JSON::PP::false,
+            registered       => JSON::PP::true,
+            node             => $node,
+            token_id         => $auth->{token_id},
+            trust_tier       => $auth->{trust_tier},
+            rules_sha256     => $rmeta->{sha256}     // '',
+            rules_updated_at => $rmeta->{updated_at} // '',
+            rules_count      => int($rmeta->{rule_count} || 0),
+        }) . "\n";
+        http_response($client, 200, 'application/json', $body);
+        return;
+    }
+
+    # Public Master Rules feed (agents check daily; .txt works everywhere incl. cPanel/ModSec)
+    if ($path eq '/feeds/rules.txt' || $path eq '/feeds/rules.conf') {
+        my ($txt, $meta) = $store->get_master_rules();
+        http_response($client, 200, 'text/plain; charset=utf-8', $txt, [
+            'Access-Control-Allow-Origin: *',
+            ($meta->{sha256} ? ('ETag: "' . $meta->{sha256} . '"') : ()),
+        ]);
+        return;
+    }
+    if ($path eq '/feeds/rules.json') {
+        my ($txt, $meta) = $store->get_master_rules();
+        my $body = JSON::PP->new->utf8->canonical->pretty->encode({
+            sha256     => $meta->{sha256}     // '',
+            rule_count => int($meta->{rule_count} || 0),
+            updated_at => $meta->{updated_at} // '',
+            rules_text => $txt,
+        });
+        http_response($client, 200, 'application/json; charset=utf-8', $body, ['Access-Control-Allow-Origin: *']);
+        return;
+    }
+
+    if ($path eq '/api/v1/events') {
+        if ($method ne 'POST') {
+            http_response($client, 405, 'application/json', '{"ok":false,"error":"method_not_allowed"}' . "\n");
+            return;
+        }
+        my $auth = _auth_agent($req, $peer_ip, 1);
+        if (!$auth->{ok}) {
+            http_response($client, $auth->{http_code} || 401, 'application/json',
+                JSON::PP->new->utf8->canonical->encode({ ok => JSON::PP::false, error => $auth->{error}, ($auth->{reason} ? (reason => $auth->{reason}) : ()) }) . "\n");
+            return;
+        }
+        my ($sig_ok, $sig_err) = $store->verify_request_signature($auth, $req->{body}, $req->{headers}, $peer_ip);
+        if (!$sig_ok) {
+            http_response($client, 401, 'application/json',
+                JSON::PP->new->utf8->canonical->encode({ ok => JSON::PP::false, error => 'invalid_signature', reason => $sig_err }) . "\n");
+            return;
+        }
+        my $payload = eval { JSON::PP->new->utf8->decode($req->{body}) };
+        if ($@ || ref($payload) ne 'HASH') {
+            http_response($client, 400, 'application/json', '{"ok":false,"error":"invalid_json"}' . "\n");
+            return;
+        }
+        my $events = ref($payload->{events}) eq 'ARRAY' ? $payload->{events} : [$payload];
+        if (@{$events} > 200) {
+            @{$events} = @{$events}[0 .. 199];
+        }
+        my $res  = $store->ingest_events($events, node => $payload->{node}, remote_addr => $peer_ip, auth => $auth);
+        my $code = delete $res->{http_code} || 200;
+        my @hdrs;
+        if ($res->{retry_after}) {
+            push @hdrs, "Retry-After: $res->{retry_after}";
+        }
+        if (ref($res->{quota}) eq 'HASH') {
+            push @hdrs,
+                "X-RateLimit-Limit-Hour: $res->{quota}{hour_limit}",
+                "X-RateLimit-Remaining-Hour: $res->{quota}{hour_remaining}",
+                "X-RateLimit-Limit-Day: $res->{quota}{day_limit}",
+                "X-RateLimit-Remaining-Day: $res->{quota}{day_remaining}";
+        }
+        $res->{ok} = $res->{ok} ? JSON::PP::true : JSON::PP::false;
+        my $body = JSON::PP->new->utf8->canonical->encode($res) . "\n";
+        http_response($client, $code, 'application/json', $body, \@hdrs);
+        return;
+    }
+
+    # 3. Read/Export APIs (accessible with EITHER Admin Token OR valid Agent Token)
+    if ($path =~ m{\A/api/v1/(?:blacklist\.txt|blacklist\.json|lookup|daily)\z}) {
+        my ($adm_ok) = _is_admin_authed($req);
+        if (!$adm_ok) {
+            my $auth = _auth_agent($req, $peer_ip, 0);
+            if (!$auth->{ok}) {
+                http_response($client, $auth->{http_code} || 401, 'application/json', '{"ok":false,"error":"unauthorized"}' . "\n");
+                return;
+            }
+        }
+        if ($path eq '/api/v1/blacklist.txt') {
+            my $ips = $store->export_active_ips();
+            my $txt = "# TrapGuard Master Active Blacklist (" . scalar(@{$ips}) . " IPs)\n" . join("\n", @{$ips}) . "\n";
+            http_response($client, 200, 'text/plain; charset=utf-8', $txt);
+            return;
+        }
+        if ($path eq '/api/v1/blacklist.json') {
+            my $rows = $store->query_blacklist(status => ($req->{qp}{status} || 'blocked'), limit => 5000);
+            http_response($client, 200, 'application/json', JSON::PP->new->utf8->canonical->pretty->encode({ count => scalar(@{$rows}), items => $rows }));
+            return;
+        }
+        if ($path eq '/api/v1/lookup') {
+            my $res = $store->lookup_ip($req->{qp}{ip} // '');
+            http_response($client, ($res->{valid} ? 200 : 400), 'application/json', JSON::PP->new->utf8->canonical->pretty->encode($res));
+            return;
+        }
+        if ($path eq '/api/v1/daily') {
+            my $date = $req->{qp}{date} // '';
+            my $evs  = $store->read_day($date, server => ($req->{qp}{server} // 'all'), search => ($req->{qp}{search} // ''));
+            http_response($client, 200, 'application/json', JSON::PP->new->utf8->canonical->pretty->encode({ date => $date, count => scalar(@{$evs}), events => $evs }));
+            return;
+        }
+    }
+
+    # 4. Logout & Login for Admin Panel
+    if ($path eq '/logout') {
+        http_redirect($client, '/', ["Set-Cookie: tg_master_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict$sec_attr"]);
+        return;
+    }
+
+    if ($path eq '/login' && $method eq 'POST') {
+        if (_login_rate_limited($peer_ip)) {
+            my $html = TrapGuard::MasterUI::render_login_page(error => 'Too many failed login attempts. Wait 60 seconds.');
+            http_response($client, 429, 'text/html; charset=utf-8', $html, ['Retry-After: 60']);
+            return;
+        }
+        my $post = TrapGuard::UI::parse_query_string($req->{body});
+        my $sub  = $post->{token} // '';
+        $sub =~ s/\A\s+|\s+\z//g;
+        if (_tok_eq($sub, $admin_token)) {
+            _clear_login_failures($peer_ip);
+            http_redirect($client, '/', ["Set-Cookie: tg_master_session=$admin_token; Path=/; HttpOnly; SameSite=Strict$sec_attr"]);
+            return;
+        }
+        _record_login_failure($peer_ip);
+        my $html = TrapGuard::MasterUI::render_login_page(error => 'Invalid admin token.');
+        http_response($client, 401, 'text/html; charset=utf-8', $html);
+        return;
+    }
+
+    # 5. Admin Panel UI (requires Admin Token ONLY — Agent Key is rejected!)
+    my ($authed, $src) = _is_admin_authed($req);
+    if (!$authed) {
+        my $err  = (defined $req->{qp}{token} && $req->{qp}{token} ne '') ? 'Invalid admin token.' : '';
+        my $html = TrapGuard::MasterUI::render_login_page(error => $err);
+        http_response($client, 401, 'text/html; charset=utf-8', $html);
+        return;
+    }
+
+    my @extra;
+    if ($src eq 'query' || $src eq 'body') {
+        push @extra, "Set-Cookie: tg_master_session=$admin_token; Path=/; HttpOnly; SameSite=Strict$sec_attr";
+    }
+
+    my $state = TrapGuard::MasterUI::handle_request(
+        store        => $store,
+        method       => $method,
+        query_string => $req->{query},
+        body         => $req->{body},
+        csrf_secret  => $csrf_secret,
+        session_key  => 'tg-master:' . $admin_token,
+        auth_token   => ($src eq 'query' ? $admin_token : undef),
+        agent_key    => $agent_key,
+        public_url   => $public_url,
+    );
+
+    my $html = TrapGuard::MasterUI::render_page($state);
+    http_response($client, 200, 'text/html; charset=utf-8', $html, \@extra);
+}
+
+sub read_request {
+    my ($client) = @_;
+    my $raw_head = '';
+    my $body     = '';
+    while (length($raw_head) < 32768) {
+        my $b;
+        my $n = read($client, $b, 1);
+        last unless $n;
+        $raw_head .= $b;
+        last if $raw_head =~ /\r?\n\r?\n\z/;
+    }
+    return undef unless $raw_head =~ /\A(\S+)\s+(\S+)[^\r\n]*\r?\n(.*)\z/s;
+    my ($method, $uri, $head_rest) = ($1, $2, $3);
+
+    my %headers;
+    for my $line (split /\r?\n/, $head_rest) {
+        if ($line =~ /\A([A-Za-z0-9\-_]+):\s*(.*?)\s*\z/) {
+            $headers{lc($1)} = $2;
+        }
+    }
+
+    my $clen = int($headers{'content-length'} // 0);
+    $clen = 524288 if $clen > 524288;
+    if ($clen > 0 && uc($method) eq 'POST') {
+        my $rem = $clen;
+        while ($rem > 0) {
+            my $chunk;
+            my $n = read($client, $chunk, $rem);
+            last unless $n;
+            $body .= $chunk;
+            $rem -= $n;
+        }
+    }
+
+    my ($path, $query) = split /\?/, $uri, 2;
+    $query = '' unless defined $query;
+    my $qp = TrapGuard::UI::parse_query_string($query);
+
+    my %cookies;
+    if (defined $headers{'cookie'}) {
+        for my $pair (split /;\s*/, $headers{'cookie'}) {
+            my ($ck, $cv) = split /=/, $pair, 2;
+            next unless defined $ck && defined $cv;
+            $ck =~ s/\A\s+|\s+\z//g;
+            $cv =~ s/\A\s+|\s+\z//g;
+            $cookies{$ck} = $cv;
+        }
+    }
+
+    return {
+        method  => uc($method),
+        path    => $path,
+        query   => $query,
+        qp      => $qp,
+        body    => $body,
+        headers => \%headers,
+        cookies => \%cookies,
+    };
+}
+
+sub _bearer_token {
+    my ($req) = @_;
+    my $authz = $req->{headers}{'authorization'} // '';
+    return ($authz =~ /\ABearer\s+(\S+)\z/i) ? $1 : '';
+}
+
+sub _auth_agent {
+    my ($req, $peer_ip, $count_abuse) = @_;
+    return $store->authenticate_agent(
+        _bearer_token($req),
+        remote_addr      => $peer_ip,
+        legacy_agent_key => $agent_key,
+        count_abuse      => $count_abuse ? 1 : 0,
+    );
+}
+
+sub _is_admin_authed {
+    my ($req) = @_;
+    return (1, 'cookie') if defined $req->{cookies}{tg_master_session} && _tok_eq($req->{cookies}{tg_master_session}, $admin_token);
+    return (1, 'query')  if defined $req->{qp}{token}                  && _tok_eq($req->{qp}{token}, $admin_token);
+    my $authz = $req->{headers}{'authorization'} // '';
+    return (1, 'bearer') if $authz =~ /\ABearer\s+(\S+)\z/i            && _tok_eq($1, $admin_token);
+    return (0, undef);
+}
+
+sub _tok_eq {
+    my ($a, $b) = @_;
+    return 0 unless defined $a && defined $b && length($a) == length($b);
+    my $d = 0;
+    $d |= ord(substr($a, $_, 1)) ^ ord(substr($b, $_, 1)) for 0 .. length($b) - 1;
+    return $d == 0 ? 1 : 0;
+}
+
+sub _rl_mutate {
+    my ($cb) = @_;
+    my $file = File::Spec->catfile($opt_data_dir, 'master_ratelimit.json');
+    my $lock = "$file.lock";
+    open my $lfh, '+>>', $lock or return 0;
+    flock($lfh, LOCK_EX);
+    my $data = {};
+    if (-f $file) {
+        my $parsed = eval { JSON::PP->new->utf8->decode(TrapGuard::Config::read_text_file($file)) };
+        $data = $parsed if ref($parsed) eq 'HASH';
+    }
+    my $now = time();
+    for my $k (keys %{$data}) {
+        my @fresh = grep { ($now - $_) < 60 } @{$data->{$k} || []};
+        if (@fresh) { $data->{$k} = \@fresh; } else { delete $data->{$k}; }
+    }
+    my $ret = $cb->($data, $now);
+    eval { TrapGuard::Config::write_file_atomic($file, JSON::PP->new->utf8->canonical->encode($data) . "\n", 0600); };
+    flock($lfh, LOCK_UN);
+    close $lfh;
+    return $ret;
+}
+
+sub _login_rate_limited   { my ($ip) = @_; return _rl_mutate(sub { scalar(@{$_[0]->{$ip} || []}) >= 10 ? 1 : 0 }); }
+sub _record_login_failure { my ($ip) = @_; _rl_mutate(sub { push @{$_[0]->{$ip}}, $_[1]; 1 }); }
+sub _clear_login_failures { my ($ip) = @_; _rl_mutate(sub { delete $_[0]->{$ip}; 1 }); }
+
+sub http_response {
+    my ($client, $code, $ctype, $body, $extra_headers) = @_;
+    my %msg = (
+        200 => 'OK', 201 => 'Created', 302 => 'Found', 400 => 'Bad Request', 401 => 'Unauthorized',
+        403 => 'Forbidden', 405 => 'Method Not Allowed', 429 => 'Too Many Requests',
+        500 => 'Internal Server Error', 503 => 'Service Unavailable',
+    );
+    my $extra = (ref($extra_headers) eq 'ARRAY' && @{$extra_headers}) ? (join("\r\n", @{$extra_headers}) . "\r\n") : '';
+    use bytes;
+    my $blen = length($body);
+    no bytes;
+
+    print {$client}
+        "HTTP/1.1 $code " . ($msg{$code} // 'OK') . "\r\n"
+      . "Content-Type: $ctype\r\n"
+      . "Content-Length: $blen\r\n"
+      . "Cache-Control: no-store\r\n"
+      . "X-Frame-Options: DENY\r\n"
+      . "X-Content-Type-Options: nosniff\r\n"
+      . $extra
+      . "Connection: close\r\n\r\n"
+      . $body;
+    close $client;
+}
+
+sub http_redirect {
+    my ($client, $loc, $extra_headers) = @_;
+    my $extra = (ref($extra_headers) eq 'ARRAY' && @{$extra_headers}) ? (join("\r\n", @{$extra_headers}) . "\r\n") : '';
+    print {$client}
+        "HTTP/1.1 302 Found\r\nLocation: $loc\r\n" . $extra . "Content-Length: 0\r\nConnection: close\r\n\r\n";
+    close $client;
+}

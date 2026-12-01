@@ -1,0 +1,373 @@
+package TrapGuard::Config;
+
+use strict;
+use warnings;
+use File::Spec ();
+use File::Basename qw(dirname);
+use File::Path qw(make_path);
+use File::Temp qw(tempfile);
+use Fcntl qw(:flock);
+use JSON::PP ();
+
+our $VERSION = '1.0.0';
+
+sub default_paths {
+    my $config_dir = $ENV{TRAPGUARD_CONFIG_DIR} || '/etc/trapguard';
+    my $data_dir   = $ENV{TRAPGUARD_DATA_DIR}   || '/var/lib/trapguard';
+    my $log_dir    = $ENV{TRAPGUARD_LOG_DIR}    || '/var/log/trapguard';
+    my $pid_file   = $ENV{TRAPGUARD_PID_FILE}   || '/run/trapguard.pid';
+
+    return {
+        config_dir      => $config_dir,
+        data_dir        => $data_dir,
+        log_dir         => $log_dir,
+        pid_file        => $pid_file,
+        config_file     => File::Spec->catfile($config_dir, 'config.json'),
+        rules_file      => File::Spec->catfile($config_dir, 'rules.conf'),
+        allowlist_file  => File::Spec->catfile($config_dir, 'allowlist.conf'),
+        exclusions_file => File::Spec->catfile($config_dir, 'exclusions.conf'),
+        history_file    => File::Spec->catfile($data_dir,   'blocks.jsonl'),
+        status_file     => File::Spec->catfile($data_dir,   'status.json'),
+        secret_file       => File::Spec->catfile($data_dir,   'ui_secret'),
+        cloudflare_file   => File::Spec->catfile($data_dir,   'cloudflare_ips.conf'),
+        master_queue_file => File::Spec->catfile($data_dir,   'master_queue.jsonl'),
+        master_rules_file => File::Spec->catfile($data_dir,   'master_rules.conf'),
+        master_meta_file  => File::Spec->catfile($data_dir,   'master_sync.json'),
+        log_file          => File::Spec->catfile($log_dir,    'trapguard.log'),
+    };
+}
+
+sub defaults {
+    return {
+        enabled                => JSON::PP::true,
+        dry_run                => JSON::PP::false,
+        ban_mode               => 'permanent',
+        temp_ban_ttl           => 86400,
+        driver                 => 'auto',
+        f2b_jail               => 'trapguard',
+        web_roots              => [],
+        ui_host                => '127.0.0.1',
+        ui_port                => 8282,
+        master_enabled         => JSON::PP::false,
+        master_auto_register   => JSON::PP::true,
+        master_url             => 'https://trapguardfirewall.com',
+        master_api_key         => '',
+        master_signing_secret  => '',
+        master_token_id        => '',
+        master_trust_tier      => '',
+        master_node_name       => '',
+        server_install_id      => '',
+        master_timeout_sec     => 6,
+        master_rules_sync      => JSON::PP::true,
+        master_rules_url       => 'https://trapguardfirewall.com/feeds/rules.txt',
+        master_checkin_hour_utc => 0,
+        hit_threshold          => 1,
+        hit_window_sec         => 60,
+        cooldown_sec           => 3600,
+        max_bans_per_minute    => 60,
+        case_insensitive       => JSON::PP::true,
+        csf_bin                => '/usr/sbin/csf',
+        csf_timeout_sec        => 15,
+        poll_interval_ms       => 200,
+        rescan_interval_sec    => 5,
+        max_open_files         => 4096,
+        ignore_private_ips     => JSON::PP::true,
+        respect_csf_lists      => JSON::PP::true,
+        protect_cloudflare_ips     => JSON::PP::true,
+        protect_search_crawlers    => JSON::PP::true,
+        progressive_escalation     => JSON::PP::true,
+        escalation_threshold       => 3,
+        escalation_window_days     => 30,
+        master_blocklist_sync      => JSON::PP::false,
+        webhook_url                => '',
+        webhook_on_critical        => JSON::PP::true,
+        webhook_on_circuit_breaker => JSON::PP::true,
+        burst_scan_enabled     => JSON::PP::true,
+        burst_scan_threshold   => 30,
+        burst_scan_window_sec  => 30,
+        burst_scan_status_codes => [400, 403, 404, 405],
+        honeypot_enabled        => JSON::PP::true,
+        honeypot_marker         => '',
+        ignore_status_codes     => [],
+        watch_dirs             => [
+            '/etc/apache2/logs/domlogs',
+            '/var/log/nginx/domains',
+        ],
+        watch_files            => [
+            '/etc/apache2/logs/access_log',
+            '/var/log/nginx/access.log',
+        ],
+        csf_list_files         => [
+            '/etc/csf/csf.allow',
+            '/etc/csf/csf.ignore',
+            '/etc/csf/cpanel.allow',
+            '/etc/csf/cpanel.ignore',
+            '/etc/csf/cpanel.comodo.allow',
+            '/etc/csf/cpanel.comodo.ignore',
+        ],
+        max_history_entries    => 5000,
+        log_level              => 'info',
+    };
+}
+
+sub _json {
+    return JSON::PP->new->utf8->canonical->pretty;
+}
+
+sub load_config {
+    my ($file) = @_;
+    $file ||= default_paths()->{config_file};
+
+    my $cfg = defaults();
+    if (-f $file) {
+        my $raw = read_text_file($file);
+        my $parsed = eval { JSON::PP->new->utf8->decode($raw) };
+        die "Invalid JSON in $file: $@\n" if $@ || ref($parsed) ne 'HASH';
+
+        for my $k (keys %{$parsed}) {
+            $cfg->{$k} = $parsed->{$k};
+        }
+    }
+
+    my ($ok, $errors) = validate_config($cfg);
+    die "Invalid configuration in $file: " . join('; ', @{$errors}) . "\n" unless $ok;
+    return $cfg;
+}
+
+sub validate_config {
+    my ($cfg) = @_;
+    my @errors;
+
+    if (ref($cfg) ne 'HASH') {
+        return (0, ['Configuration must be a JSON object']);
+    }
+
+    my $ban_mode = defined $cfg->{ban_mode} ? $cfg->{ban_mode} : '';
+    if ($ban_mode ne 'permanent' && $ban_mode ne 'temporary') {
+        push @errors, "ban_mode must be 'permanent' or 'temporary'";
+    }
+
+    _check_int(\@errors, $cfg, 'temp_ban_ttl',        60,    31536000);
+    _check_int(\@errors, $cfg, 'hit_threshold',       1,     100);
+    _check_int(\@errors, $cfg, 'hit_window_sec',      5,     86400);
+    _check_int(\@errors, $cfg, 'cooldown_sec',        0,     604800);
+    _check_int(\@errors, $cfg, 'max_bans_per_minute', 0,     10000);
+    _check_int(\@errors, $cfg, 'csf_timeout_sec',     3,     120);
+    _check_int(\@errors, $cfg, 'poll_interval_ms',    50,    10000);
+    _check_int(\@errors, $cfg, 'rescan_interval_sec', 1,     300);
+    _check_int(\@errors, $cfg, 'max_open_files',      32,    65535);
+    _check_int(\@errors, $cfg, 'max_history_entries', 100,   100000);
+    _check_int(\@errors, $cfg, 'burst_scan_threshold', 5,    5000);
+    _check_int(\@errors, $cfg, 'burst_scan_window_sec', 5,   3600);
+
+    if (!defined $cfg->{csf_bin} || $cfg->{csf_bin} !~ m{\A/[A-Za-z0-9._/\-]+\z}) {
+        push @errors, 'csf_bin must be a valid absolute path';
+    }
+
+    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes)) {
+        if (defined $cfg->{$arr_key} && ref($cfg->{$arr_key}) ne 'ARRAY') {
+            push @errors, "$arr_key must be an array";
+        }
+    }
+
+    for my $path_arr (qw(watch_dirs watch_files csf_list_files)) {
+        if (ref($cfg->{$path_arr}) eq 'ARRAY') {
+            for my $p (@{$cfg->{$path_arr}}) {
+                if (!defined $p || ref($p) ne '' || $p !~ m{\A/[^\r\n\x00]+\z}) {
+                    push @errors, "$path_arr entries must be valid absolute paths";
+                    last;
+                }
+            }
+        }
+    }
+
+    if (defined $cfg->{honeypot_marker} && $cfg->{honeypot_marker} ne ''
+        && $cfg->{honeypot_marker} !~ /\A[a-z0-9_]{4,64}\z/) {
+        push @errors, 'honeypot_marker must be 4-64 lowercase alphanumeric/underscore chars';
+    }
+
+    my $driver = defined $cfg->{driver} ? $cfg->{driver} : 'auto';
+    if ($driver !~ /\A(?:auto|csf|imunify360|fail2ban|nftables|iptables|noop)\z/) {
+        push @errors, "driver must be one of: auto, csf, imunify360, fail2ban, nftables, iptables, noop";
+    }
+
+    if ($driver eq 'fail2ban' && (!defined $cfg->{f2b_jail} || $cfg->{f2b_jail} eq '')) {
+        push @errors, 'f2b_jail is required when driver is fail2ban';
+    }
+    if (defined $cfg->{f2b_jail} && $cfg->{f2b_jail} ne ''
+        && $cfg->{f2b_jail} !~ /\A[A-Za-z0-9._\-]{1,64}\z/) {
+        push @errors, 'f2b_jail must be 1-64 chars of letters, digits, dots, dashes, or underscores';
+    }
+
+    if (ref($cfg->{web_roots}) eq 'ARRAY') {
+        for my $wr (@{$cfg->{web_roots}}) {
+            if (ref($wr) eq 'HASH') {
+                if (!defined $wr->{docroot} || $wr->{docroot} !~ m{\A/[^\r\n\x00]+\z}) {
+                    push @errors, 'web_roots object docroot must be a valid absolute path';
+                }
+            }
+            elsif (!defined $wr || ref($wr) ne '' || $wr !~ m{\A/[^\r\n\x00]+\z}) {
+                push @errors, 'web_roots entries must be absolute path strings or {docroot,domain} objects';
+            }
+        }
+    }
+    elsif (defined $cfg->{web_roots}) {
+        push @errors, 'web_roots must be an array';
+    }
+
+    if (!defined $cfg->{ui_host} || $cfg->{ui_host} !~ /\A[A-Za-z0-9.:\-]+\z/) {
+        push @errors, 'ui_host must be a valid IP address or hostname (e.g. 127.0.0.1 or 0.0.0.0)';
+    }
+    _check_int(\@errors, $cfg, 'ui_port', 1, 65535);
+    _check_int(\@errors, $cfg, 'master_timeout_sec', 1, 30);
+    _check_int(\@errors, $cfg, 'master_checkin_hour_utc', 0, 23);
+
+    if (defined $cfg->{master_rules_url} && $cfg->{master_rules_url} ne '' && $cfg->{master_rules_url} !~ m{\Ahttps?://[^\s]+\z}i) {
+        push @errors, 'master_rules_url must start with http:// or https://';
+    }
+
+    if (to_bool($cfg->{master_enabled})) {
+        if (!defined $cfg->{master_url} || $cfg->{master_url} !~ m{\Ahttps?://[^\s/\$.?#].[^\s]*\z}i) {
+            push @errors, 'master_url must be a valid http:// or https:// URL when master_enabled is true';
+        }
+        if (!defined $cfg->{master_api_key} || length($cfg->{master_api_key}) < 16) {
+            push @errors, 'master_api_key must be at least 16 characters when master_enabled is true';
+        }
+    }
+    elsif (defined $cfg->{master_url} && $cfg->{master_url} ne '' && $cfg->{master_url} !~ m{\Ahttps?://[^\s]+\z}i) {
+        push @errors, 'master_url must start with http:// or https://';
+    }
+    if (defined $cfg->{master_node_name} && $cfg->{master_node_name} ne '' && $cfg->{master_node_name} !~ /\A[A-Za-z0-9._\-]{1,64}\z/) {
+        push @errors, 'master_node_name may only contain letters, numbers, dots, dashes, and underscores (max 64 chars)';
+    }
+
+    if (defined $cfg->{webhook_url} && $cfg->{webhook_url} ne '' && $cfg->{webhook_url} !~ m{\Ahttps?://[^\s]+\z}i) {
+        push @errors, 'webhook_url must start with http:// or https:// (or be empty)';
+    }
+    _check_int(\@errors, $cfg, 'escalation_threshold',   2, 50);
+    _check_int(\@errors, $cfg, 'escalation_window_days', 1, 365);
+
+    for my $code_key (qw(ignore_status_codes burst_scan_status_codes)) {
+        if (ref($cfg->{$code_key}) eq 'ARRAY') {
+            for my $code (@{$cfg->{$code_key}}) {
+                if (!defined $code || $code !~ /\A[1-5][0-9]{2}\z/) {
+                    push @errors, "Invalid HTTP status code in $code_key: " . (defined $code ? $code : 'undef');
+                }
+            }
+        }
+    }
+
+    my $log_level = defined $cfg->{log_level} ? $cfg->{log_level} : 'info';
+    if ($log_level !~ /\A(?:debug|info|warn|error)\z/) {
+        push @errors, "log_level must be debug, info, warn, or error";
+    }
+
+    return (@errors == 0 ? 1 : 0, \@errors);
+}
+
+sub _check_int {
+    my ($errors, $cfg, $key, $min, $max) = @_;
+    my $val = $cfg->{$key};
+    if (!defined $val || $val !~ /\A\d+\z/ || $val < $min || $val > $max) {
+        push @{$errors}, "$key must be an integer between $min and $max";
+    }
+}
+
+sub save_config {
+    my ($cfg, $file) = @_;
+    $file ||= default_paths()->{config_file};
+
+    my ($ok, $errors) = validate_config($cfg);
+    die "Cannot save invalid config: " . join('; ', @{$errors}) . "\n" unless $ok;
+
+    # Normalize booleans for clean JSON serialization
+    my %out = %{$cfg};
+    for my $b (qw(enabled dry_run case_insensitive ignore_private_ips respect_csf_lists protect_cloudflare_ips protect_search_crawlers progressive_escalation burst_scan_enabled honeypot_enabled master_enabled master_auto_register master_rules_sync master_blocklist_sync webhook_on_critical webhook_on_circuit_breaker)) {
+        $out{$b} = $out{$b} ? JSON::PP::true : JSON::PP::false;
+    }
+    for my $i (qw(temp_ban_ttl hit_threshold hit_window_sec cooldown_sec max_bans_per_minute csf_timeout_sec poll_interval_ms rescan_interval_sec max_open_files max_history_entries burst_scan_threshold burst_scan_window_sec ui_port master_timeout_sec master_checkin_hour_utc)) {
+        $out{$i} = int($out{$i});
+    }
+    for my $code_key (qw(burst_scan_status_codes ignore_status_codes)) {
+        if (ref($out{$code_key}) eq 'ARRAY') {
+            $out{$code_key} = [ map { int($_) } @{$out{$code_key}} ];
+        }
+    }
+
+    # Keep last known-good backup before overwriting config.json
+    if (-f $file) {
+        eval {
+            my $prev = read_text_file($file);
+            write_file_atomic("$file.bak", $prev, 0640) if defined $prev && $prev ne '';
+        };
+    }
+
+    my $json = _json()->encode(\%out);
+    write_file_atomic($file, $json, 0640);
+    return 1;
+}
+
+sub read_text_file {
+    my ($file) = @_;
+    return '' unless defined $file && -f $file;
+    open my $fh, '<', $file or die "Cannot read $file: $!\n";
+    local $/;
+    my $content = <$fh>;
+    close $fh;
+    return defined $content ? $content : '';
+}
+
+sub write_file_atomic {
+    my ($path, $content, $mode) = @_;
+    $mode = 0644 unless defined $mode;
+
+    my $dir = dirname($path);
+    make_path($dir, { mode => 0755 }) unless -d $dir;
+
+    my ($fh, $tmp) = tempfile('.trapguard_tmp_XXXXXX', DIR => $dir, UNLINK => 0);
+    binmode($fh);
+    print {$fh} $content or do {
+        close $fh;
+        unlink $tmp;
+        die "Failed writing temporary file $tmp: $!\n";
+    };
+    close $fh or do {
+        unlink $tmp;
+        die "Failed closing temporary file $tmp: $!\n";
+    };
+
+    chmod($mode, $tmp);
+    rename($tmp, $path) or do {
+        unlink $tmp;
+        die "Failed replacing $path: $!\n";
+    };
+    return 1;
+}
+
+sub append_line_locked {
+    my ($path, $line, $mode) = @_;
+    $mode = 0640 unless defined $mode;
+
+    my $dir = dirname($path);
+    make_path($dir, { mode => 0755 }) unless -d $dir;
+
+    open my $fh, '>>', $path or die "Cannot append to $path: $!\n";
+    flock($fh, LOCK_EX) or die "Cannot lock $path: $!\n";
+    print {$fh} $line;
+    $fh->flush if $fh->can('flush');
+    flock($fh, LOCK_UN);
+    close $fh;
+    chmod($mode, $path);
+    return 1;
+}
+
+sub to_bool {
+    my ($val) = @_;
+    return 0 unless defined $val;
+    return 1 if JSON::PP::is_bool($val) && $val;
+    return 0 if JSON::PP::is_bool($val) && !$val;
+    return 1 if $val =~ /\A(?:1|true|yes|on)\z/i;
+    return 0;
+}
+
+1;

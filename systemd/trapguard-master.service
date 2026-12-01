@@ -1,0 +1,24 @@
+[Unit]
+Description=TrapGuard Central Master Blacklist Server
+Documentation=file:///usr/local/trapguard/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/bin/perl /usr/local/trapguard/bin/trapguard-master --host 0.0.0.0 --port 8383
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+OOMScoreAdjust=-300
+MemoryMax=512M
+TasksMax=64
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

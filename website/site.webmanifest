@@ -1,0 +1,22 @@
+{
+  "name": "TrapGuard Firewall — Live Exploit Blocklist & Threat Intelligence",
+  "short_name": "TrapGuard",
+  "description": "Real-time cross-platform web exploit blocklist, IP threat intelligence lookup, and zero-dependency Linux firewall.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "/assets/favicon-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/assets/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

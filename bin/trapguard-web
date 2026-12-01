@@ -1,0 +1,480 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+$| = 1;
+use FindBin qw($RealBin);
+use lib "$RealBin/../lib", '/usr/local/trapguard/lib';
+use Getopt::Long qw(GetOptions);
+use IO::Socket::INET;
+use Fcntl qw(:flock);
+use JSON::PP ();
+use POSIX qw(WNOHANG);
+use File::Spec ();
+
+use TrapGuard::Config ();
+use TrapGuard::Honeypot ();
+use TrapGuard::UI ();
+
+# TrapGuard standalone web dashboard.
+# Dependency-free core-Perl HTTP server that serves the TrapGuard admin panel,
+# secured by a per-install 64-char admin token (via login form cookie,
+# ?token=TOKEN, or Authorization: Bearer TOKEN).
+
+my $opt_config_dir = $ENV{TRAPGUARD_CONFIG_DIR};
+my $opt_data_dir   = $ENV{TRAPGUARD_DATA_DIR};
+my $opt_log_dir    = $ENV{TRAPGUARD_LOG_DIR};
+my $opt_host;
+my $opt_port;
+my $opt_help;
+
+GetOptions(
+    'config-dir=s' => \$opt_config_dir,
+    'data-dir=s'   => \$opt_data_dir,
+    'log-dir=s'    => \$opt_log_dir,
+    'host=s'       => \$opt_host,
+    'port=i'       => \$opt_port,
+    'help|h'       => \$opt_help,
+) or die "Usage: $0 [--host ADDR] [--port N] [--config-dir DIR] [--data-dir DIR] [--log-dir DIR]\n";
+
+if ($opt_help) {
+    print <<"USAGE";
+TrapGuard Standalone Web Dashboard
+
+Usage:
+  trapguard-web [options]
+
+Options:
+  --host ADDR          Bind address (default: config ui_host or 127.0.0.1)
+  --port N             Bind port    (default: config ui_port or 8282)
+  --config-dir DIR     Config directory (default: /etc/trapguard)
+  --data-dir DIR       State directory  (default: /var/lib/trapguard)
+  --log-dir DIR        Log directory    (default: /var/log/trapguard)
+  -h, --help           Show this help
+
+Authentication:
+  A random admin token is generated on first start and stored at:
+      DATA_DIR/ui_token
+  Sign in at:           http://HOST:PORT/
+  Direct login URL:     http://HOST:PORT/?token=TOKEN
+  API / proxy header:   Authorization: Bearer TOKEN
+USAGE
+    exit 0;
+}
+
+$ENV{TRAPGUARD_CONFIG_DIR} = $opt_config_dir if defined $opt_config_dir;
+$ENV{TRAPGUARD_DATA_DIR}   = $opt_data_dir   if defined $opt_data_dir;
+$ENV{TRAPGUARD_LOG_DIR}    = $opt_log_dir    if defined $opt_log_dir;
+
+my $paths = TrapGuard::Config::default_paths();
+my $cfg   = TrapGuard::Config::load_config($paths->{config_file});
+
+my $host = $opt_host // $cfg->{ui_host} // '127.0.0.1';
+my $port = $opt_port // $cfg->{ui_port} // 8282;
+$port = int($port);
+die "Invalid port: $port\n" if $port < 1 || $port > 65535;
+
+# ---------------------------------------------------------------------------
+# Token bootstrap (auto-generated on first start)
+# ---------------------------------------------------------------------------
+sub _gen_token {
+    my $hex = '';
+    if (open my $ur, '<', '/dev/urandom') {
+        binmode($ur);
+        my $buf;
+        if (read($ur, $buf, 32)) {
+            $hex = unpack 'H*', $buf;
+        }
+        close $ur;
+    }
+    $hex .= unpack 'H32', ($$ . time() . rand() . {}) while length($hex) < 64;
+    return substr($hex, 0, 64);
+}
+
+my $token_file = File::Spec->catfile($paths->{data_dir}, 'ui_token');
+my $ui_token;
+if (defined $token_file && -f $token_file) {
+    $ui_token = TrapGuard::Config::read_text_file($token_file);
+    $ui_token =~ s/\s+//g;
+}
+if (!defined $ui_token || length($ui_token) < 32) {
+    $ui_token = _gen_token();
+    TrapGuard::Config::write_file_atomic($token_file, "$ui_token\n", 0600);
+}
+
+# ---------------------------------------------------------------------------
+# HTTP server (bounded worker pool + Slowloris alarm + clean shutdown)
+# ---------------------------------------------------------------------------
+my $MAX_WORKERS = 16;
+my %ACTIVE_WORKERS;
+my $KEEP_RUNNING = 1;
+
+$SIG{CHLD} = sub {
+    while ((my $pid = waitpid(-1, WNOHANG)) > 0) {
+        delete $ACTIVE_WORKERS{$pid};
+    }
+};
+$SIG{TERM} = sub { $KEEP_RUNNING = 0; };
+$SIG{INT}  = sub { $KEEP_RUNNING = 0; };
+$SIG{PIPE} = 'IGNORE';
+
+my $listener = IO::Socket::INET->new(
+    Listen    => 64,
+    LocalAddr => $host,
+    LocalPort => $port,
+    Proto     => 'tcp',
+    ReuseAddr => 1,
+) or die "Cannot bind $host:$port: $!\n";
+
+print "TrapGuard web dashboard listening on http://$host:$port\n";
+print "Admin token: $ui_token\n";
+print "Token stored at: $token_file\n";
+print "Login URL: http://$host:$port/?token=$ui_token\n";
+
+while ($KEEP_RUNNING) {
+    my $client = $listener->accept or next;
+
+    # Reap any finished children before enforcing worker ceiling
+    while ((my $done = waitpid(-1, WNOHANG)) > 0) {
+        delete $ACTIVE_WORKERS{$done};
+    }
+
+    if (scalar(keys %ACTIVE_WORKERS) >= $MAX_WORKERS) {
+        my $busy = "Service busy; please retry shortly.\n";
+        eval {
+            print {$client} "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nRetry-After: 2\r\nConnection: close\r\nContent-Length: " . length($busy) . "\r\n\r\n$busy";
+            close $client;
+        };
+        next;
+    }
+
+    my $child = fork();
+    if (!defined $child) { close $client; next; }
+    if ($child == 0) {
+        $SIG{CHLD} = 'DEFAULT';
+        $SIG{TERM} = 'DEFAULT';
+        $SIG{INT}  = 'DEFAULT';
+        close $listener;
+
+        eval {
+            local $SIG{ALRM} = sub { die "REQUEST_TIMEOUT\n" };
+            alarm(15);    # Hard Slowloris / hung-client deadline
+            serve_client($client, $ui_token, $paths);
+            alarm(0);
+            1;
+        };
+        my $err = $@;
+        alarm(0);
+        if ($err && $err ne "REQUEST_TIMEOUT\n") {
+            my $safe = TrapGuard::UI::html_escape($err);
+            my $body = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>TrapGuard Error</title></head>"
+                     . "<body style='font-family:sans-serif;max-width:720px;margin:40px auto;padding:20px'>"
+                     . "<h2 style='color:#b91c1c'>TrapGuard Configuration or Runtime Error</h2>"
+                     . "<pre style='background:#0f172a;color:#f8fafc;padding:14px;border-radius:8px;white-space:pre-wrap'>$safe</pre>"
+                     . "<p>Fix the configuration and validate via SSH: <code>trapguard-ctl validate</code></p></body></html>";
+            eval { http_response($client, 500, 'text/html; charset=utf-8', $body); };
+        }
+        else {
+            eval { close $client; };
+        }
+        exit 0;
+    }
+    $ACTIVE_WORKERS{$child} = time();
+    close $client;
+}
+
+close $listener;
+kill('TERM', keys %ACTIVE_WORKERS) if %ACTIVE_WORKERS;
+exit 0;
+
+# ---------------------------------------------------------------------------
+# Request handling
+# ---------------------------------------------------------------------------
+
+sub serve_client {
+    my ($client, $token, $paths) = @_;
+    binmode($client);
+    $client->timeout(10);
+
+    my $req = read_request($client);
+    return unless defined $req;
+
+    my $peer_ip   = eval { $client->peerhost() } || 'unknown';
+    my $is_https  = (lc($req->{headers}{'x-forwarded-proto'} // '') eq 'https') ? 1 : 0;
+    my $sec_attr  = $is_https ? '; Secure' : '';
+    my $path      = $req->{path};
+
+    # Unauthenticated health probe
+    if ($path eq '/healthz') {
+        http_response($client, 200, 'text/plain; charset=utf-8', "ok\n");
+        return;
+    }
+
+    # Sign out (clear session cookie)
+    if ($path eq '/logout') {
+        http_redirect($client, '/', [
+            "Set-Cookie: tg_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict$sec_attr",
+        ]);
+        return;
+    }
+
+    # Interactive Sign-In form submission (with per-IP brute-force rate limit: 10 fails / 60s)
+    if ($path eq '/login' && $req->{method} eq 'POST') {
+        if (_login_rate_limited($paths, $peer_ip)) {
+            my $html = TrapGuard::UI::render_login_page(error => 'Too many failed login attempts. Please wait 60 seconds and try again.');
+            http_response($client, 429, 'text/html; charset=utf-8', $html, ['Retry-After: 60']);
+            return;
+        }
+        my $post = TrapGuard::UI::parse_query_string($req->{body});
+        my $submitted = $post->{token} // '';
+        $submitted =~ s/\A\s+|\s+\z//g;
+        if (req_token_eq($submitted, $token)) {
+            _clear_login_failures($paths, $peer_ip);
+            http_redirect($client, '/', [
+                "Set-Cookie: tg_session=$token; Path=/; HttpOnly; SameSite=Strict$sec_attr",
+            ]);
+            return;
+        }
+        _record_login_failure($paths, $peer_ip);
+        my $html = TrapGuard::UI::render_login_page(error => 'Invalid admin token. Please check /var/lib/trapguard/ui_token.');
+        http_response($client, 401, 'text/html; charset=utf-8', $html);
+        return;
+    }
+
+    # Verify authorization (query token, POST token, Bearer header, or cookie)
+    my ($authed, $auth_source) = request_is_authorized($req, $token);
+    if (!$authed) {
+        my $err = (defined $req->{token} && $req->{token} ne '')
+            ? 'Invalid admin token provided.'
+            : '';
+        my $html = TrapGuard::UI::render_login_page(error => $err);
+        http_response($client, 401, 'text/html; charset=utf-8', $html);
+        return;
+    }
+
+    my @extra_headers;
+    if ($auth_source eq 'query' || $auth_source eq 'body') {
+        push @extra_headers, "Set-Cookie: tg_session=$token; Path=/; HttpOnly; SameSite=Strict$sec_attr";
+    }
+
+    if ($path !~ m{\A/(?:index\.cgi)?\z}) {
+        my $loc = ($auth_source eq 'query') ? ('/?token=' . uri_escape($token)) : '/';
+        http_redirect($client, $loc, \@extra_headers);
+        return;
+    }
+
+    my $state = TrapGuard::UI::handle_request(
+        mode         => 'standalone',
+        base_url     => '/',
+        auth_token   => ($auth_source eq 'query' ? $token : undef),
+        paths        => $paths,
+        method       => $req->{method},
+        query_string => $req->{query},
+        body         => $req->{body},
+        session_key  => 'tg-web:' . $token,
+    );
+
+    my $html = TrapGuard::UI::render_standalone_page($state);
+    http_response($client, 200, 'text/html; charset=utf-8', $html, \@extra_headers);
+    return;
+}
+
+sub read_request {
+    my ($client) = @_;
+    my $raw_head = '';
+    my $body     = '';
+
+    while (length($raw_head) < 32768) {
+        my $byte;
+        my $n = read($client, $byte, 1);
+        last unless $n;
+        $raw_head .= $byte;
+        last if $raw_head =~ /\r?\n\r?\n\z/;
+    }
+    return undef unless $raw_head =~ /\A(\S+)\s+(\S+)[^\r\n]*\r?\n(.*)\z/s;
+    my ($method, $uri, $head_rest) = ($1, $2, $3);
+
+    my %headers;
+    for my $line (split /\r?\n/, $head_rest) {
+        if ($line =~ /\A([A-Za-z0-9\-_]+):\s*(.*?)\s*\z/) {
+            $headers{lc($1)} = $2;
+        }
+    }
+
+    my $clen = int($headers{'content-length'} // 0);
+    $clen = 1048576 if $clen > 1048576;
+    if ($clen > 0 && uc($method) eq 'POST') {
+        my $remaining = $clen;
+        my $buf = '';
+        while ($remaining > 0) {
+            my $chunk;
+            my $n = read($client, $chunk, $remaining);
+            last unless $n;
+            $buf .= $chunk;
+            $remaining -= $n;
+        }
+        $body = $buf;
+    }
+
+    my ($path, $query) = split(/\?/, $uri, 2);
+    $query = '' unless defined $query;
+
+    my $qp        = TrapGuard::UI::parse_query_string($query);
+    my $qs_token  = $qp->{token};
+    my $bp        = (uc($method) eq 'POST' && $body ne '') ? TrapGuard::UI::parse_query_string($body) : {};
+    my $body_tok  = $bp->{token};
+
+    my %cookies;
+    if (defined $headers{'cookie'}) {
+        for my $pair (split /;\s*/, $headers{'cookie'}) {
+            my ($ck, $cv) = split /=/, $pair, 2;
+            next unless defined $ck && defined $cv;
+            $ck =~ s/\A\s+|\s+\z//g;
+            $cv =~ s/\A\s+|\s+\z//g;
+            $cookies{$ck} = $cv;
+        }
+    }
+
+    return {
+        method       => uc($method),
+        path         => $path,
+        query        => $query,
+        body         => $body,
+        headers      => \%headers,
+        cookies      => \%cookies,
+        token        => $qs_token,
+        body_token   => $body_tok,
+    };
+}
+
+sub request_is_authorized {
+    my ($req, $token) = @_;
+
+    if (defined $req->{cookies}{tg_session} && req_token_eq($req->{cookies}{tg_session}, $token)) {
+        return (1, 'cookie');
+    }
+    if (defined $req->{token} && req_token_eq($req->{token}, $token)) {
+        return (1, 'query');
+    }
+    if (defined $req->{body_token} && req_token_eq($req->{body_token}, $token)) {
+        return (1, 'body');
+    }
+    my $authz = $req->{headers}{'authorization'} // '';
+    if ($authz =~ /\ABearer\s+(\S+)\z/i && req_token_eq($1, $token)) {
+        return (1, 'bearer');
+    }
+
+    return (0, undef);
+}
+
+sub req_token_eq {
+    my ($given, $expected) = @_;
+    return 0 unless defined $given && defined $expected;
+    return 0 unless length($given) == length($expected);
+    my $diff = 0;
+    for my $i (0 .. length($expected) - 1) {
+        $diff |= ord(substr($given, $i, 1)) ^ ord(substr($expected, $i, 1));
+    }
+    return $diff == 0 ? 1 : 0;
+}
+
+sub _rl_mutate {
+    my ($paths, $cb) = @_;
+    my $file = File::Spec->catfile($paths->{data_dir}, 'web_ratelimit.json');
+    my $lock = "$file.lock";
+    open my $lfh, '+>>', $lock or return 0;
+    flock($lfh, LOCK_EX);
+    my $data = {};
+    if (-f $file) {
+        my $raw = TrapGuard::Config::read_text_file($file);
+        my $parsed = eval { JSON::PP->new->utf8->decode($raw) };
+        $data = $parsed if ref($parsed) eq 'HASH';
+    }
+    my $now = time();
+    for my $k (keys %{$data}) {
+        my @fresh = grep { ($now - $_) < 60 } @{$data->{$k} || []};
+        if (@fresh) { $data->{$k} = \@fresh; }
+        else        { delete $data->{$k}; }
+    }
+    my $ret = $cb->($data, $now);
+    eval { TrapGuard::Config::write_file_atomic($file, JSON::PP->new->utf8->canonical->encode($data) . "\n", 0600); };
+    flock($lfh, LOCK_UN);
+    close $lfh;
+    return $ret;
+}
+
+sub _login_rate_limited {
+    my ($paths, $ip) = @_;
+    return _rl_mutate($paths, sub {
+        my ($data) = @_;
+        return scalar(@{$data->{$ip} || []}) >= 10 ? 1 : 0;
+    });
+}
+
+sub _record_login_failure {
+    my ($paths, $ip) = @_;
+    _rl_mutate($paths, sub {
+        my ($data, $now) = @_;
+        push @{$data->{$ip}}, $now;
+        return 1;
+    });
+}
+
+sub _clear_login_failures {
+    my ($paths, $ip) = @_;
+    _rl_mutate($paths, sub {
+        my ($data) = @_;
+        delete $data->{$ip};
+        return 1;
+    });
+}
+
+sub http_response {
+    my ($client, $code, $ctype, $body, $extra_headers) = @_;
+    my %msg = (
+        200 => 'OK', 302 => 'Found', 401 => 'Unauthorized',
+        404 => 'Not Found', 405 => 'Method Not Allowed',
+        429 => 'Too Many Requests', 500 => 'Internal Server Error',
+        503 => 'Service Unavailable',
+    );
+    my $extra = '';
+    if (ref($extra_headers) eq 'ARRAY' && @{$extra_headers}) {
+        $extra = join("\r\n", @{$extra_headers}) . "\r\n";
+    }
+    use bytes;
+    my $blen = length($body);
+    no bytes;
+
+    print {$client}
+        "HTTP/1.1 $code " . ($msg{$code} // 'OK') . "\r\n"
+      . "Content-Type: $ctype\r\n"
+      . "Content-Length: $blen\r\n"
+      . "Cache-Control: no-store\r\n"
+      . "X-Frame-Options: DENY\r\n"
+      . "X-Content-Type-Options: nosniff\r\n"
+      . $extra
+      . "Connection: close\r\n\r\n"
+      . $body;
+    close $client;
+}
+
+sub http_redirect {
+    my ($client, $location, $extra_headers) = @_;
+    my $extra = '';
+    if (ref($extra_headers) eq 'ARRAY' && @{$extra_headers}) {
+        $extra = join("\r\n", @{$extra_headers}) . "\r\n";
+    }
+    print {$client}
+        "HTTP/1.1 302 Found\r\n"
+      . "Location: $location\r\n"
+      . $extra
+      . "Content-Length: 0\r\n"
+      . "Connection: close\r\n\r\n";
+    close $client;
+}
+
+sub uri_escape {
+    my ($s) = @_;
+    return '' unless defined $s;
+    $s =~ s/([^A-Za-z0-9\-_.~])/sprintf('%%%02X', ord($1))/ge;
+    return $s;
+}

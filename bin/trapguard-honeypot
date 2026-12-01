@@ -1,0 +1,120 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use FindBin qw($RealBin);
+use lib "$RealBin/../lib", '/usr/local/trapguard/lib';
+use Getopt::Long qw(GetOptions);
+
+use TrapGuard::Config ();
+use TrapGuard::RuleEngine ();
+use TrapGuard::Honeypot ();
+use TrapGuard::UI ();
+
+my $cmd = shift @ARGV || 'status';
+
+my $opt_force  = 0;
+my $opt_new    = 0;
+my $opt_json   = 0;
+GetOptions('force' => \$opt_force, 'new-marker' => \$opt_new, 'json' => \$opt_json);
+
+my $paths = TrapGuard::Config::default_paths();
+my $hp_paths = TrapGuard::Honeypot::default_paths();
+
+if ($cmd eq 'status') {
+    my $st = TrapGuard::Honeypot::status(config => TrapGuard::Config::load_config(), paths => $hp_paths);
+    if ($opt_json) {
+        print JSON_PP()->encode($st), "\n";
+        exit 0;
+    }
+    printf "TrapGuard Honeypot Status\n";
+    printf "  Enabled:         %s\n", $st->{enabled} ? 'YES' : 'NO';
+    printf "  Marker:          %s\n", ($st->{marker} || '(none - run install)');
+    printf "  Decoy Pages Up:  %d\n", $st->{deployed_sites};
+    for my $docroot (sort keys %{$st->{sites}}) {
+        printf "    %-50s (%s)\n", $st->{sites}{$docroot}{domain}, $st->{sites}{$docroot}{file};
+    }
+    exit 0;
+}
+
+if ($cmd eq 'install') {
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $marker = $cfg->{honeypot_marker};
+    if (!defined $marker || $marker eq '' || $opt_new) {
+        $marker = TrapGuard::Honeypot::generate_marker();
+        $cfg->{honeypot_marker} = $marker;
+        TrapGuard::Config::save_config($cfg, $paths->{config_file});
+    }
+
+    my ($deployed, $skipped, $err) = TrapGuard::Honeypot::deploy(
+        paths  => $hp_paths,
+        config => $cfg,
+        marker => $marker,
+        force  => $opt_force,
+    );
+    if ($err) { print STDERR "ERROR: $err\n"; exit 1; }
+
+    my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+        print "Deployed $deployed decoy login page(s) with marker '$marker'.\n";
+    if (@{$skipped}) {
+        print "Skipped " . scalar(@{$skipped}) . " domain(s):\n";
+        my %by_reason;
+        push @{$by_reason{$_->{reason}}}, $_->{domain} for @{$skipped};
+        for my $reason (sort keys %by_reason) {
+            print "  [$reason] " . join(', ', @{$by_reason{$reason}}) . "\n";
+        }
+        print "(re-run with --force to overwrite)\n";
+    }
+    print "$rmsg\n";
+    exit 0;
+}
+
+if ($cmd eq 'remove') {
+    my ($removed, $skipped, $err) = TrapGuard::Honeypot::remove(paths => $hp_paths);
+    if ($err) { print STDERR "ERROR: $err\n"; exit 1; }
+    my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+    print "Removed $removed decoy page(s). $rmsg\n";
+    exit 0;
+}
+
+if ($cmd eq 'test') {
+    # Verify marker wiring: simulate a decoy submission against the running config
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $marker = $cfg->{honeypot_marker};
+    if (!defined $marker || $marker eq '') {
+        print STDERR "No honeypot marker configured. Run: trapguard-honeypot install\n";
+        exit 1;
+    }
+    my $probe = "/$marker?username=admin&password=hunter2";
+    my ($norm) = TrapGuard::RuleEngine::normalize_url_path($probe);
+    my $hit = TrapGuard::Honeypot::is_marker_hit($marker, $norm);
+    print $hit ? "OK: a decoy submission from /login.php to /$marker WILL be caught and blocked\n"
+              : "FAIL: marker not matched (check config)\n";
+    exit($hit ? 0 : 1);
+}
+
+print <<'HELP';
+TrapGuard Honeypot Manager (trapguard-honeypot)
+
+Deploys a single flat-file decoy "/login.php" page into eligible vhost document
+roots (domains with WordPress, existing login.php, or any real admin/login
+surface are skipped automatically). The login form submits to a unique random
+marker endpoint that ONLY the decoy links to; TrapGuard watches the access logs
+for it and instantly bans any IP that submits credentials.
+
+Usage:
+  trapguard-honeypot status               Show decoy deployment status
+  trapguard-honeypot install [--new-marker] [--force]
+                                          Deploy decoy login.php to eligible domains
+  trapguard-honeypot remove               Remove all deployed decoy login.php files
+  trapguard-honeypot test                 Verify daemon marker wiring
+  trapguard-honeypot status --json        Machine-readable status
+
+Notes:
+  - Decoy pages carry <meta robots="noindex, nofollow"> so search engines
+    ignore them; genuine users never encounter them organically.
+  - Domains with WordPress, an existing login.php, or real admin dirs (/admin,
+    /wp-admin, /panel, etc.) are left untouched unless --force is passed.
+HELP
+exit($cmd eq 'help' || $cmd eq '-h' || $cmd eq '--help' ? 0 : 1);
+
+sub JSON_PP { return JSON::PP->new->utf8->canonical; }

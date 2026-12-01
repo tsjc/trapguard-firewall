@@ -1,0 +1,237 @@
+# TrapGuard — Instant Web-Probe Blocker for cPanel/WHM, DirectAdmin & Standalone Linux
+
+**TrapGuard** is a zero-dependency Perl security plugin + real-time background daemon that watches your web access logs and immediately blocks any IP probing sensitive paths (`passwords.txt`, `backup.zip`, `.env`, `/.git/config`, `wp-config.php.bak`, `*.sql.gz`...), fingerprinting scanner User-Agents (ARTEX, Nuclei, SQLMap...), smuggling exploits in query strings, machine-speed fuzzing (404/403 burst detection), or submitting credentials to a fictional decoy `login.php` page.
+
+**Feature highlights:** native plugins for **cPanel/WHM** and **DirectAdmin** plus a standalone web dashboard · permanent/temporary/first-hit bans with per-IP cooldown · 650+ static probe rules + query-string exploit fingerprints + scanner User-Agents (incl. Microsoft-documented ARTEX agents) + behavioral 404/403 burst detection · a single `login.php` decoy honeypot that automatically skips domains with real login pages or WordPress · pluggable firewall backend with auto-detection (**CSF → Imunify360 → fail2ban → nftables → iptables**) · strict safety veto (own IPs, allowlist, CSF/Imunify trust lists, AutoSSL validators, all 22 Cloudflare IPv4/IPv6 ranges) · **Central Master Blacklist + Public Threat-Intel Website** (`trapguardfirewall.com`) with daily synced Master Rules and automatic midnight UTC server registration/check-in · zero dependencies (core Perl 5) · zero-downtime hot reload. Full architecture in [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
+
+## One Installer for Everything
+
+Install TrapGuard on any Linux server (cPanel/WHM, DirectAdmin, Plesk, CyberPanel, or standalone) with a single command:
+
+```bash
+curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash
+```
+
+Or from a local checkout:
+
+```bash
+cd /root/ServerProtection
+chmod +x install.sh
+./install.sh
+```
+
+The installer auto-detects your OS, control panel, web server (**Apache EA4**, **ea-nginx**, **NGINX**, **Apache deb/rpm**, **LiteSpeed Enterprise**, **OpenLiteSpeed**, **Caddy**), and firewall backend (**CSF → Imunify360 → fail2ban → nftables → iptables**), deploys the single-file `/login.php` decoy trap, mints a unique per-server HMAC token, syncs all 662 Master Rules immediately, and schedules daily automatic rule updates from `https://trapguardfirewall.com/feeds/rules.txt` (both inside the daemon at midnight UTC and via `/etc/cron.d/trapguard-rules-sync`).
+
+What it detects and does, in order:
+
+| Step | Detection | Action |
+|---|---|---|
+| System & Panel | OS (`/etc/os-release`), cPanel/WHM, Plesk, DirectAdmin, CyberPanel, or standalone; sanitized `PATH` & `umask 022` (CSF-style); live systemd PID 1 check (`/run/systemd/system`) | Picks edition, preferred Perl binary, and container-safe init path; registers AppConfig from `/usr/local/trapguard/whm/trapguard.conf` |
+| Web server | Apache EA4 / LiteSpeed domlogs, ea-nginx, plain nginx, apache2 (deb), httpd (rpm), LiteSpeed/OLS logs, DirectAdmin/CyberPanel vhost dirs | Seeds `watch_dirs`/`watch_files` on fresh install (preserves customized `config.json` on upgrades) |
+| Firewall & Imunify | **CSF → Imunify360 → fail2ban → iptables** (first usable wins; Imunify360 chosen ahead of raw iptables so we never conflict with WebShield/Imunify firewall) | Sets `driver`; configures CSF `csf.pignore` + `lfd` restart, Imunify360/AV malware ignore paths, or fail2ban `trapguard` jail automatically |
+| Always-On Service | Systemd `Type=notify` + `WatchdogSec=60` + `StartLimitIntervalSec=0` + `OOMScoreAdjust=-500` + SELinux `restorecon`/`chcon` + cPanel `chkservd` + `/etc/logrotate.d/trapguard` | Auto-recovers from crashes, hangs, OOM spikes, and boot config typos; monitored inside WHM Service Manager |
+| Extras | UI default **on** for standalone (WHM plugin covers cPanel); honeypot default **on**; Cloudflare Real-IP offer if missing | Installs `trapguard-web`, deploys decoy logins (real-admin domains skipped & Imunify-ignored), runs `trapguard-ctl doctor` verification |
+
+Useful flags:
+
+```bash
+./install.sh --dry-run-default            # log-only until you review blocks
+./install.sh --driver fail2ban            # force a specific backend
+./install.sh --edition standalone         # skip WHM bits even on a cPanel box
+./install-standalone.sh                   # legacy shim = ./install.sh --edition standalone
+./install.sh --no-ui --no-honeypot        # minimal footprint
+```
+
+After install: `trapguard-ctl status` / `trapguard-ctl detect` shows exactly what was found (platform, web servers, each firewall candidate and why it was or wasn't chosen, the effective backend). Flip to active with `trapguard-ctl mode active` if you started in dry-run.
+
+Manage via **WHM → Plugins → TrapGuard CSF Blocker** (cPanel) or the token-authenticated dashboard on `http://127.0.0.1:8282` (standalone; token printed at install / `journalctl -u trapguard-web`).
+
+### Installed Locations
+
+| Component | Path |
+|---|---|
+| Core Libraries & Binaries | `/usr/local/trapguard/` |
+| CLI Symlink | `/usr/local/sbin/trapguard-ctl` |
+| Configuration & Rules | `/etc/trapguard/` (`config.json`, `rules.conf`, `allowlist.conf`, `exclusions.conf`) |
+| Block History & Telemetry | `/var/lib/trapguard/` (`blocks.jsonl`, `status.json`, `honeypot_manifest.json`) |
+| Daemon Log | `/var/log/trapguard/trapguard.log` |
+| Systemd Services | `/etc/systemd/system/trapguard.service` (+ `trapguard-web.service` with `--with-ui`) |
+| WHM Plugin Files (cPanel only) | `/usr/local/cpanel/whostmgr/docroot/{cgi,templates,addon_plugins}/...` + `/var/cpanel/apps/trapguard.conf` |
+| DirectAdmin Plugin (DirectAdmin only) | `/usr/local/directadmin/plugins/trapguard/` + `/etc/sudoers.d/trapguard-directadmin` |
+| fail2ban jail (fail2ban driver) | `/etc/fail2ban/{filter.d,jail.d}/trapguard.*` |
+
+### fail2ban backend
+
+When auto-detection picks fail2ban (or you pass `--driver fail2ban`), the installer provisions everything automatically: it writes `/etc/fail2ban/filter.d/trapguard.conf` and `/etc/fail2ban/jail.d/trapguard.conf`, creates the no-op log the jail points at, and reloads fail2ban — respecting any existing `[trapguard]` jail you already made.
+
+Manual equivalent:
+
+```bash
+cp standalone/fail2ban/filter.d/trapguard.conf /etc/fail2ban/filter.d/
+cat standalone/fail2ban/jail.trapguard.example >> /etc/fail2ban/jail.local
+mkdir -p /var/log/trapguard && touch /var/log/trapguard/empty.log
+systemctl reload fail2ban
+```
+
+Set `"f2b_jail": "yourjail"` in `config.json` to use a different jail name. `bantime` inside the jail governs ban duration.
+
+### iptables backend
+
+The final auto-detection fallback: no CSF and no fail2ban? TrapGuard still blocks for real. `driver: "iptables"` inserts `iptables -I INPUT 1 -s <IP> -j DROP -m comment --comment "TrapGuard: ..."` (and `ip6tables` for IPv6). Duplicate rules are avoided via `-C` pre-checks; temporary bans expire through an in-daemon reaper backed by `iptables_state.json`. For rule persistence across reboots, install `iptables-persistent`/`netfilter-persistent` (printed as an install-time note).
+
+### Standalone web dashboard
+
+Installed by default on standalone servers (`--no-ui` to skip, or `--with-ui` on cPanel if you want both): `trapguard-web` is a dependency-free HTTP server on `127.0.0.1:8282` serving the same dashboard as the WHM plugin, gated by a random 64-hex token auto-generated at `/var/lib/trapguard/ui_token` (printed at first start and in the install summary).
+
+- Open `http://SERVER_IP:8282/?token=TOKEN`, or send `Authorization: Bearer TOKEN`.
+- Reverse-proxy safe (nginx/Apache/OLS in front); bind `0.0.0.0` via `ui_host` if you must expose it directly — always behind HTTPS.
+- `/healthz` is unauthenticated for monitors.
+
+### Honeypot docroots & real-admin detection
+
+Docroot discovery order: cPanel userdata → DirectAdmin (`/usr/local/directadmin/data/users/*/domains.list`) → nginx (`sites-enabled`/`conf.d` `root` + `server_name`) → Apache (`DocumentRoot`/`ServerName`) → your explicit `web_roots`:
+
+```json
+"web_roots": [
+  "/var/www/myshop",
+  { "docroot": "/srv/site1/htdocs", "domain": "site1.example.com" }
+]
+```
+
+Entries override auto-detected domains where paths coincide. For OpenLiteSpeed or exotic setups, just list the docroots.
+
+A single flat-file `login.php` decoy is deployed automatically where safe. Domains are **skipped automatically** when a real login surface exists in the docroot (`wp-login.php`, `login.asp`, `login.aspx`, `login.jsp`, `signin.php`, an existing `login.php`, or `admin/`, `wp-admin/`, `/administrator`, `/cpanel`, `/webadmin`, `/panel`, `/manager`, `/dashboard`, `/phpmyadmin` directories) and on any WordPress stack (`wp-config.php`, `wp-includes/`). Symlinked targets are always refused, and the decoy file is written with `O_NOFOLLOW` so a hostile symlink can never redirect a root-owned write outside the docroot.
+
+## Central Master Server, Daily Master Rules & Public Threat-Intel Website
+
+TrapGuard includes a full fleet-wide threat-intelligence hub in two deployment options:
+
+1. **cPanel / Shared Hosting Drop-In (`website/`)** — pure PHP 8.1+ (no Composer/DB required) serving the public live blocklist (`/`), cross-platform IP threat lookup (`/ip/<IP>`, `/lookup`, `/api/lookup`), UTC daily logs (`/daily`), published Master Rules (`/rules`, `/feeds/rules.txt`, `/feeds/rules.json`), CSF/NGINX/Apache feeds (`/feeds/*`), authenticated agent ingest & midnight check-in (`/api/v1/events`, `/api/v1/checkin`), and the token-gated Master Admin Panel (`/admin`). Stores all data and secrets outside `public_html` in `../trapguard_data/`.
+2. **Standalone VPS / Dedicated (`install-master.sh`)** — pure Perl daemons (`trapguard-master` on `:8383` + `trapguard-portal` on `:8080`) with the exact same endpoints and systemd units.
+
+Connected agents automatically:
+- Mint a **unique per-install server token (`tgs_...`) + HMAC-SHA256 signing secret** during `./install.sh` (or via `trapguard-ctl register` / UI Settings), stored in `/etc/trapguard/config.json` (`0600`).
+- Sign every `POST /api/v1/events` & `/api/v1/checkin` batch with `X-TrapGuard-Timestamp`, anti-replay `X-TrapGuard-Nonce`, and `X-TrapGuard-Signature`, and attach **genuine LogWatcher proof** (`source: "logwatcher"`, `log_source_hash`, and a sanitized raw Apache/NGINX/LiteSpeed `log_excerpt`).
+- Push every block event in non-blocking batches with an offline retry queue (`master_queue.jsonl`) while honoring HTTP `429 Retry-After` server throttling.
+- Register on boot and check in once per night around midnight UTC (`master_checkin_hour_utc: 0` + deterministic per-node 0–15 min jitter).
+- Download and validate `/feeds/rules.txt` daily into `/var/lib/trapguard/master_rules.conf`, merging seamlessly with each server's local `/etc/trapguard/rules.conf`.
+
+**Master Server Anti-Fraud & Anti-Flood Defenses:**
+- **Protected Infrastructure Veto:** Never allows blacklisting RFC1918/private/loopback IPs, all 22 official Cloudflare CIDRs, major public DNS resolvers (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, OpenDNS), Googlebot/Bingbot ranges, active registered TrapGuard servers, or your custom `master_allowlist.conf`.
+- **Log-Watcher & Rule Evidence Verification:** Parses each event's raw access log excerpt server-side, verifies the IP/method/path match the submitted event, and verifies `(path, user_agent)` actually triggers a real attack signature (rejecting forged or benign `/index.html` submissions and blocking remote `unban`/`manual` actions).
+- **Per-Server Multi-Window Throttling + Dedup:** Enforces per-minute, per-hour, per-day, and per-batch IP limits (`probation`: 10/min, 50/hr, 200/day; `trusted`: 30/min, 250/hr, 1,500/day) plus a 10-minute duplicate-IP cooldown, returning HTTP `429` + `X-RateLimit-*` headers.
+- **Anti-Sybil Quorum Gate:** Self-registered (`probation`) servers place new IPs into `pending` quarantine until corroborated by at least 2 distinct `/24` (or `/48`) reporting server subnets (or approved by Admin). Enrollment-keyed or admin-promoted `trusted` servers publish immediately.
+- **Automatic Submitter IP Blocking:** Any submitter IP flooding fake/protected IPs, sending sequential synthetic IP blocks, forging log proofs/HMACs, or flooding registrations is automatically blocked (`403 submitter_ip_blocked` — 24h → 7d → permanent), has all its tokens auto-suspended, its uncorroborated IPs purged, and (for public IPs) is auto-blacklisted itself. Manageable under **Admin Panel → Anti-Abuse & Quotas** and **Registered Servers**.
+
+## Rule Syntax & Tuning
+
+One pattern per line in `/etc/trapguard/rules.conf`; blanks/`#` ignored. All matching happens after URL normalization/decoding.
+
+| Pattern | Meaning | Example Matches |
+|---|---|---|
+| `passwords.txt` | basename at any depth | `/x/passwords.txt`, `/%70asswords.txt` |
+| `/secret/admin.php` | exact path | `/secret/admin.php` |
+| `/.git/` | directory prefix | `/.git/config` |
+| `*.sql.gz` | basename glob | `/dumps/prod.sql.gz` |
+| `*/.git/*` | full-path glob | `/app/.git/HEAD` |
+| `regex:^/\.env(\.|$)` | Perl regex on path | — |
+| `ua:nuclei` / `ua:regex:^nuclei/` | User-Agent match | scanner agents |
+| `query:regex:(?:\.\./){2,}` | decoded query-string regex | `?f=..%2F..%2Fetc/passwd` |
+
+Lower-precision but commonly-suggested rules (`xmlrpc.php`, `python-requests`, ...) ship **commented out** in the default rules file — enable deliberately.
+
+### Config highlights (`/etc/trapguard/config.json`)
+
+```json
+{
+  "driver": "auto",                 // auto | csf | fail2ban | iptables | noop
+  "f2b_jail": "trapguard",
+  "ban_mode": "permanent",          // or "temporary"
+  "temp_ban_ttl": 86400,
+  "burst_scan_enabled": true,
+  "burst_scan_threshold": 30,
+  "burst_scan_window_sec": 30,
+  "burst_scan_status_codes": [400, 403, 404, 405],
+  "honeypot_enabled": true,
+  "honeypot_marker": "",
+  "ui_host": "127.0.0.1",
+  "ui_port": 8282,
+  "web_roots": []
+}
+```
+
+## CLI (`trapguard-ctl`)
+
+```bash
+trapguard-ctl status            # daemon, resolved backend driver, stats
+trapguard-ctl detect            # platform + web servers + firewall candidates report
+trapguard-ctl validate          # config + rules + allowlist lint
+trapguard-ctl blocks            # recent block events (any backend)
+trapguard-ctl unban 203.0.113.5 # driver-aware unban
+trapguard-ctl allow 198.51.100.0/24 "office"
+trapguard-ctl mode dry-run | active
+trapguard-ctl test-url /old/passwords.txt
+trapguard-ctl test-line '<raw log line>'
+trapguard-ctl sync-cloudflare   # pull latest official Cloudflare IPv4/IPv6 ranges & reload
+trapguard-ctl cloudflare-realip status|install|remove  # detect & install CF-Connecting-IP restoration
+trapguard-honeypot status|install|remove|test
+```
+
+## Compatibility & Coexistence (won't break other plugins)
+
+Explicit design rules — each mechanically enforced, most by `t/13_compat.t`:
+
+**CSF / LFD**
+- Bans use only CSF's official CLI (`csf -d/-td/-dr/-tr`) — the supported, cluster- and transaction-safe interface. TrapGuard **never edits** `csf.conf`, `csf.deny`, `csf.allow`, or any CSF file directly; it trusts CSF's own locking.
+- The daemon never fights LFD: on CSF installs the installer adds two idempotent, marker-wrapped regex entries to `/etc/csf/csf.pignore` (`pcmd:.*trapguardd.*`, `pcmd:.*trapguard-web.*`) so LFD's process tracker ignores our long-running daemons instead of alerting on them. Your manual pignore lines are untouched; `uninstall.sh` removes only our marked block.
+- LFD's own ban logic (SSH/FTP/SMTP brute, LF_CPANEL) keeps working in parallel — two independent detectors, one shared csf.deny.
+
+**Other WHM/cPanel plugins**
+- The plugin registers a single namespaced AppConfig entry (`name=trapguard`, root-only `acls=all`) with its own `cgi/trapguard/`, `templates/trapguard/`, and `addon_plugins/trapguard.png` — no shared files, ACLs, features, or menu entries with ConfigServer's `addon_*` family or any other plugin. Registration/unregistration is cPanel's supported `register_appconfig`/`unregister_appconfig` flow; the resulting `cpsrvd` restart is cPanel's own standard behavior.
+- TrapGuard ships no cPanel hooks (`/var/cpanel/hooks` untouched) and no event handlers that could interleave with other plugins' hookchains.
+
+**fail2ban**
+- A completely isolated jail (`/etc/fail2ban/jail.d/trapguard.conf`) whose "filter" intentionally never matches anything — it exists purely as a programmatic `banip` target. Your existing jails, filters, and `jail.local` are never read or modified; the installer explicitly skips setup when a `[trapguard]` jail already exists.
+
+**iptables coexistence (ufw, firewalld remnants, docker, other INSERT users)**
+- We only `iptables -I INPUT 1 -s IP -j DROP -m comment --comment "TrapGuard: ..."` and remove exactly that rule later. We never flush, never touch other chains (f2b-*, ufw-*, DOCKER-*), never reorder, and duplicate-check first. Comment-tagged rules make our footprint greppable (`iptables-save | grep TrapGuard`).
+
+**Web servers & their modules**
+- Strictly read-only against logs **and** web-server configs (nginx/Apache/OLS conf files are parsed, never written). The honeypot's only filesystem write is a single `login.php` file inside vhost document roots — no directories, no `.htaccess`, no vhost edits, no reloads of Apache/LiteSpeed — and domains with real login pages (`wp-login.php`, `admin/`, `wp-admin/`, `/panel`…) are skipped entirely.
+- EA4 piped logging, cpanellogd rotation, logrotate, LiteSpeed per-vhost logs: handled as plain file-tailing concerns; nothing is renamed or reloaded.
+
+**Dashboard port**
+- `trapguard-web` never steals a port: the installer bind-probes `ui_port`, hops to the next free port if another panel/plugin owns it, and persists the choice. Token auth is constant-time; `/healthz` is the only open route.
+
+**Upgrades & uninstall hygiene**
+- Every install step is idempotent and additive: existing `/etc/trapguard` configs are preserved, our fail2ban jail is reused if present, pignore block is de-duplicated.
+- `uninstall.sh` removes only its own artifacts: marked pignore block, our jail pair, `trapguard` AppConfig + plugin dirs, binaries, and (with `--purge`) data/config. Anything not marked as TrapGuard's stays.
+
+**Panels other than cPanel** (Plesk, Virtualmin, CyberPanel): the standalone edition works — point `watch_dirs` at their log paths and `web_roots` at their docroots; nothing panel-specific is assumed anywhere in the daemon.
+
+---
+
+## Note on Cloudflare / Reverse Proxies
+
+`protect_cloudflare_ips` is **enabled by default** and enforced in two independent places—both the daemon's IP protection engine (`lib/TrapGuard/IP.pm`) and a defense-in-depth guard inside `lib/TrapGuard/Firewall.pm`—covering all **15 official Cloudflare IPv4 ranges and 7 IPv6 ranges** (including IPv4-mapped IPv6 addresses like `::ffff:104.16.x.x`).
+
+You can refresh Cloudflare's ranges anytime via **Admin Panel → Allowlist → Sync Latest Cloudflare Ranges** or by running `trapguard-ctl sync-cloudflare` (synced ranges merge with the built-in baseline at `/var/lib/trapguard/cloudflare_ips.conf`, and malformed/error responses are rejected without touching the existing list).
+
+To let TrapGuard see and block the **real attacker IP** behind Cloudflare, TrapGuard automatically checks whether Apache (`mod_remoteip`), NGINX (`ngx_http_realip_module`), or LiteSpeed/OpenLiteSpeed is restoring `CF-Connecting-IP`—and **offers to install it** during `./install.sh` (or via `--install-cloudflare-realip`), inside **Admin Panel → Allowlist / System & Logs**, or with `trapguard-ctl cloudflare-realip install`. Every install runs `httpd -t` / `apache2ctl -t` / `nginx -t` first and rolls back automatically on error; `trapguard-ctl cloudflare-realip remove` (and `uninstall.sh`) cleans up TrapGuard's drop-in file. Keep in mind that origin-side firewall blocks only stop direct connections; for Cloudflare-proxied domains, pair TrapGuard with Cloudflare WAF rules as well.
+
+## Uninstalling
+
+```bash
+./uninstall.sh           # stops daemons, unregisters WHM appconfig, removes binaries
+./uninstall.sh --purge   # additionally wipes /etc/trapguard, /var/lib/trapguard, /var/log/trapguard
+```
+
+Works for both editions (skips WHM bits when absent).
+
+## Running the Test Suite
+
+Anywhere with Perl 5 (no cPanel/root needed):
+
+```bash
+prove -lv t/
+```

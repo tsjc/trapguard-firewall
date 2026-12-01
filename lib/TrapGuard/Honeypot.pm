@@ -1,0 +1,619 @@
+package TrapGuard::Honeypot;
+
+use strict;
+use warnings;
+use File::Spec ();
+use File::Path qw(remove_tree);
+use File::Basename qw(basename dirname);
+use Fcntl qw(O_WRONLY O_CREAT O_TRUNC O_NOFOLLOW);
+use JSON::PP ();
+use POSIX qw(strftime);
+use TrapGuard::Config ();
+use TrapGuard::Compat ();
+
+# Generates and deploys a single decoy "login.php" page into cPanel vhost
+# document roots. The login form submits to a unique marker path that the
+# TrapGuard daemon watches for in the domlogs; ANY request carrying the
+# marker is a bot submitting credentials to a login page no real user
+# knows about -> instant CSF ban.
+#
+# Design (single-page decoy):
+#   * Exactly ONE file is planted: <docroot>/login.php  (never a directory,
+#     never index.html, never colliding with real admin surfaces).
+#   * Refused whenever a real login surface already exists in the docroot
+#     (wp-login.php, /wp-admin, /admin, /administrator, /cpanel, etc.) so we
+#     never shadow or compete with a genuine application login.
+#   * Symlink-safe: refuses symlinked docroots AND follows O_NOFOLLOW writes.
+#   * Ownership inherited from docroot uid/gid; permissions 0644 / 0755.
+
+# Decoy file name planted in each docroot (a flat file, not a directory).
+my $DECOY_FILENAME = 'login.php';
+
+sub default_paths {
+    return {
+        userdata_dir    => $ENV{TRAPGUARD_USERDATA_DIR}    || '/var/cpanel/userdata',
+        da_users_dir    => $ENV{TRAPGUARD_DA_USERS_DIR}    || '/usr/local/directadmin/data/users',
+        home_prefix     => $ENV{TRAPGUARD_HOME_PREFIX}     || '/home',
+        manifest_file   => $ENV{TRAPGUARD_MANIFEST_FILE}   || File::Spec->catfile(
+            ($ENV{TRAPGUARD_DATA_DIR} || '/var/lib/trapguard'), 'honeypot_manifest.json'),
+    };
+}
+
+sub generate_marker {
+    my $chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+    my $s = '';
+    if (open my $ur, '<', '/dev/urandom') {
+        binmode($ur);
+        my $buf;
+        if (read($ur, $buf, 16)) {
+            for my $byte (unpack 'C*', $buf) {
+                $s .= substr($chars, $byte % length($chars), 1);
+                last if length($s) >= 12;
+            }
+        }
+        close $ur;
+    }
+    $s .= substr($chars, int(rand(length($chars))), 1) while length($s) < 12;
+    return 'tgdecoy' . $s;
+}
+
+# Called by the Daemon per parsed request: returns 1 when the request
+# targets the decoy login submission endpoint (marker appears in path).
+sub is_marker_hit {
+    my ($marker, $norm_path) = @_;
+    return 0 unless defined $marker && $marker ne '' && defined $norm_path && $norm_path ne '';
+    return index($norm_path, $marker) >= 0 ? 1 : 0;
+}
+
+# Discover cPanel vhosts: [ { user, domain, docroot }, ... ]
+sub discover_vhosts {
+    my ($paths, %opts) = @_;
+    my @vhosts;
+    my %seen;
+
+    my $ud = $paths->{userdata_dir};
+    if (defined $ud && -d $ud) {
+        for my $v (@{_discover_cpanel_vhosts($ud)}) {
+            next if $seen{$v->{docroot}}++;
+            push @vhosts, $v;
+        }
+    }
+
+    # DirectAdmin vhost discovery (/usr/local/directadmin/data/users/<user>/domains.list)
+    my $da_ud = $paths->{da_users_dir};
+    if (!@vhosts && defined $da_ud && -d $da_ud) {
+        for my $v (@{_discover_directadmin_vhosts($da_ud, $paths->{home_prefix} || '/home')}) {
+            next if $seen{$v->{docroot}}++;
+            push @vhosts, $v;
+        }
+    }
+
+    # Standalone fallbacks: parse nginx/apache/OpenLiteSpeed vhost configs, then apply
+    # config web_roots entries (adding new docroots or overriding the
+    # domain/user of ones already discovered).
+    if (!@vhosts) {
+        for my $v (@{_discover_conf_docroots()}) {
+            next if $seen{$v->{docroot}}++;
+            push @vhosts, $v;
+        }
+    }
+
+    my $by_docroot = { map { $_->{docroot} => $_ } @vhosts };
+    my $web_roots = $opts{web_roots};
+    if (defined $web_roots && ref($web_roots) eq 'ARRAY') {
+        for my $wr (@{$web_roots}) {
+            my ($docroot, $domain, $user);
+            if (ref($wr) eq 'HASH') {
+                $docroot = $wr->{docroot};
+                $domain  = $wr->{domain};
+                $user    = $wr->{user};
+            }
+            elsif (defined $wr && !ref($wr) && $wr =~ m{\A/}) {
+                $docroot = $wr;
+            }
+            next unless defined $docroot && $docroot ne '' && -d $docroot;
+
+            if (my $existing = $by_docroot->{$docroot}) {
+                # Entry overrides/refines what was auto-discovered
+                $existing->{domain} = $domain if defined $domain && $domain ne '';
+                $existing->{user}   = $user   if defined $user   && $user   ne '';
+            }
+            else {
+                my $entry = {
+                    user    => ($user // 'standalone'),
+                    domain  => ($domain // File::Basename::basename($docroot)),
+                    docroot => $docroot,
+                };
+                $by_docroot->{$docroot} = $entry;
+                push @vhosts, $entry;
+            }
+        }
+    }
+
+    return \@vhosts;
+}
+
+sub _discover_cpanel_vhosts {
+    my ($ud) = @_;
+    my @vhosts;
+
+    opendir my $dh, $ud or return \@vhosts;
+    my @users = grep { !/^\./ && -d File::Spec->catdir($ud, $_) } sort readdir($dh);
+    closedir $dh;
+
+    for my $user (@users) {
+        my $udir = File::Spec->catdir($ud, $user);
+        opendir my $udh, $udir or next;
+        my @entries = grep { !/^\./ } readdir($udh);
+        closedir $udh;
+
+        my %seen_docroot;
+        for my $entry (@entries) {
+            next if $entry eq 'main' || $entry =~ /\.cache$/;
+            my $file = File::Spec->catfile($udir, $entry);
+            next unless -f $file;
+
+            open my $fh, '<', $file or next;
+            my ($docroot, $domain);
+            while (my $line = <$fh>) {
+                if (!defined $domain && $line =~ /^\s*(?:domain|servername):\s*(\S+)/) {
+                    $domain = $1;
+                }
+                if (!defined $docroot && $line =~ /^\s*documentroot:\s*(.+?)\s*$/) {
+                    $docroot = $1;
+                    $docroot =~ s/^["']|["']$//g;
+                }
+            }
+            close $fh;
+
+            next unless defined $docroot && $docroot ne '';
+            $domain //= $entry;    # cPanel userdata filenames ARE the domain names
+            next unless defined $domain && $domain ne '';
+            next unless -d $docroot;
+            next if $seen_docroot{$docroot}++;    # main + server aliases share docroot
+
+            push @vhosts, {
+                user    => $user,
+                domain  => $domain,
+                docroot => $docroot,
+            };
+        }
+    }
+
+    return \@vhosts;
+}
+
+sub _discover_directadmin_vhosts {
+    my ($da_users_dir, $home_prefix) = @_;
+    my @vhosts;
+    opendir my $dh, $da_users_dir or return \@vhosts;
+    my @users = grep { !/^\./ && -d File::Spec->catdir($da_users_dir, $_) } sort readdir($dh);
+    closedir $dh;
+
+    for my $user (@users) {
+        my $dlist = File::Spec->catfile($da_users_dir, $user, 'domains.list');
+        next unless -f $dlist;
+        open my $fh, '<', $dlist or next;
+        while (my $dom = <$fh>) {
+            $dom =~ s/\A\s+|\s+\z//g;
+            next if $dom eq '' || $dom =~ m{[/\\]};
+            my $docroot = File::Spec->catdir($home_prefix, $user, 'domains', $dom, 'public_html');
+            next unless -d $docroot;
+            push @vhosts, {
+                user    => $user,
+                domain  => $dom,
+                docroot => $docroot,
+            };
+        }
+        close $fh;
+    }
+    return \@vhosts;
+}
+
+# Parse common nginx & Apache vhost locations for docroots (standalone mode).
+# Extra search roots can be injected via TRAPGUARD_NGINX_CONF_DIRS /
+# TRAPGUARD_APACHE_CONF_DIRS (colon-separated), mainly for testing.
+sub _discover_conf_docroots {
+    my @vhosts;
+    my %seen;
+
+    my @nginx_dirs = (
+        ($ENV{TRAPGUARD_NGINX_CONF_DIRS} ? split(/:/, $ENV{TRAPGUARD_NGINX_CONF_DIRS}) : ()),
+        '/etc/nginx/sites-enabled',
+        '/etc/nginx/conf.d',
+        '/usr/local/nginx/conf/conf.d',
+        '/etc/openresty/conf.d',
+    );
+    for my $dir (@nginx_dirs) {
+        next unless defined $dir && -d $dir;
+        opendir my $dh, $dir or next;
+        my @files = grep { -f File::Spec->catfile($dir, $_) } sort readdir($dh);
+        closedir $dh;
+
+        for my $file (@files) {
+            next unless $file =~ /\.(?:conf)\z/ || $file !~ /\./;
+            open my $fh, '<', File::Spec->catfile($dir, $file) or next;
+            my ($root, $server);
+            while (my $line = <$fh>) {
+                if (!defined $root && $line =~ /^\s*root\s+([^;]+);/) {
+                    $root = $1;
+                    $root =~ s/\s+\z//;
+                    $root =~ s/^["']|["']$//g;
+                }
+                if (!defined $server && $line =~ /^\s*server_name\s+(.+);/) {
+                    my @names = grep { defined && length } split /\s+/, $1;
+                    @names = grep { $_ ne '_' && $_ ne '*' } @names;
+                    $server = $names[0] if @names;
+                }
+            }
+            close $fh;
+            next unless defined $root && -d $root;
+            next if $seen{$root}++;
+            push @vhosts, {
+                user    => 'nginx',
+                domain  => ($server // File::Basename::basename($root)),
+                docroot => $root,
+            };
+        }
+    }
+
+    my @apache_dirs = (
+        ($ENV{TRAPGUARD_APACHE_CONF_DIRS} ? split(/:/, $ENV{TRAPGUARD_APACHE_CONF_DIRS}) : ()),
+        '/etc/apache2/sites-enabled',
+        '/etc/httpd/conf.d',
+        '/etc/httpd/sites-enabled',
+        '/etc/apache2/conf-enabled',
+    );
+    for my $dir (@apache_dirs) {
+        next unless defined $dir && -d $dir;
+        opendir my $dh, $dir or next;
+        my @files = grep { -f File::Spec->catfile($dir, $_) } sort readdir($dh);
+        closedir $dh;
+
+        for my $file (@files) {
+            next unless $file =~ /\.(?:conf)\z/ || $file !~ /\./;
+            open my $fh, '<', File::Spec->catfile($dir, $file) or next;
+            my ($root, $server);
+            while (my $line = <$fh>) {
+                if (!defined $root && $line =~ /^\s*DocumentRoot\s+"?([^"\s]+)"?/i) {
+                    $root = $1;
+                }
+                if (!defined $server && $line =~ /^\s*ServerName\s+(\S+)/i) {
+                    $server = $1;
+                }
+            }
+            close $fh;
+            next unless defined $root && -d $root;
+            next if $seen{$root}++;
+            push @vhosts, {
+                user    => 'apache',
+                domain  => ($server // File::Basename::basename($root)),
+                docroot => $root,
+            };
+        }
+    }
+
+    # OpenLiteSpeed vhost configs (/usr/local/lsws/conf/vhosts/*/vhconf.conf)
+    my @ols_globs = (
+        ($ENV{TRAPGUARD_OLS_VHOST_DIRS} ? map { "$_/*/vhconf.conf" } split(/:/, $ENV{TRAPGUARD_OLS_VHOST_DIRS}) : ()),
+        '/usr/local/lsws/conf/vhosts/*/vhconf.conf',
+    );
+    for my $g (@ols_globs) {
+        for my $file (sort glob($g)) {
+            next unless -f $file;
+            open my $fh, '<', $file or next;
+            my $root;
+            while (my $line = <$fh>) {
+                if (!defined $root && $line =~ /^\s*docRoot\s+(\S+)/i) {
+                    $root = $1;
+                    $root =~ s/\A\$VH_ROOT\///;
+                }
+            }
+            close $fh;
+            my $vhost_name = File::Basename::basename(File::Basename::dirname($file));
+            if (defined $root && $root !~ m{\A/}) {
+                $root = "/usr/local/lsws/$vhost_name/$root";
+            }
+            next unless defined $root && -d $root;
+            next if $seen{$root}++;
+            push @vhosts, {
+                user    => 'ols',
+                domain  => $vhost_name,
+                docroot => $root,
+            };
+        }
+    }
+
+    return \@vhosts;
+}
+
+sub load_manifest {
+    my ($file) = @_;
+    return { sites => {}, marker => '' } unless defined $file && -f $file;
+    my $raw = TrapGuard::Config::read_text_file($file);
+    my $m = eval { JSON::PP->new->utf8->decode($raw) };
+    return { sites => {}, marker => '' } unless ref($m) eq 'HASH' && ref($m->{sites}) eq 'HASH';
+    $m->{marker} //= '';
+    return $m;
+}
+
+sub save_manifest {
+    my ($file, $manifest) = @_;
+    my $json = JSON::PP->new->utf8->canonical->pretty->encode($manifest);
+    TrapGuard::Config::write_file_atomic($file, $json, 0600);
+    return 1;
+}
+
+sub decoy_html {
+    my (%opts) = @_;
+    my $marker = $opts{marker};
+
+    return <<"HTML";
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive, nosnippet">
+<title>Staff Login</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
+.card{background:#fff;border-radius:10px;box-shadow:0 10px 30px rgba(2,6,23,.35);padding:38px 34px;width:320px;text-align:center;}
+.logo{font-size:20px;font-weight:700;color:#0f172a;margin-bottom:6px;}
+.sub{font-size:12.5px;color:#64748b;margin:0 0 24px;}
+input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:10px 12px;margin:0 0 12px;border:1px solid #cbd5e1;border-radius:6px;font-size:14px;}
+button{width:100%;padding:11px;background:#1d4ed8;color:#fff;border:none;border-radius:6px;font-size:14px;font-weight:600;cursor:pointer;}
+button:hover{background:#1e40af;}
+.help{margin-top:18px;font-size:11.5px;color:#94a3b8;}
+</style>
+</head>
+<body>
+<div class="card">
+<div class="logo">Staff Login</div>
+<p class="sub">Authorized personnel only &mdash; sign in to continue</p>
+<form method="get" action="/${marker}">
+<input type="text" name="username" placeholder="Username" autocomplete="username" aria-label="Username">
+<input type="password" name="password" placeholder="Password" autocomplete="current-password" aria-label="Password">
+<button type="submit">Sign In</button>
+</form>
+<p class="help">All activity on this network is monitored &amp; recorded</p>
+</div>
+</body>
+</html>
+HTML
+}
+
+# Real login/admin surfaces whose presence means the domain already has a
+# genuine login page. The decoy login.php must NEVER shadow or compete with
+# these — the entire point of the decoy is to catch bots hitting a login
+# page that no legitimate app exposes.
+my @REAL_LOGIN_SURFACE_DIRS = qw(
+    wp-admin
+    admin
+    administrator
+    cpanel
+    webadmin
+    panel
+    manager
+    dashboard
+    phpmyadmin
+);
+my @REAL_LOGIN_FILES = qw(
+    wp-login.php
+    login.asp
+    login.aspx
+    login.jsp
+    signin.php
+    sign-in.php
+    account/login.php
+);
+
+sub docroot_is_wordpress {
+    my ($docroot) = @_;
+    return 0 unless defined $docroot && $docroot ne '' && -d $docroot;
+    for my $f (qw(wp-config.php wp-login.php wp-load.php)) {
+        return 1 if -e File::Spec->catfile($docroot, $f);
+    }
+    return 1 if -d File::Spec->catdir($docroot, 'wp-admin')
+             || -d File::Spec->catdir($docroot, 'wp-includes');
+    return 0;
+}
+
+sub docroot_has_real_login {
+    my ($docroot) = @_;
+    return 0 unless defined $docroot && $docroot ne '' && -d $docroot;
+
+    opendir my $dh, $docroot or return 0;
+    my %entries = map { lc($_) => 1 } grep { !/^\./ } readdir($dh);
+    closedir $dh;
+
+    for my $marker (@REAL_LOGIN_SURFACE_DIRS) {
+        next unless $entries{$marker};
+        return 1 if -d File::Spec->catdir($docroot, $marker);
+    }
+    for my $file (@REAL_LOGIN_FILES) {
+        return 1 if $entries{lc($file)};
+    }
+    return 0;
+}
+
+# Back-compat alias used by older callers / tests
+sub docroot_has_real_admin {
+    return docroot_has_real_login($_[0]);
+}
+
+# Deploy the single decoy "login.php" page (flat file, no directory).
+# Returns ($deployed_sites, $skipped_ref, $error)
+sub deploy {
+    my (%opts) = @_;
+    my $paths  = $opts{paths}  || default_paths();
+    my $config = $opts{config} || TrapGuard::Config::load_config();
+    my $marker = $opts{marker};
+    my $force  = $opts{force}  ? 1 : 0;
+
+    return (0, [], 'Honeypot marker is missing') unless defined $marker && $marker =~ /\A[a-z0-9_]{4,64}\z/;
+
+    my $manifest = load_manifest($paths->{manifest_file});
+    $manifest->{marker} = $marker;
+
+    my $vhosts = discover_vhosts($paths, web_roots => ($config->{web_roots} || []));
+    return (0, [], 'No vhost docroots found (checked cPanel/DirectAdmin userdata, nginx/Apache configs, and web_roots)') unless @{$vhosts};
+
+    my $deployed = 0;
+    my @skipped;
+    my @all_new_files;
+
+    for my $v (@{$vhosts}) {
+        my $docroot = $v->{docroot};
+
+        # Security: refuse symlinked docroots (prevents shared-hosting symlink escape)
+        my @dst = lstat($docroot);
+        if (!@dst || -l _) {
+            push @skipped, { domain => $v->{domain}, reason => 'docroot is a symlink or inaccessible (skipped for safety)' };
+            next;
+        }
+        my ($doc_uid, $doc_gid) = ($dst[4], $dst[5]);
+
+        if (!$force && docroot_has_real_login($docroot)) {
+            # Domain already exposes a real login/admin surface (wp-login.php,
+            # /admin, /wp-admin, /panel, login.asp, etc.): never shadow it.
+            push @skipped, { domain => $v->{domain}, reason => 'real login/admin surface detected in docroot' };
+            next;
+        }
+
+        # WordPress sites always expose wp-login.php somewhere in their stack:
+        # never plant the decoy on any WordPress docroot either.
+        if (!$force && docroot_is_wordpress($docroot)) {
+            push @skipped, { domain => $v->{domain}, reason => 'WordPress site detected (real wp-login.php exists)' };
+            next;
+        }
+
+        my $decoy_file = File::Spec->catfile($docroot, $DECOY_FILENAME);
+
+        # Refuse symlinked target file even with --force (O_NOFOLLOW also guards)
+        if (-l $decoy_file) {
+            push @skipped, { domain => $v->{domain}, reason => 'target login.php is a symlink (skipped for safety)' };
+            next;
+        }
+
+        if (!$force && -e $decoy_file) {
+            push @skipped, { domain => $v->{domain}, reason => 'login.php already exists in docroot' };
+            next;
+        }
+
+        # Open with O_NOFOLLOW to prevent symlink-following writes as root
+        my $flags = O_WRONLY | O_CREAT | O_TRUNC;
+        $flags |= O_NOFOLLOW if eval { O_NOFOLLOW() };
+        my $fh;
+        if (!sysopen($fh, $decoy_file, $flags, 0644)) {
+            push @skipped, { domain => $v->{domain}, reason => "cannot create $DECOY_FILENAME: $!" };
+            next;
+        }
+        print {$fh} decoy_html(marker => $marker);
+        close $fh;
+        chmod(0644, $decoy_file);
+
+        # Inherit docroot ownership so cPanel/DirectAdmin accounts and web servers read cleanly
+        if ($> == 0 && defined $doc_uid && defined $doc_gid && ($doc_uid != 0 || $doc_gid != 0)) {
+            chown($doc_uid, $doc_gid, $decoy_file);
+        }
+
+        $manifest->{sites}{$docroot} = {
+            user    => $v->{user},
+            domain  => $v->{domain},
+            file    => $decoy_file,
+            files   => [$decoy_file],
+            added   => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
+        };
+        push @all_new_files, $decoy_file;
+        $deployed++;
+    }
+
+    eval { save_manifest($paths->{manifest_file}, $manifest); };
+    return ($deployed, \@skipped, "Manifest write failed: $@") if $@;
+
+    # Register the deployed decoy login.php files with Imunify360 / ImunifyAV
+    # Malware Ignore List so Imunify never flags or quarantines them.
+    if (@all_new_files && !$opts{skip_imunify_ignore}) {
+        eval { TrapGuard::Compat::imunify_ignore_add(@all_new_files); };
+    }
+
+    return ($deployed, \@skipped, undef);
+}
+
+# Remove previously deployed decoy login.php files (only files TrapGuard created).
+sub remove {
+    my (%opts) = @_;
+    my $paths = $opts{paths} || default_paths();
+
+    my $manifest = load_manifest($paths->{manifest_file});
+    my $removed = 0;
+    my @skipped;
+
+    my @removed_files;
+    for my $docroot (keys %{$manifest->{sites}}) {
+        my $info  = $manifest->{sites}{$docroot};
+        my @files = ref($info->{files}) eq 'ARRAY'
+            ? @{$info->{files}}
+            : (defined $info->{file} ? ($info->{file}) : ());
+
+        my $site_removed = 0;
+        for my $file (@files) {
+            next unless defined $file && $file ne '';
+
+            if (-f $file && !-l $file) {
+                my $content = TrapGuard::Config::read_text_file($file);
+                # Only unlink files we ourselves generated (single-page decoy
+                # signature + legacy multi-page decoy signature)
+                if ($content =~ /Staff Login|Administrator Login|Administration Login/ && $content =~ /noindex, nofollow/) {
+                    if (unlink $file) {
+                        push @removed_files, $file;
+                        $site_removed = 1;
+                        # Prune the legacy decoy directory (/admin, /wp-admin) only if now empty
+                        my $ddir = dirname($file);
+                        if (-d $ddir && !-l $ddir) {
+                            my $dh2;
+                            opendir($dh2, $ddir);
+                            my @left = $dh2 ? (grep { !/\A\.\.?\z/ } readdir($dh2)) : ('keep');
+                            closedir($dh2) if $dh2;
+                            remove_tree($ddir) unless @left;
+                        }
+                    }
+                    else {
+                        push @skipped, { domain => $info->{domain}, reason => "cannot unlink $file: $!" };
+                    }
+                }
+                else {
+                    push @skipped, { domain => $info->{domain}, reason => "unexpected file content at $file; leaving untouched" };
+                }
+            }
+        }
+        $removed++ if $site_removed;
+    }
+
+    if (@removed_files && !$opts{skip_imunify_ignore}) {
+        eval { TrapGuard::Compat::imunify_ignore_remove(@removed_files); };
+    }
+
+    $manifest->{sites} = {};
+    eval { save_manifest($paths->{manifest_file}, $manifest); };
+    return ($removed, \@skipped, "Manifest write failed: $@") if $@;
+    return ($removed, \@skipped, undef);
+}
+
+sub status {
+    my (%opts) = @_;
+    my $paths = $opts{paths} || default_paths();
+    my $config = $opts{config} || TrapGuard::Config::load_config();
+
+    my $manifest = load_manifest($paths->{manifest_file});
+    my $count = scalar keys %{$manifest->{sites}};
+    return {
+        marker          => $config->{honeypot_marker} || $manifest->{marker} || '',
+        enabled         => TrapGuard::Config::to_bool($config->{honeypot_enabled}),
+        deployed_sites  => $count,
+        sites           => $manifest->{sites},
+    };
+}
+
+1;
