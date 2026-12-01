@@ -204,13 +204,13 @@ final class PortalViews
     <div><strong>{$brand}</strong> &middot; Automated exploit-scanner intelligence across cPanel/WHM, DirectAdmin, Plesk, NGINX, Apache, LiteSpeed, Imunify360, CSF, fail2ban, nftables &amp; iptables.</div>
     <div class="tp-footer-links">
       <a href="/install">Install</a>
+      <a href="/cpanel">cPanel Addon</a>
       <a href="/feeds/rules.txt">Master Rules</a>
       <a href="/feeds/blocklist.txt">Plaintext</a>
-      <a href="/feeds/blocklist.csv">CSV</a>
-      <a href="/feeds/nftables.txt">nftables</a>
-      <a href="/feeds/ipset.txt">ipset</a>
       <a href="/feeds/recent.xml">RSS</a>
       <a href="/appeal">Delist Appeal</a>
+      <a href="/support">Support</a>
+      <a href="/privacy">Privacy</a>
     </div>
   </div>
 </footer>
@@ -794,6 +794,86 @@ HTML;
            . '<div style="margin-top:16px"><div class="tp-kicker">EMBEDDABLE STATUS BADGE</div><img src="/badge.svg" alt="TrapGuard Firewall Live Status Badge" style="vertical-align:middle;margin-right:10px"><code>&lt;img src="' . self::esc($pubUrl) . '/badge.svg"&gt;</code></div>'
            . '</div></div>';
         return self::shell("System Status — $siteName", 'status', $h, $siteName);
+    }
+
+    public static function renderCpanelPage(Store $store, string $pubUrl, string $siteName): string
+    {
+        [, $rmeta] = $store->getMasterRules();
+        $pubUrl = rtrim($pubUrl, '/');
+        $cmd    = "curl -fsSL $pubUrl/install.sh | sudo bash";
+        $rulesN = (int)($rmeta['rule_count'] ?? 0);
+
+        $h = '<div class="tp-container tp-main">';
+        $h .= '<div class="tp-card tp-mb" style="background:linear-gradient(135deg,#0f172a,#1e293b);color:#f8fafc;border-color:#334155">'
+            . '<div class="tp-kicker" style="color:#ff6c2c">OFFICIAL CPANEL &amp; WHM ADDON PLUGIN</div>'
+            . '<h1 style="margin:0 0 8px;font-size:28px;color:#fff">TrapGuard Firewall for cPanel &amp; WHM</h1>'
+            . '<p style="margin:0 0 16px;color:#cbd5e1;max-width:760px">Native WHM AppConfig plugin (root-only <code>acls=all</code>) using cPanel&apos;s bundled Perl 5 with zero CPAN installs, full CSF/LFD &amp; Imunify360 coexistence, cPanel <code>chkservd</code> monitoring, AutoSSL/Cloudflare/Googlebot/Bingbot protection, and <strong>' . $rulesN . ' daily-synced Master Rules</strong>.</p>'
+            . '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#020617;border:1px solid #334155;border-radius:9px;padding:12px 14px">'
+            . '<code style="flex:1;background:transparent;border:none;color:#38bdf8;font-size:13.5px;padding:0">' . self::esc($cmd) . '</code>'
+            . '<button type="button" class="tp-btn tp-btn-sm tp-btn-emerald" onclick="tgCopy(this,\'' . self::esc($cmd) . '\')">Copy Command</button>'
+            . '</div></div>';
+
+        $h .= '<div class="tp-grid-2 tp-mb">'
+            . '<div class="tp-card"><h2>cPanel &amp; WHM Compatibility</h2>'
+            . '<div class="tp-kv-row"><span>WHM Versions</span><strong>cPanel &amp; WHM v108 &ndash; v126+ (Jupiter &amp; Bootstrap)</strong></div>'
+            . '<div class="tp-kv-row"><span>Operating Systems</span><strong>AlmaLinux 8/9, Rocky 8/9, CloudLinux 8/9, Ubuntu 20.04/22.04/24.04</strong></div>'
+            . '<div class="tp-kv-row"><span>Web Servers</span><strong>Apache EA4 domlogs, LiteSpeed Enterprise, cPanel ea-nginx</strong></div>'
+            . '<div class="tp-kv-row"><span>Firewalls</span><strong>CSF/LFD (csf.pignore + csf.allow), Imunify360, fail2ban, nftables, iptables</strong></div>'
+            . '<div class="tp-kv-row"><span>Service Monitor</span><strong>systemd WatchdogSec=60 + cPanel chkservd (WHM Service Manager)</strong></div>'
+            . '<div class="tp-kv-row"><span>Whitelisted Safely</span><strong>22 Cloudflare CIDRs, 59 Googlebot CIDRs, 29 Bingbot CIDRs, AutoSSL DCV</strong></div>'
+            . '</div>'
+            . '<div class="tp-card"><h2>Install, Verify &amp; Clean Uninstall</h2>'
+            . '<div class="tp-kicker">1. ONE-LINE INSTALL (ROOT SSH)</div><pre class="tp-code">' . self::esc($cmd) . '</pre>'
+            . '<div class="tp-kicker">2. VERIFY HEALTH &amp; OPEN IN WHM</div><pre class="tp-code">' . self::esc("trapguard-ctl doctor\n# Then open: WHM -> Plugins -> TrapGuard CSF Blocker") . '</pre>'
+            . '<div class="tp-kicker">3. CLEAN UNINSTALL (UNREGISTERS APPCONFIG)</div><pre class="tp-code">' . self::esc("/usr/local/trapguard/uninstall.sh --purge") . '</pre>'
+            . '</div></div></div>';
+
+        return self::shell("cPanel & WHM Addon Plugin — $siteName", 'install', $h, $siteName,
+            'Official cPanel & WHM AppConfig security plugin for Apache EA4, LiteSpeed, ea-nginx, CSF, and Imunify360.',
+            ['pub_url' => $pubUrl, 'canonical' => $pubUrl . '/cpanel']
+        );
+    }
+
+    public static function renderPrivacyPage(string $pubUrl, string $siteName): string
+    {
+        $h = '<div class="tp-container tp-main"><div class="tp-card" style="max-width:820px;margin:0 auto">'
+           . '<h1>Privacy Policy</h1><p class="tp-muted">Effective: December 1, 2026 &middot; ' . self::esc($siteName) . '</p>'
+           . '<h2>1. What Data Is Processed</h2>'
+           . '<p>TrapGuard Firewall runs locally on your server and reads web server access logs solely to identify automated exploit probes, scanner User-Agents, and decoy login submissions.</p>'
+           . '<p>When a server operator enables central Master reporting, TrapGuard transmits only network-security threat telemetry: the offending public IP address, UTC timestamp, matched attack rule, sanitized request path, HTTP status code, and User-Agent.</p>'
+           . '<h2>2. Privacy-by-Default Redaction</h2>'
+           . '<ul><li><strong>Customer domain names</strong> are hidden from all public blocklist pages, feeds, and APIs by default.</li>'
+           . '<li><strong>Secret decoy markers</strong> are automatically redacted (<code>[decoy-login-trap]</code>) prior to publication.</li>'
+           . '<li><strong>No personal visitor data, cookies, or session contents</strong> are collected or published.</li></ul>'
+           . '<h2>3. Local-Only Mode &amp; Opt-Out</h2>'
+           . '<p>Reporting to the central Master server is completely optional and can be disabled anytime by setting <code>master_enabled: false</code> in <code>/etc/trapguard/config.json</code> or installing with <code>--no-master-register</code>.</p>'
+           . '<h2>4. IP Delisting &amp; Removal Requests</h2>'
+           . '<p>Anyone who believes an IP address was mistakenly listed may request immediate review and delisting via our <a href="/appeal">Public Delist Appeal Portal</a>.</p>'
+           . '</div></div>';
+        return self::shell("Privacy Policy — $siteName", 'home', $h, $siteName,
+            'Privacy Policy for TrapGuard Firewall and trapguardfirewall.com threat-intelligence feeds.',
+            ['pub_url' => $pubUrl, 'canonical' => $pubUrl . '/privacy']
+        );
+    }
+
+    public static function renderSupportPage(string $pubUrl, string $siteName): string
+    {
+        $h = '<div class="tp-container tp-main"><div class="tp-card" style="max-width:820px;margin:0 auto">'
+           . '<h1>Support &amp; Documentation</h1>'
+           . '<p class="tp-muted">Technical support, troubleshooting commands, and security reporting for ' . self::esc($siteName) . '.</p>'
+           . '<h2>Quick Diagnostic Commands (SSH)</h2>'
+           . '<pre class="tp-code">' . self::esc("trapguard-ctl doctor          # 9-point health & coexistence check\ntrapguard-ctl status          # Daemon PID, firewall backend & block counts\ntrapguard-ctl audit-rules     # Audit rules for syntax & false positives\ntrapguard-ctl sync-rules      # Force daily Master Rules sync\ntrapguard-ctl sync-crawlers   # Refresh official Googlebot + Bingbot IP ranges\ntrapguard-ctl sync-cloudflare # Refresh official Cloudflare IP ranges") . '</pre>'
+           . '<h2>Resources</h2>'
+           . '<div class="tp-feed-grid">'
+           . '<a class="tp-feed-btn" href="/install"><strong>Universal Installer</strong><small>One-line install &amp; flags</small></a>'
+           . '<a class="tp-feed-btn" href="/cpanel"><strong>cPanel &amp; WHM Guide</strong><small>AppConfig, CSF &amp; Imunify360</small></a>'
+           . '<a class="tp-feed-btn" href="/appeal"><strong>Delist an IP</strong><small>False-positive review portal</small></a>'
+           . '<a class="tp-feed-btn" href="/status"><strong>Live System Status</strong><small>Feed health &amp; rule SHA-256</small></a>'
+           . '</div></div></div>';
+        return self::shell("Support & Documentation — $siteName", 'home', $h, $siteName,
+            'Official support, diagnostics, and security contact for TrapGuard Firewall.',
+            ['pub_url' => $pubUrl, 'canonical' => $pubUrl . '/support']
+        );
     }
 
     public static function renderInstallPage(Store $store, string $pubUrl, string $siteName): string

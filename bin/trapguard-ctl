@@ -565,6 +565,17 @@ if ($cmd eq 'register') {
     exit($ok ? 0 : 1);
 }
 
+if ($cmd eq 'sync-crawlers') {
+    my $cfile = File::Spec->catfile($paths->{data_dir}, 'crawler_ips.conf');
+    my ($ok, $msg) = TrapGuard::IP::sync_crawler_ips(cache_file => $cfile);
+    print "$msg\n";
+    if ($ok) {
+        my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+        print "$rmsg\n";
+    }
+    exit($ok ? 0 : 1);
+}
+
 if ($cmd eq 'sync-rules') {
     my $cfg = TrapGuard::Config::load_config($paths->{config_file});
     my $mc  = TrapGuard::MasterClient->new(
@@ -800,6 +811,7 @@ Usage:
   trapguard-ctl test-url <url> [--domain host]      Test a URL path against current rules
   trapguard-ctl test-line '<log line>'              Test a raw Apache/Nginx access log line
   trapguard-ctl sync-cloudflare                     Refresh official Cloudflare IPv4/IPv6 ranges & reload
+  trapguard-ctl sync-crawlers                       Refresh official Googlebot + Bingbot IPv4/IPv6 ranges & reload
   trapguard-ctl register [--master-url URL] [--enrollment-key KEY] [--force]
                                                     Obtain a unique per-server token + HMAC signing secret from Master
   trapguard-ctl test-master                         Test connection to central Master Server & flush queue

@@ -330,6 +330,7 @@ install -m 0755 "$SCRIPT_DIR/bin/trapguard-ctl"      "$INSTALL_PREFIX/bin/trapgu
 install -m 0755 "$SCRIPT_DIR/bin/trapguard-honeypot" "$INSTALL_PREFIX/bin/trapguard-honeypot"
 install -m 0755 "$SCRIPT_DIR/bin/trapguard-da-cgi"   "$INSTALL_PREFIX/bin/trapguard-da-cgi"
 install -m 0644 "$SCRIPT_DIR/whm/trapguard.conf"     "$INSTALL_PREFIX/whm/trapguard.conf"
+install -m 0755 "$SCRIPT_DIR/uninstall.sh"           "$INSTALL_PREFIX/uninstall.sh"
 install -m 0644 "$SCRIPT_DIR/README.md"              "$INSTALL_PREFIX/README.md"
 install -m 0644 "$SCRIPT_DIR/HOW_IT_WORKS.md"        "$INSTALL_PREFIX/HOW_IT_WORKS.md"
 

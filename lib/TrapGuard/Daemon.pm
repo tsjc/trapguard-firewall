@@ -158,6 +158,7 @@ sub load_all {
         protect_cloudflare_ips  => TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips}),
         protect_search_crawlers => defined $cfg->{protect_search_crawlers} ? TrapGuard::Config::to_bool($cfg->{protect_search_crawlers}) : 1,
         cloudflare_file         => $paths->{cloudflare_file},
+        crawler_file            => File::Spec->catfile($paths->{data_dir}, 'crawler_ips.conf'),
         csf_list_files          => $cfg->{csf_list_files},
         allowlist_file          => $paths->{allowlist_file},
         (defined $self->{server_ip_files} ? (server_ip_files => $self->{server_ip_files}) : ()),

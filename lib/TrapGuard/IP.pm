@@ -26,18 +26,63 @@ my @PRIVATE_CIDRS = (
     'fc00::/7',
 );
 
-# Verified major search crawlers & core public DNS resolvers (protected when protect_search_crawlers is enabled)
+# Official Googlebot IPv4 & IPv6 ranges (exact collapsed set from
+# https://developers.google.com/static/search/apis/ipranges/googlebot.json)
+my @GOOGLEBOT_CIDRS = (
+    # IPv4 (37 exact collapsed CIDRs covering all 170 official Googlebot prefixes)
+    '34.22.85.0/27',       '34.64.82.64/28',      '34.65.242.112/28',   '34.80.50.80/28',
+    '34.88.194.0/28',      '34.89.10.80/28',      '34.89.198.80/28',    '34.96.162.48/28',
+    '34.100.182.96/28',    '34.101.50.144/28',    '34.118.66.0/28',     '34.118.254.0/28',
+    '34.126.178.96/28',    '34.146.150.144/28',   '34.147.110.144/28',  '34.151.74.144/28',
+    '34.152.50.64/28',     '34.154.114.144/28',   '34.155.98.32/28',    '34.165.18.176/28',
+    '34.175.160.64/28',    '34.176.130.16/28',    '35.247.243.240/28',  '66.249.64.0/23',
+    '66.249.66.0/24',      '66.249.67.0/26',      '66.249.67.64/27',    '66.249.68.0/22',
+    '66.249.72.0/22',      '66.249.76.0/23',      '66.249.78.0/24',     '66.249.79.0/26',
+    '66.249.79.64/27',     '66.249.79.128/25',    '192.178.4.0/24',     '192.178.5.0/27',
+    '192.178.6.0/23',
+    # IPv6 (22 exact collapsed CIDRs covering all 147 official Googlebot prefixes)
+    '2001:4860:4801:2::/64',  '2001:4860:4801:c::/64',  '2001:4860:4801:f::/64',
+    '2001:4860:4801:10::/60', '2001:4860:4801:20::/59', '2001:4860:4801:40::/61',
+    '2001:4860:4801:48::/62', '2001:4860:4801:4c::/63', '2001:4860:4801:4e::/64',
+    '2001:4860:4801:50::/61', '2001:4860:4801:58::/63', '2001:4860:4801:60::/59',
+    '2001:4860:4801:80::/61', '2001:4860:4801:88::/64', '2001:4860:4801:90::/61',
+    '2001:4860:4801:a0::/61', '2001:4860:4801:a8::/62', '2001:4860:4801:ac::/63',
+    '2001:4860:4801:ae::/64', '2001:4860:4801:b0::/62', '2001:4860:4801:b4::/63',
+    '2001:4860:4801:b6::/64',
+);
+
+# Official Microsoft Bingbot IPv4 ranges (all 29 prefixes from
+# https://www.bing.com/toolbox/bingbot.json)
+my @BINGBOT_CIDRS = (
+    '13.66.139.0/24',      '13.66.144.0/24',      '13.67.10.16/28',     '13.69.66.240/28',
+    '13.71.172.224/28',    '20.15.133.160/27',    '20.36.108.32/28',    '20.43.120.16/28',
+    '20.74.197.0/28',      '20.79.107.240/28',    '20.125.163.80/28',   '40.77.139.0/25',
+    '40.77.167.0/24',      '40.77.177.0/24',      '40.77.178.0/23',     '40.77.188.0/22',
+    '40.77.202.0/24',      '40.79.131.208/28',    '40.79.186.176/28',   '51.105.67.0/28',
+    '52.130.224.112/28',   '52.167.144.0/24',     '52.231.148.0/28',    '65.55.210.0/24',
+    '139.217.52.0/28',     '157.55.39.0/24',      '191.233.204.224/28', '199.30.24.0/23',
+    '207.46.13.0/24',
+);
+
+# Core public DNS resolvers + official Googlebot & Bingbot ranges
 my @SEARCH_CRAWLER_AND_DNS_CIDRS = (
-    '66.249.64.0/19',       # Googlebot
-    '157.55.39.0/24',       # Bingbot
-    '40.77.167.0/24',       # Bingbot
-    '207.46.13.0/24',       # Bingbot
+    @GOOGLEBOT_CIDRS,
+    @BINGBOT_CIDRS,
     '1.1.1.1/32',           # Cloudflare DNS
     '1.0.0.1/32',
     '8.8.8.8/32',           # Google Public DNS
     '8.8.4.4/32',
     '9.9.9.9/32',           # Quad9 DNS
+    '149.112.112.112/32',
+    '208.67.222.222/32',    # OpenDNS
+    '208.67.220.220/32',
+    '2606:4700:4700::1111/128', '2606:4700:4700::1001/128',
+    '2001:4860:4860::8888/128', '2001:4860:4860::8844/128',
 );
+
+sub builtin_googlebot_cidrs { return [@GOOGLEBOT_CIDRS]; }
+sub builtin_bingbot_cidrs   { return [@BINGBOT_CIDRS]; }
+sub builtin_crawler_cidrs   { return [@GOOGLEBOT_CIDRS, @BINGBOT_CIDRS]; }
 
 # Cloudflare official published IP ranges (https://www.cloudflare.com/ips/)
 # Verified against https://www.cloudflare.com/ips-v4 and /ips-v6.
@@ -180,6 +225,55 @@ sub sync_cloudflare_ips {
     return (1, "Synced $total Cloudflare CIDR ranges (" . scalar(@v4) . " IPv4, " . scalar(@v6) . " IPv6) to $cache_file", $total);
 }
 
+# Live sync of official Googlebot + Bingbot IPv4/IPv6 JSON feeds
+sub sync_crawler_ips {
+    my (%opts) = @_;
+    require TrapGuard::Config;
+    require JSON::PP;
+    my $cache_file = $opts{cache_file}
+        || File::Spec->catfile(TrapGuard::Config::default_paths()->{data_dir}, 'crawler_ips.conf');
+    my $fetcher = $opts{fetcher};
+
+    if (!defined $fetcher) {
+        require HTTP::Tiny;
+        my $http = HTTP::Tiny->new(timeout => 15, verify_SSL => 1);
+        $fetcher = sub {
+            my ($url) = @_;
+            my $res = $http->get($url, { headers => { 'User-Agent' => 'TrapGuard/2.0' } });
+            return ($res->{success} ? 1 : 0, $res->{content} // '', $res->{reason} // 'HTTP error');
+        };
+    }
+
+    my (@cidrs, %seen);
+    for my $src (
+        ['Googlebot', 'https://developers.google.com/static/search/apis/ipranges/googlebot.json'],
+        ['Bingbot',   'https://www.bing.com/toolbox/bingbot.json'],
+    ) {
+        my ($ok, $body, $err) = $fetcher->($src->[1]);
+        return (0, "Failed fetching $src->[0] ranges: $err", 0) unless $ok;
+        my $j = eval { JSON::PP->new->utf8->decode($body) };
+        return (0, "Invalid JSON from $src->[0] feed", 0) unless ref($j) eq 'HASH' && ref($j->{prefixes}) eq 'ARRAY';
+        for my $p (@{$j->{prefixes}}) {
+            next unless ref($p) eq 'HASH';
+            for my $k (qw(ipv4Prefix ipv6Prefix)) {
+                my $c = $p->{$k};
+                next unless defined $c && parse_cidr($c);
+                push @cidrs, $c unless $seen{lc($c)}++;
+            }
+        }
+    }
+
+    if (@cidrs < 40) {
+        return (0, 'Unexpected Googlebot/Bingbot IP list size (' . scalar(@cidrs) . '); kept existing cache', 0);
+    }
+    require POSIX;
+    my $ts = POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime());
+    my $content = "# Official Googlebot + Bingbot IP ranges synced by TrapGuard on $ts\n"
+                . join("\n", @cidrs) . "\n";
+    TrapGuard::Config::write_file_atomic($cache_file, $content, 0644);
+    return (1, 'Synced ' . scalar(@cidrs) . " official Googlebot + Bingbot CIDR ranges to $cache_file", scalar(@cidrs));
+}
+
 sub new {
     my ($class, %opts) = @_;
     my $self = bless {
@@ -188,6 +282,7 @@ sub new {
         protect_cloudflare_ips  => defined $opts{protect_cloudflare_ips}  ? $opts{protect_cloudflare_ips}  : 1,
         protect_search_crawlers => defined $opts{protect_search_crawlers} ? $opts{protect_search_crawlers} : 1,
         cloudflare_file        => $opts{cloudflare_file},
+        crawler_file           => $opts{crawler_file},
         imunify_whitelist_dir  => defined $opts{imunify_whitelist_dir}
             ? $opts{imunify_whitelist_dir}
             : ($ENV{TRAPGUARD_IMUNIFY_WHITELIST_DIR} || '/etc/imunify360/whitelist'),
@@ -336,9 +431,13 @@ sub reload {
         $counts{private} = scalar(@priv);
     }
 
-    # 2b. Verified Search Engine Crawlers & Core Public DNS (optional, default on)
+    # 2b. Verified Search Engine Crawlers (Googlebot + Bingbot) & Core Public DNS
     if ($self->{protect_search_crawlers}) {
         my @crawlers = grep { defined } map { parse_cidr($_) } @SEARCH_CRAWLER_AND_DNS_CIDRS;
+        my $cf = $self->{crawler_file};
+        if (defined $cf && $cf ne '' && -f $cf) {
+            push @crawlers, _parse_list_file($cf, 0, {});
+        }
         push @groups, { name => 'search_crawler_dns', cidrs => \@crawlers };
         $counts{crawlers} = scalar(@crawlers);
     }

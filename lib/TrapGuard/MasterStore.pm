@@ -272,9 +272,12 @@ sub is_protected_ip {
     my ($fam, $packed) = TrapGuard::IP::pack_ip($ip);
     return (1, 'invalid_ip') unless defined $fam;
 
-    # 1. Built-in protected ranges (private/loopback/DNS/crawlers)
+    # 1. Built-in protected ranges (private/loopback/DNS/all official Googlebot + Bingbot CIDRs)
     if (!@_COMPILED_MASTER_PROTECTED) {
-        @_COMPILED_MASTER_PROTECTED = grep { defined } map { TrapGuard::IP::parse_cidr($_) } @MASTER_PROTECTED_CIDRS;
+        @_COMPILED_MASTER_PROTECTED = grep { defined } map { TrapGuard::IP::parse_cidr($_) } (
+            @MASTER_PROTECTED_CIDRS,
+            @{ TrapGuard::IP::builtin_crawler_cidrs() },
+        );
     }
     for my $c (@_COMPILED_MASTER_PROTECTED) {
         next if $c->{family} != $fam;

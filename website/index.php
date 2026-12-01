@@ -266,12 +266,15 @@ if ($path === '/sitemap.xml') {
     $core = [
         ['/',        'hourly',  '1.0'],
         ['/install', 'weekly',  '0.9'],
+        ['/cpanel',  'weekly',  '0.9'],
         ['/rules',   'daily',   '0.9'],
         ['/feeds',   'daily',   '0.8'],
         ['/lookup',  'weekly',  '0.8'],
         ['/bulk',    'weekly',  '0.7'],
         ['/daily',   'daily',   '0.8'],
         ['/status',  'hourly',  '0.6'],
+        ['/support', 'monthly', '0.6'],
+        ['/privacy', 'monthly', '0.5'],
         ['/appeal',  'monthly', '0.5'],
     ];
     foreach ($core as [$u, $freq, $prio]) {
@@ -641,6 +644,21 @@ if ($path === '/status') {
 
 if ($path === '/install') {
     echo PortalViews::renderInstallPage($store, $pubUrl, $siteName);
+    exit;
+}
+
+if ($path === '/cpanel') {
+    echo PortalViews::renderCpanelPage($store, $pubUrl, $siteName);
+    exit;
+}
+
+if ($path === '/privacy') {
+    echo PortalViews::renderPrivacyPage($pubUrl, $siteName);
+    exit;
+}
+
+if ($path === '/support') {
+    echo PortalViews::renderSupportPage($pubUrl, $siteName);
     exit;
 }
 

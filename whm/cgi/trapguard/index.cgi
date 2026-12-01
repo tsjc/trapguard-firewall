@@ -54,7 +54,9 @@ sub run {
 
     print "Content-type: text/html; charset=utf-8\r\n";
     print "X-Content-Type-Options: nosniff\r\n";
-    print "Cache-Control: no-store\r\n\r\n";
+    print "X-Frame-Options: SAMEORIGIN\r\n";
+    print "Referrer-Policy: same-origin\r\n";
+    print "Cache-Control: no-store, private\r\n\r\n";
 
     my $has_cp_template = eval { require Cpanel::Template; 1 };
     if ($has_cp_template && !$ENV{TRAPGUARD_STANDALONE_RENDER}) {

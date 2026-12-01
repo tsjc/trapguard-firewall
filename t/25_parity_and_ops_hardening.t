@@ -231,6 +231,28 @@ my $sha = File::Spec->catfile($RealBin, '..', 'website', 'downloads', 'trapguard
 ok(-f $tar && -s $tar > 50000, 'release tarball website/downloads/trapguard-latest.tar.gz built');
 ok(-f $sha && -s $sha > 64,    'release SHA-256 checksum file exists');
 
+# ---------------------------------------------------------------------------
+# 6. Full Official Googlebot (59 CIDRs IPv4+IPv6) & Bingbot (29 CIDRs) Protection
+# ---------------------------------------------------------------------------
+use TrapGuard::IP ();
+my $g_guard = TrapGuard::IP->new(server_ip_files => []);
+for my $crawler_case (
+    ['66.249.79.150',           'Googlebot classic 66.249.*'],
+    ['192.178.6.10',            'Googlebot 192.178.6.0/23'],
+    ['34.100.182.97',           'Googlebot Cloud /28'],
+    ['2001:4860:4801:10::5',    'Googlebot IPv6'],
+    ['13.66.139.10',            'Bingbot 13.66.139.0/24'],
+    ['40.77.188.42',            'Bingbot 40.77.188.0/22'],
+    ['52.167.144.20',           'Bingbot 52.167.144.0/24'],
+    ['199.30.24.5',             'Bingbot 199.30.24.0/23'],
+    ['207.46.13.99',            'Bingbot 207.46.13.0/24'],
+) {
+    my ($prot, $why) = $g_guard->is_protected($crawler_case->[0]);
+    ok($prot, "$crawler_case->[1] ($crawler_case->[0]) is whitelisted ($why)");
+}
+ok(scalar(@{ TrapGuard::IP::builtin_googlebot_cidrs() }) == 59, '59 exact collapsed official Googlebot CIDRs built-in');
+ok(scalar(@{ TrapGuard::IP::builtin_bingbot_cidrs() })   == 29, '29 official Microsoft Bingbot CIDRs built-in');
+
 done_testing();
 
 sub _write {
