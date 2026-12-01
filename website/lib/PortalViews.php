@@ -153,7 +153,8 @@ final class PortalViews
       {$nav('status', '/status', 'Status')}
       {$nav('admin', '/admin', 'Admin')}
     </nav>
-    <div style="display:flex;align-items:center;gap:10px">
+    <div style="display:flex;align-items:center;gap:8px">
+      <button type="button" id="tg-theme-btn" class="tp-theme-btn" onclick="tgToggleTheme()" title="Toggle dark/light theme" aria-label="Toggle dark/light theme">&#9790;</button>
       <a href="/install" class="tp-install-cta" onclick="tgOpenInstall(event)">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
         <span>Install on Server</span>
@@ -220,7 +221,8 @@ function tgCopy(btn,txt){function ok(){var o=btn.textContent;btn.textContent='Co
 function tgOpenInstall(e){if(e)e.preventDefault();var m=document.getElementById('tg-install-modal');if(m){m.hidden=false;tgRebuildCmd();}}
 function tgCloseInstall(){var m=document.getElementById('tg-install-modal');if(m)m.hidden=true;}
 function tgRebuildCmd(){var base='curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash';var flags=[];var dry=document.getElementById('tg-opt-dry');var cf=document.getElementById('tg-opt-cf');var nohp=document.getElementById('tg-opt-nohp');var key=document.getElementById('tg-opt-key');if(dry&&dry.checked)flags.push('--dry-run-default');if(cf&&cf.checked)flags.push('--install-cloudflare-realip');if(nohp&&nohp.checked)flags.push('--no-honeypot');if(key&&key.value.trim()){var k=key.value.trim().replace(/[^A-Za-z0-9._-]/g,'');if(k)flags.push('--enrollment-key '+k);}var cmd=flags.length?(base+' -s -- '+flags.join(' ')):base;var out=document.getElementById('tg-modal-cmd');if(out)out.textContent=cmd;}
-(function(){var m=document.getElementById('tg-install-modal');if(m)m.addEventListener('click',tgCloseInstall);})();
+(function(){var m=document.getElementById('tg-install-modal');if(m)m.addEventListener('click',tgCloseInstall);if(localStorage.getItem('tg_theme')==='dark'){document.body.classList.add('tp-dark');var tb=document.getElementById('tg-theme-btn');if(tb)tb.textContent='☀';}})();
+function tgToggleTheme(){var d=document.body.classList.toggle('tp-dark');localStorage.setItem('tg_theme',d?'dark':'light');var tb=document.getElementById('tg-theme-btn');if(tb)tb.textContent=d?'☀':'☾';}
 </script>
 </body>
 </html>
@@ -686,7 +688,12 @@ HTML;
            . '<a class="tp-feed-btn" href="/feeds/nftables.txt"><strong>/feeds/nftables.txt</strong><small>O(1) Linux nftables hash set</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/ipset.txt"><strong>/feeds/ipset.txt</strong><small>Linux ipset restore format</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/cloudflare-waf.txt"><strong>/feeds/cloudflare-waf.txt</strong><small>Cloudflare WAF expression</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/mikrotik.rsc"><strong>/feeds/mikrotik.rsc</strong><small>MikroTik RouterOS script</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/pf.txt"><strong>/feeds/pf.txt</strong><small>BSD pf / pfSense / OPNsense</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/stix2.json"><strong>/feeds/stix2.json</strong><small>STIX 2.1 SOC / MISP bundle</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/cidr24.txt"><strong>/feeds/cidr24.txt</strong><small>Hostile /24 subnets (&ge;3 IPs)</small></a>'
+           . '<a class="tp-feed-btn" href="/metrics"><strong>/metrics</strong><small>Prometheus / Grafana scrape</small></a>'
+           . '<a class="tp-feed-btn" href="/docs/api"><strong>/docs/api</strong><small>Interactive API Reference</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/recent.xml"><strong>/feeds/recent.xml</strong><small>Live RSS 2.0 threat feed</small></a>'
            . '<a class="tp-feed-btn" href="/badge.svg"><strong>/badge.svg</strong><small>Embeddable SVG status badge</small></a>'
            . '</div>'
@@ -873,6 +880,33 @@ HTML;
         return self::shell("Support & Documentation — $siteName", 'home', $h, $siteName,
             'Official support, diagnostics, and security contact for TrapGuard Firewall.',
             ['pub_url' => $pubUrl, 'canonical' => $pubUrl . '/support']
+        );
+    }
+
+    public static function renderApiDocsPage(string $pubUrl, string $siteName): string
+    {
+        $pubUrl = rtrim($pubUrl, '/');
+        $h = '<div class="tp-container tp-main"><div class="tp-card">'
+           . '<h1>REST API &amp; Threat-Feed Reference</h1>'
+           . '<p class="tp-muted">Zero-auth public threat lookups &amp; feeds, plus HMAC-SHA256 signed server-agent ingestion APIs.</p>'
+           . '<div class="tp-table-wrap tp-mb"><table class="tp-table"><thead><tr><th>Method &amp; Endpoint</th><th>Auth</th><th>Description</th></tr></thead><tbody>'
+           . '<tr><td class="tp-mono">GET /api/lookup?ip=&lt;IP&gt;</td><td>Public (60/min)</td><td>Cross-platform dossier, risk score &amp; timeline JSON</td></tr>'
+           . '<tr><td class="tp-mono">POST /api/bulk-lookup</td><td>Public (60/min)</td><td>Check up to 50 IPv4/IPv6 addresses in one JSON call</td></tr>'
+           . '<tr><td class="tp-mono">GET /api/stats</td><td>Public</td><td>Live counts, top countries &amp; Master Rules SHA-256</td></tr>'
+           . '<tr><td class="tp-mono">GET /metrics</td><td>Public</td><td>Prometheus exposition format metrics</td></tr>'
+           . '<tr><td class="tp-mono">GET /feeds/rules.txt</td><td>Public (ETag)</td><td>662+ curated Master exploit rules (checked daily)</td></tr>'
+           . '<tr><td class="tp-mono">GET /feeds/blocklist.{txt,json,csv}</td><td>Public (ETag)</td><td>Active confirmed blocklist (CSF / SIEM / JSON)</td></tr>'
+           . '<tr><td class="tp-mono">GET /feeds/{nginx-deny,apache-deny,nftables,ipset,mikrotik.rsc,pf,cloudflare-waf,cidr24}.txt</td><td>Public (ETag)</td><td>Ready-to-import firewall &amp; router rulesets</td></tr>'
+           . '<tr><td class="tp-mono">GET /feeds/stix2.json</td><td>Public</td><td>STIX 2.1 threat-intelligence indicator bundle</td></tr>'
+           . '<tr><td class="tp-mono">POST /api/v1/register</td><td>Open / Enrollment Key</td><td>Mint unique per-server token (<code>tgs_...</code>) + HMAC secret</td></tr>'
+           . '<tr><td class="tp-mono">POST /api/v1/events</td><td>Bearer + HMAC + LogProof</td><td>Submit verified LogWatcher blocks (multi-window throttled)</td></tr>'
+           . '<tr><td class="tp-mono">POST /api/v1/checkin</td><td>Bearer + HMAC</td><td>Midnight UTC fleet telemetry check-in</td></tr>'
+           . '</tbody></table></div>'
+           . '<pre class="tp-code">' . self::esc("# Single IP lookup:\ncurl -s \"$pubUrl/api/lookup?ip=185.220.101.44\" | jq .\n\n# Bulk lookup (up to 50 IPs):\ncurl -s -X POST \"$pubUrl/api/bulk-lookup\" -H \"Content-Type: application/json\" -d '{\"ips\":[\"185.220.101.44\",\"1.1.1.1\"]}'\n\n# Prometheus scrape:\ncurl -s \"$pubUrl/metrics\"") . '</pre>'
+           . '</div></div>';
+        return self::shell("API Reference — $siteName", 'feeds', $h, $siteName,
+            'REST API, STIX 2.1, Prometheus metrics, and firewall feed documentation for TrapGuard Firewall.',
+            ['pub_url' => $pubUrl, 'canonical' => $pubUrl . '/docs/api']
         );
     }
 
@@ -1147,6 +1181,16 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monos
 .tp-step h3 { margin: 0 0 6px; font-size: 16px; font-weight: 700; color: #0f172a; }
 .tp-step p { margin: 0; font-size: 13.5px; color: #475569; }
 .tp-table-wrap { content-visibility: auto; contain-intrinsic-size: 0 500px; }
+.tp-theme-btn { background: rgba(255,255,255,.08); color: #e2e8f0; border: 1px solid rgba(148,163,184,.28); border-radius: 8px; width: 34px; height: 34px; font-size: 15px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.tp-theme-btn:hover { background: rgba(255,255,255,.16); color: #ffffff; }
+body.tp-dark { background: #020617; color: #e2e8f0; }
+body.tp-dark .tp-card, body.tp-dark .tp-step, body.tp-dark .tp-dossier-card, body.tp-dark .tp-dossier-clean, body.tp-dark .tp-tabs, body.tp-dark .tp-footer, body.tp-dark .tp-eco-bar { background: #0f172a; border-color: #1e293b; color: #e2e8f0; }
+body.tp-dark .tp-card h2, body.tp-dark .tp-step h3, body.tp-dark .tp-dossier-ip, body.tp-dark .tp-ip-link, body.tp-dark .tp-meta-tile strong, body.tp-dark .tp-bar-head { color: #f8fafc; }
+body.tp-dark .tp-table th, body.tp-dark .tp-meta-tile, body.tp-dark .tp-event, body.tp-dark .tp-score-box, body.tp-dark .tp-eco-pill, body.tp-dark .tp-day-row, body.tp-dark .tp-chip, body.tp-dark .tp-plat-chip, body.tp-dark code { background: #1e293b; border-color: #334155; color: #e2e8f0; }
+body.tp-dark .tp-table td { border-color: #1e293b; }
+body.tp-dark .tp-table tbody tr:hover { background: #1e293b; }
+body.tp-dark .tp-input, body.tp-dark .tp-select, body.tp-dark .tp-btn-outline { background: #020617; border-color: #334155; color: #f8fafc; }
+body.tp-dark .tp-muted, body.tp-dark .tp-sub, body.tp-dark .tp-dim, body.tp-dark .tp-step p { color: #94a3b8; }
 </style>
 CSS;
     }

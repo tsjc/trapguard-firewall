@@ -103,7 +103,7 @@ done
 [[ "$(id -u)" -eq 0 ]] || { echo "ERROR: install.sh must be run as root." >&2; exit 1; }
 case "$EDITION" in auto|cpanel|directadmin|standalone) ;; *) echo "ERROR: bad --edition '$EDITION'" >&2; exit 1 ;; esac
 if [[ -n "$FORCE_DRIVER" ]]; then
-    case "$FORCE_DRIVER" in auto|csf|imunify360|fail2ban|nftables|iptables|noop) ;; *) echo "ERROR: bad --driver '$FORCE_DRIVER'" >&2; exit 1 ;; esac
+    case "$FORCE_DRIVER" in auto|csf|imunify360|fail2ban|nftables|ufw|firewalld|iptables|noop) ;; *) echo "ERROR: bad --driver '$FORCE_DRIVER'" >&2; exit 1 ;; esac
 fi
 
 banner() { echo ""; echo "==> $*"; }

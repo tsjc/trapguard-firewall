@@ -43,8 +43,12 @@ sub new {
         blocked_count   => 0,
         protected_skips => 0,
         rate_limited    => 0,
+        cooldown_skips  => 0,
+        subnet_bursts   => 0,
         _hits           => {},
         _burst          => {},
+        _subnet_burst   => {},
+        _domain_counts  => {},
         _ban_times      => [],
         _cb_active      => 0,
         _cb_last_warn   => 0,
@@ -259,7 +263,30 @@ sub process_line {
         return undef;
     }
 
+    $now //= CORE::time();
+
+    # O(1) Already-In-Cooldown Fast-Path: if this IP was just banned & is in
+    # cooldown, skip all regex/rule/burst work in <1us to stay impervious to floods!
+    if ($self->{fw} && $self->{fw}->in_cooldown($entry->{ip}, $now)) {
+        $self->{cooldown_skips}++;
+        return { ok => 1, status => 'cooldown', ip => $entry->{ip}, message => 'Fast-path skipped (already in cooldown)' };
+    }
+
     my ($norm_path_pre, $basename_pre) = TrapGuard::RuleEngine::normalize_url_path($entry->{target});
+
+    # 0. HTTP Method Anomaly Detection (unsolicited TRACE / TRACK / CONNECT proxy abuse)
+    if (TrapGuard::Config::to_bool($self->{config}{method_anomaly_enabled})
+        && ($entry->{method} // '') =~ /\A(?:TRACE|TRACK|CONNECT)\z/)
+    {
+        $self->{matched_lines}++;
+        return $self->_dispatch_block(
+            $entry,
+            { rule => 'method-anomaly:' . $entry->{method}, type => 'method_anomaly', path => $norm_path_pre },
+            bypass_threshold => 1,
+            raw_line         => $line,
+            source_path      => $source_path,
+        );
+    }
 
     # 1. DECOY LOGIN HONEYPOT: any request touching the hidden decoy marker
     #    endpoint is a bot interacting with a login page no genuine visitor
@@ -305,6 +332,28 @@ sub process_line {
                     type => 'burst_scan',
                     path => $norm_path,
                 };
+            }
+            elsif (TrapGuard::Config::to_bool($self->{config}{subnet_burst_enabled})
+                   && $entry->{ip} =~ /\A(\d+\.\d+\.\d+)\.\d+\z/)
+            {
+                my $sub_key = "$1.0/24";
+                my $swin    = int($self->{config}{subnet_burst_window_sec} || 60);
+                my $sthresh = int($self->{config}{subnet_burst_threshold}  || 6);
+                my $sb = $self->{_subnet_burst}{$sub_key} ||= { ips => {}, last_ts => $now };
+                $sb->{last_ts} = $now;
+                $sb->{ips}{$entry->{ip}} = $now;
+                my $scut = $now - $swin;
+                for my $k (keys %{$sb->{ips}}) { delete $sb->{ips}{$k} if $sb->{ips}{$k} < $scut; }
+                if (scalar(keys %{$sb->{ips}}) >= $sthresh) {
+                    my $cnt = scalar(keys %{$sb->{ips}});
+                    $self->{subnet_bursts}++;
+                    $is_burst = 1;
+                    $match = {
+                        rule => "burst-scan:subnet-${cnt}-ips/${swin}s",
+                        type => 'subnet_burst',
+                        path => $norm_path,
+                    };
+                }
             }
         }
         return undef unless $match;
@@ -406,6 +455,9 @@ sub _dispatch_block {
         if ($res->{status} eq 'blocked') {
             $self->{blocked_count}++;
             push @{$self->{_ban_times}}, $now;
+            if (defined $entry->{domain} && $entry->{domain} ne '') {
+                $self->{_domain_counts}{$entry->{domain}}++;
+            }
             if (TrapGuard::Config::to_bool($self->{config}{webhook_on_critical})
                 && ($match->{rule} =~ /honeypot|^query:|eval-stdin|_ignition/i))
             {
@@ -567,10 +619,24 @@ sub write_status {
     return unless defined $status_file && $status_file ne '';
 
     my $cfg = $self->{config} || {};
+    my $rss_mib = 0;
+    if (-r '/proc/self/statm' && open(my $mfh, '<', '/proc/self/statm')) {
+        my $ml = <$mfh>;
+        close $mfh;
+        if (defined $ml && $ml =~ /\A\d+\s+(\d+)/) {
+            $rss_mib = sprintf('%.1f', ($1 * 4096) / 1048576) + 0;
+        }
+    }
+    my %dc = %{$self->{_domain_counts} || {}};
+    my @top_doms = map { { domain => $_, blocks => $dc{$_} } }
+                   (sort { $dc{$b} <=> $dc{$a} } keys %dc)[0 .. (keys(%dc) > 10 ? 9 : keys(%dc) - 1)];
+
     my $payload = {
         pid             => $$,
         started_at      => $self->{started_at},
+        uptime_sec      => int(CORE::time() - ($self->{started_at} || CORE::time())),
         last_heartbeat  => CORE::time(),
+        rss_mib         => $rss_mib,
         enabled         => TrapGuard::Config::to_bool($cfg->{enabled}) ? JSON::PP::true : JSON::PP::false,
         dry_run         => TrapGuard::Config::to_bool($cfg->{dry_run}) ? JSON::PP::true : JSON::PP::false,
         ban_mode        => $cfg->{ban_mode} || 'permanent',
@@ -582,7 +648,10 @@ sub write_status {
         matched_lines          => $self->{matched_lines},
         blocked_count          => $self->{blocked_count},
         protected_skips        => $self->{protected_skips},
+        cooldown_skips         => $self->{cooldown_skips} || 0,
+        subnet_bursts          => $self->{subnet_bursts}  || 0,
         rate_limited           => $self->{rate_limited},
+        top_domains            => \@top_doms,
         circuit_breaker_active => $self->{_cb_active} ? JSON::PP::true : JSON::PP::false,
         ip_protections         => $self->{ip_guard} ? $self->{ip_guard}->summary() : {},
     };

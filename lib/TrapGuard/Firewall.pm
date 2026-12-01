@@ -30,6 +30,8 @@ my %BIN_SEARCH_PATHS = (
     fail2ban     => ['/usr/bin/fail2ban-client', '/usr/local/bin/fail2ban-client'],
     fail2ban_bin => ['/usr/bin/fail2ban-client', '/usr/local/bin/fail2ban-client'],
     nftables     => ['/usr/sbin/nft', '/sbin/nft', '/usr/bin/nft', '/bin/nft'],
+    ufw          => ['/usr/sbin/ufw', '/sbin/ufw', '/usr/bin/ufw'],
+    firewalld    => ['/usr/bin/firewall-cmd', '/usr/sbin/firewall-cmd'],
     iptables     => ['/usr/sbin/iptables', '/sbin/iptables', '/usr/bin/iptables', '/bin/iptables'],
     ip6tables    => ['/usr/sbin/ip6tables', '/sbin/ip6tables', '/usr/bin/ip6tables', '/bin/ip6tables'],
 );
@@ -41,6 +43,8 @@ my %FILE_FOR = (
     fail2ban     => 'fail2ban-client',
     fail2ban_bin => 'fail2ban-client',
     nftables     => 'nft',
+    ufw          => 'ufw',
+    firewalld    => 'firewall-cmd',
     iptables     => 'iptables',
     ip6tables    => 'ip6tables',
 );
@@ -69,6 +73,8 @@ sub available_drivers {
     push @found, 'imunify360' if find_binary('imunify360');
     push @found, 'fail2ban'   if find_binary('fail2ban_bin');
     push @found, 'nftables'   if find_binary('nftables');
+    push @found, 'ufw'        if find_binary('ufw');
+    push @found, 'firewalld'  if find_binary('firewalld');
     push @found, 'iptables'   if find_binary('iptables');
     return wantarray ? @found : [@found];
 }
@@ -264,6 +270,8 @@ sub new {
         f2b_jail            => $cfg->{f2b_jail} || 'trapguard',
         f2b_client          => find_binary('fail2ban_bin'),
         nft_bin             => find_binary('nftables'),
+        ufw_bin             => find_binary('ufw'),
+        firewalld_bin       => find_binary('firewalld'),
         iptables_bin        => find_binary('iptables'),
         ip6tables_bin       => find_binary('ip6tables'),
         ban_mode            => $cfg->{ban_mode} || 'permanent',
@@ -272,8 +280,13 @@ sub new {
         protect_cloudflare_ips => defined $opts{protect_cloudflare_ips}
             ? ($opts{protect_cloudflare_ips} ? 1 : 0)
             : TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips}),
+        protect_search_crawlers => defined $opts{protect_search_crawlers}
+            ? ($opts{protect_search_crawlers} ? 1 : 0)
+            : (defined $cfg->{protect_search_crawlers} ? TrapGuard::Config::to_bool($cfg->{protect_search_crawlers}) : 1),
         cloudflare_file        => $opts{cloudflare_file}
             || File::Spec->catfile(($opts{data_dir} || TrapGuard::Config::default_paths()->{data_dir}), 'cloudflare_ips.conf'),
+        crawler_file           => $opts{crawler_file}
+            || File::Spec->catfile(($opts{data_dir} || TrapGuard::Config::default_paths()->{data_dir}), 'crawler_ips.conf'),
         cooldown_sec           => defined $cfg->{cooldown_sec} ? $cfg->{cooldown_sec} : 3600,
         history_file        => $opts{history_file} || TrapGuard::Config::default_paths()->{history_file},
         iptables_state_file => File::Spec->catfile(
@@ -298,8 +311,10 @@ sub is_available {
     return 1 if $d eq 'csf' && (find_binary('csf') || (-x $self->{csf_bin}));
     return 1 if $d eq 'imunify360' && defined $self->{imunify_bin};
     return 1 if $d eq 'fail2ban' && defined $self->{f2b_client};
-    return 1 if $d eq 'nftables' && defined $self->{nft_bin};
-    return 1 if $d eq 'iptables' && defined $self->{iptables_bin};
+    return 1 if $d eq 'nftables'  && defined $self->{nft_bin};
+    return 1 if $d eq 'ufw'       && defined $self->{ufw_bin};
+    return 1 if $d eq 'firewalld' && defined $self->{firewalld_bin};
+    return 1 if $d eq 'iptables'  && defined $self->{iptables_bin};
     return 0;
 }
 
@@ -361,8 +376,8 @@ sub ban_ip {
         return { ok => 0, status => 'invalid_ip', message => 'Invalid IP address' };
     }
 
-    # Defense-in-depth safety net: never pass a Cloudflare edge IP to any
-    # firewall backend when protect_cloudflare_ips is enabled.
+    # Defense-in-depth safety net: never pass a Cloudflare edge or verified
+    # Googlebot / Bingbot / Applebot crawler IP to any firewall backend!
     if ($self->{protect_cloudflare_ips} && TrapGuard::IP::is_cloudflare_ip($ip, $self->{cloudflare_file})) {
         $self->{logger}->('warn', "[$self->{driver}] Refused to ban Cloudflare edge IP $ip");
         return {
@@ -371,6 +386,16 @@ sub ban_ip {
             reason  => 'cloudflare',
             ip      => $ip,
             message => 'Refused: Cloudflare edge IP is protected',
+        };
+    }
+    if ($self->{protect_search_crawlers} && TrapGuard::IP::is_search_crawler_ip($ip, $self->{crawler_file})) {
+        $self->{logger}->('warn', "[$self->{driver}] Refused to ban verified search crawler IP $ip");
+        return {
+            ok      => 1,
+            status  => 'protected',
+            reason  => 'search_crawler',
+            ip      => $ip,
+            message => 'Refused: verified Googlebot/Bingbot/Applebot IP is protected',
         };
     }
 
@@ -414,6 +439,14 @@ sub ban_ip {
     }
     elsif ($self->{driver} eq 'nftables') {
         ($ok, $res_status, $action, $msg) = $self->_ban_nftables($ip, $ban_mode);
+        $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
+    }
+    elsif ($self->{driver} eq 'ufw') {
+        ($ok, $res_status, $action, $msg) = $self->_ban_ufw($ip, $comment);
+        $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
+    }
+    elsif ($self->{driver} eq 'firewalld') {
+        ($ok, $res_status, $action, $msg) = $self->_ban_firewalld($ip, $ban_mode);
         $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
     }
     elsif ($self->{driver} eq 'iptables') {
@@ -490,6 +523,18 @@ sub unban_ip {
     elsif ($self->{driver} eq 'nftables') {
         my $set = ($ip =~ /:/) ? 'blocked_v6' : 'blocked_v4';
         my ($rc, $out) = $self->_run_tool($self->{nft_bin}, 'delete', 'element', 'inet', 'trapguard', $set, "{ $ip }");
+        $any_ok = 1 if $rc == 0;
+        push @outputs, $out;
+    }
+    elsif ($self->{driver} eq 'ufw') {
+        my ($rc, $out) = $self->_run_tool($self->{ufw_bin}, 'delete', 'deny', 'from', $ip, 'to', 'any');
+        $any_ok = 1 if $rc == 0;
+        push @outputs, $out;
+    }
+    elsif ($self->{driver} eq 'firewalld') {
+        my $fam = ($ip =~ /:/) ? 'ipv6' : 'ipv4';
+        my $rule = "rule family=\"$fam\" source address=\"$ip\" drop";
+        my ($rc, $out) = $self->_run_tool($self->{firewalld_bin}, "--remove-rich-rule=$rule");
         $any_ok = 1 if $rc == 0;
         push @outputs, $out;
     }
@@ -731,6 +776,30 @@ sub _ban_nftables {
     return (1, 'blocked', $ban_mode, $out || "added $ip to nftables inet trapguard $set ($ban_mode)") if $rc == 0;
     return (1, 'already_blocked', $ban_mode, $out) if $out =~ /exists/i;
     return (0, 'csf_error', 'error', $out || "nft exited $rc");
+}
+
+sub _ban_ufw {
+    my ($self, $ip, $comment) = @_;
+    return (0, 'csf_error', 'error', 'ufw binary not found') unless defined $self->{ufw_bin};
+    my ($rc, $out) = $self->_run_tool($self->{ufw_bin}, 'insert', '1', 'deny', 'from', $ip, 'to', 'any', 'comment', $comment);
+    $out =~ s/\s+\z//;
+    return (1, 'blocked', $self->{ban_mode}, $out || "added $ip to ufw deny") if $rc == 0;
+    return (1, 'already_blocked', $self->{ban_mode}, $out) if $out =~ /existing|skipping/i;
+    return (0, 'csf_error', 'error', $out || "ufw exited $rc");
+}
+
+sub _ban_firewalld {
+    my ($self, $ip, $ban_mode) = @_;
+    return (0, 'csf_error', 'error', 'firewall-cmd binary not found') unless defined $self->{firewalld_bin};
+    my $fam  = ($ip =~ /:/) ? 'ipv6' : 'ipv4';
+    my $rule = "rule family=\"$fam\" source address=\"$ip\" drop";
+    my @args = ("--add-rich-rule=$rule");
+    push @args, '--timeout=' . int($self->{temp_ban_ttl}) . 's' if $ban_mode eq 'temporary';
+    my ($rc, $out) = $self->_run_tool($self->{firewalld_bin}, @args);
+    $out =~ s/\s+\z//;
+    return (1, 'blocked', $ban_mode, $out || "added $ip to firewalld ($ban_mode)") if $rc == 0;
+    return (1, 'already_blocked', $ban_mode, $out) if $out =~ /ALREADY_ENABLED/i;
+    return (0, 'csf_error', 'error', $out || "firewall-cmd exited $rc");
 }
 
 sub _ban_iptables {

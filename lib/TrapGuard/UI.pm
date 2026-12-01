@@ -1625,6 +1625,8 @@ sub _render_settings_tab {
         ['imunify360', 'Imunify360 — Firewall Drop List (imunify360-agent)'],
         ['fail2ban',   'fail2ban — programmatic jail (fail2ban-client)'],
         ['nftables',   'nftables — O(1) kernel hash set (inet trapguard)'],
+        ['ufw',        'UFW — Uncomplicated Firewall (Ubuntu/Debian)'],
+        ['firewalld',  'firewalld — Rich Rule Drops (RHEL/Alma/Rocky)'],
         ['iptables',   'iptables / ip6tables — direct INPUT DROP'],
         ['noop',       'None (noop — detection &amp; logging only)'],
     ) {

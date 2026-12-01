@@ -209,11 +209,79 @@ if ($path === '/feeds/cloudflare-waf.txt') {
 
 if ($path === '/feeds/cidr24.txt') {
     $cidrs = $store->exportHostileCidrs(3);
-    header('Content-Type: text/plain; charset=utf-8');
-    header('Access-Control-Allow-Origin: *');
-    header('Cache-Control: public, max-age=120');
-    echo "# $siteName — Hostile /24 Subnets (>= 3 active blocked IPs: " . count($cidrs) . " CIDRs)\n";
-    if ($cidrs) echo implode("\n", $cidrs) . "\n";
+    $out = "# $siteName — Hostile /24 Subnets (>= 3 active blocked IPs: " . count($cidrs) . " CIDRs)\n"
+         . ($cidrs ? implode("\n", $cidrs) . "\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 120, true);
+}
+
+if ($path === '/feeds/mikrotik.rsc') {
+    $ips = array_values(array_filter($store->exportActiveIps(), fn($ip) => !str_contains($ip, ':')));
+    $out = "# $siteName — MikroTik RouterOS Firewall Address-List (" . count($ips) . " IPv4s)\n"
+         . "/ip firewall address-list remove [find list=trapguard]\n"
+         . "/ip firewall address-list\n";
+    foreach ($ips as $ip) $out .= "add list=trapguard address=$ip comment=\"TrapGuard\"\n";
+    sendCachedBody('text/plain; charset=utf-8', $out, 120, true);
+}
+
+if ($path === '/feeds/pf.txt') {
+    $ips = $store->exportActiveIps();
+    $out = "# $siteName — BSD pf / pfSense / OPNsense Table Alias (" . count($ips) . " IPs)\n"
+         . ($ips ? implode("\n", $ips) . "\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 120, true);
+}
+
+if ($path === '/feeds/stix2.json') {
+    $raw = $store->queryBlacklist(['status' => 'blocked', 'limit' => 500]);
+    $objs = [];
+    foreach ($raw as $r) {
+        $p = Store::publicIpRecord($r, false);
+        $is6 = str_contains($p['ip'], ':');
+        $pat = $is6 ? "[ipv6-addr:value = '{$p['ip']}']" : "[ipv4-addr:value = '{$p['ip']}']";
+        $idHash = substr(hash('sha256', 'trapguard-stix:' . $p['ip']), 0, 32);
+        $uuid = sprintf('%s-%s-4%s-a%s-%s', substr($idHash,0,8), substr($idHash,8,4), substr($idHash,13,3), substr($idHash,17,3), substr($idHash,20,12));
+        $objs[] = [
+            'type'            => 'indicator',
+            'spec_version'    => '2.1',
+            'id'              => 'indicator--' . $uuid,
+            'created'         => $p['first_seen'] ?: gmdate('Y-m-d\TH:i:s\Z'),
+            'modified'        => $p['last_seen']  ?: gmdate('Y-m-d\TH:i:s\Z'),
+            'name'            => "TrapGuard Hostile IP {$p['ip']}",
+            'description'     => 'Blocked for ' . implode(', ', $p['categories']) . " (rule: {$p['last_reason']})",
+            'indicator_types' => ['malicious-activity'],
+            'pattern'         => $pat,
+            'pattern_type'    => 'stix',
+            'valid_from'      => $p['first_seen'] ?: gmdate('Y-m-d\TH:i:s\Z'),
+            'confidence'      => (int)$p['risk_score'],
+        ];
+    }
+    sendJson(200, [
+        'type'    => 'bundle',
+        'id'      => 'bundle--' . substr(hash('sha256', $siteName), 0, 8) . '-4000-a000-000000000001',
+        'objects' => $objs,
+    ], true);
+}
+
+if ($path === '/metrics') {
+    $stats = $store->computeStats();
+    [, $rmeta] = $store->getMasterRules();
+    $out = "# HELP trapguard_master_active_blacklisted Active confirmed hostile IPs\n"
+         . "# TYPE trapguard_master_active_blacklisted gauge\n"
+         . "trapguard_master_active_blacklisted " . (int)$stats['active_blacklisted'] . "\n"
+         . "# TYPE trapguard_master_pending_ips gauge\n"
+         . "trapguard_master_pending_ips " . (int)($stats['pending_ips'] ?? 0) . "\n"
+         . "# TYPE trapguard_master_today_blocks gauge\n"
+         . "trapguard_master_today_blocks " . (int)$stats['today_blocks'] . "\n"
+         . "# TYPE trapguard_master_total_hits counter\n"
+         . "trapguard_master_total_hits " . (int)$stats['total_hits'] . "\n"
+         . "# TYPE trapguard_master_rules_count gauge\n"
+         . "trapguard_master_rules_count " . (int)($rmeta['rule_count'] ?? 0) . "\n"
+         . "# TYPE trapguard_master_connected_nodes gauge\n"
+         . "trapguard_master_connected_nodes " . (int)$stats['connected_nodes'] . "\n"
+         . "# TYPE trapguard_master_blocked_submitters gauge\n"
+         . "trapguard_master_blocked_submitters " . (int)($stats['blocked_submitters'] ?? 0) . "\n";
+    header('Content-Type: text/plain; version=0.0.4; charset=utf-8');
+    header('Cache-Control: public, max-age=30');
+    echo $out;
     exit;
 }
 
@@ -301,6 +369,7 @@ if ($path === '/api/stats') {
         'connected_nodes'    => $stats['connected_nodes'],
         'master_rules_count' => (int)($rmeta['rule_count'] ?? 0),
         'master_rules_sha256'=> (string)($rmeta['sha256'] ?? ''),
+        'top_countries'      => array_slice($store->countryBreakdown(), 0, 10),
         'utc_time'           => gmdate('Y-m-d\TH:i:s\Z'),
     ], true);
 }
@@ -659,6 +728,11 @@ if ($path === '/privacy') {
 
 if ($path === '/support') {
     echo PortalViews::renderSupportPage($pubUrl, $siteName);
+    exit;
+}
+
+if ($path === '/docs/api') {
+    echo PortalViews::renderApiDocsPage($pubUrl, $siteName);
     exit;
 }
 

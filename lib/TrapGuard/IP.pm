@@ -64,10 +64,11 @@ my @BINGBOT_CIDRS = (
     '207.46.13.0/24',
 );
 
-# Core public DNS resolvers + official Googlebot & Bingbot ranges
+# Core public DNS resolvers + official Googlebot, Bingbot & Applebot ranges
 my @SEARCH_CRAWLER_AND_DNS_CIDRS = (
     @GOOGLEBOT_CIDRS,
     @BINGBOT_CIDRS,
+    '17.0.0.0/8',           # Official Applebot / Apple Search & Link Previews
     '1.1.1.1/32',           # Cloudflare DNS
     '1.0.0.1/32',
     '8.8.8.8/32',           # Google Public DNS
@@ -82,7 +83,30 @@ my @SEARCH_CRAWLER_AND_DNS_CIDRS = (
 
 sub builtin_googlebot_cidrs { return [@GOOGLEBOT_CIDRS]; }
 sub builtin_bingbot_cidrs   { return [@BINGBOT_CIDRS]; }
-sub builtin_crawler_cidrs   { return [@GOOGLEBOT_CIDRS, @BINGBOT_CIDRS]; }
+sub builtin_crawler_cidrs   { return [@GOOGLEBOT_CIDRS, @BINGBOT_CIDRS, '17.0.0.0/8']; }
+
+my @_COMPILED_BUILTIN_CRAWLERS;
+
+sub is_search_crawler_ip {
+    my ($ip, $cache_file) = @_;
+    my ($family, $packed) = pack_ip($ip);
+    return 0 unless defined $family;
+
+    if (!@_COMPILED_BUILTIN_CRAWLERS) {
+        @_COMPILED_BUILTIN_CRAWLERS = grep { defined } map { parse_cidr($_) } (@GOOGLEBOT_CIDRS, @BINGBOT_CIDRS, '17.0.0.0/8');
+    }
+    for my $cidr (@_COMPILED_BUILTIN_CRAWLERS) {
+        next if $cidr->{family} != $family;
+        return 1 if ($packed & $cidr->{mask}) eq $cidr->{network};
+    }
+    if (defined $cache_file && $cache_file ne '' && -f $cache_file) {
+        for my $cidr (_parse_list_file($cache_file, 0, {})) {
+            next if $cidr->{family} != $family;
+            return 1 if ($packed & $cidr->{mask}) eq $cidr->{network};
+        }
+    }
+    return 0;
+}
 
 # Cloudflare official published IP ranges (https://www.cloudflare.com/ips/)
 # Verified against https://www.cloudflare.com/ips-v4 and /ips-v6.

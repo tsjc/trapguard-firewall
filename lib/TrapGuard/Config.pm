@@ -86,6 +86,10 @@ sub defaults {
         burst_scan_threshold   => 30,
         burst_scan_window_sec  => 30,
         burst_scan_status_codes => [400, 403, 404, 405],
+        subnet_burst_enabled   => JSON::PP::true,
+        subnet_burst_threshold => 6,
+        subnet_burst_window_sec=> 60,
+        method_anomaly_enabled => JSON::PP::true,
         honeypot_enabled        => JSON::PP::true,
         honeypot_marker         => '',
         ignore_status_codes     => [],
@@ -187,8 +191,8 @@ sub validate_config {
     }
 
     my $driver = defined $cfg->{driver} ? $cfg->{driver} : 'auto';
-    if ($driver !~ /\A(?:auto|csf|imunify360|fail2ban|nftables|iptables|noop)\z/) {
-        push @errors, "driver must be one of: auto, csf, imunify360, fail2ban, nftables, iptables, noop";
+    if ($driver !~ /\A(?:auto|csf|imunify360|fail2ban|nftables|ufw|firewalld|iptables|noop)\z/) {
+        push @errors, "driver must be one of: auto, csf, imunify360, fail2ban, nftables, ufw, firewalld, iptables, noop";
     }
 
     if ($driver eq 'fail2ban' && (!defined $cfg->{f2b_jail} || $cfg->{f2b_jail} eq '')) {

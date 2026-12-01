@@ -789,6 +789,62 @@ if ($cmd eq 'lookup') {
     exit 0;
 }
 
+if ($cmd eq 'metrics') {
+    my $st    = TrapGuard::UI::daemon_status($paths);
+    my $stats = TrapGuard::CSF::compute_stats($paths->{history_file});
+    my $t     = $st->{telemetry} || {};
+    print "# HELP trapguard_daemon_up 1 if trapguardd daemon is running\n";
+    print "# TYPE trapguard_daemon_up gauge\n";
+    printf "trapguard_daemon_up %d\n", ($st->{running} ? 1 : 0);
+    print "# TYPE trapguard_watched_files gauge\n";
+    printf "trapguard_watched_files %d\n", int($t->{watched_files} || 0);
+    print "# TYPE trapguard_rule_count gauge\n";
+    printf "trapguard_rule_count %d\n", int($t->{rule_count} || 0);
+    print "# TYPE trapguard_processed_lines_total counter\n";
+    printf "trapguard_processed_lines_total %d\n", int($t->{processed_lines} || 0);
+    print "# TYPE trapguard_blocked_total counter\n";
+    printf "trapguard_blocked_total %d\n", int($stats->{total_blocked} || 0);
+    print "# TYPE trapguard_blocked_24h gauge\n";
+    printf "trapguard_blocked_24h %d\n", int($stats->{blocked_24h} || 0);
+    print "# TYPE trapguard_cooldown_skips_total counter\n";
+    printf "trapguard_cooldown_skips_total %d\n", int($t->{cooldown_skips} || 0);
+    print "# TYPE trapguard_circuit_breaker_active gauge\n";
+    printf "trapguard_circuit_breaker_active %d\n", ($t->{circuit_breaker_active} ? 1 : 0);
+    exit 0;
+}
+
+if ($cmd eq 'bundle') {
+    my $cfg   = TrapGuard::Config::load_config($paths->{config_file});
+    my %safe_cfg = %{$cfg};
+    # Redact every secret before printing diagnostic support bundle
+    for my $sk (qw(master_api_key master_signing_secret honeypot_marker webhook_url)) {
+        $safe_cfg{$sk} = ($safe_cfg{$sk} // '') ne '' ? '[REDACTED]' : '';
+    }
+    my $st    = TrapGuard::UI::daemon_status($paths);
+    my $stats = TrapGuard::CSF::compute_stats($paths->{history_file});
+    my $fw    = TrapGuard::Firewall::detect(jail => ($cfg->{f2b_jail} // 'trapguard'));
+    my $disc  = TrapGuard::LogDiscovery::discover_log_sources();
+    print JSON::PP->new->utf8->canonical->pretty->encode({
+        generated_at => POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
+        version      => $TrapGuard::Config::VERSION,
+        platform     => $disc->{platform},
+        daemon       => $st,
+        stats        => $stats,
+        firewall     => $fw,
+        config       => \%safe_cfg,
+    });
+    exit 0;
+}
+
+if ($cmd eq 'upgrade') {
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $url = ($cfg->{master_url} || 'https://trapguardfirewall.com');
+    $url =~ s{/+\z}{};
+    print "Upgrading TrapGuard from $url/install.sh (preserving config, unique token, and local rules)...\n";
+    exec('bash', '-c', "curl -fsSL '$url/install.sh' | bash");
+    die "Failed to exec bash for upgrade: $!\n";
+}
+
 if ($cmd eq 'reload') {
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "$rmsg\n";
@@ -825,6 +881,9 @@ Usage:
                                                     Export local blocked IPs in firewall/SIEM format
   trapguard-ctl audit-rules                         Audit rules for duplicates & benign URL false positives
   trapguard-ctl benchmark [--lines N]               Benchmark local LogParser + RuleEngine throughput
+  trapguard-ctl metrics                             Export Prometheus telemetry metrics
+  trapguard-ctl bundle                              Generate redacted JSON diagnostic support bundle
+  trapguard-ctl upgrade                             Safely upgrade TrapGuard from trapguardfirewall.com
   trapguard-ctl reload                              Reload running trapguardd daemon (SIGHUP)
 HELP
 exit($cmd eq 'help' || $cmd eq '-h' || $cmd eq '--help' ? 0 : 1);

@@ -123,8 +123,12 @@ sub discover_log_sources {
     $add_dir->('/www/wwwlogs',               'aaPanel / BT Panel logs');
 
     # 4. CyberPanel / RunCloud / CloudPanel per-site home logs
-    $add_glob_dir->('/home/*/logs/nginx',   'CloudPanel / RunCloud NGINX logs');
-    $add_glob_dir->('/home/*/logs/apache2', 'RunCloud Apache logs');
+    #    Only glob /home/* when one of those panels is actually installed (avoids
+    #    triggering autofs/NFS hangs on /home on macOS or enterprise Linux hosts!)
+    if (-d $p->('/home/clp') || -d $p->('/RunCloud') || -d $p->('/etc/runcloud')) {
+        $add_glob_dir->('/home/*/logs/nginx',   'CloudPanel / RunCloud NGINX logs');
+        $add_glob_dir->('/home/*/logs/apache2', 'RunCloud Apache logs');
+    }
     if (-d $p->('/usr/local/CyberCP')) {
         $add_glob_dir->('/home/*/logs', 'CyberPanel per-site logs');
     }
