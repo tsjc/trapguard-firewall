@@ -241,10 +241,20 @@ ok(TrapGuard::IP::is_search_crawler_ip('34.162.86.102'),      'Anthropic / Claud
 ok(TrapGuard::IP::is_search_crawler_ip('66.249.88.25'),       'Google / Gemini special-crawler IPv4 protected');
 ok(TrapGuard::IP::is_search_crawler_ip('2001:4860:4801:2010::5'), 'Google / Gemini IPv6 protected');
 ok(TrapGuard::IP::is_search_crawler_ip('18.97.9.98'),         'PerplexityBot IPv4 protected');
+ok(TrapGuard::IP::is_search_crawler_ip('20.240.160.161'),     'Mistral AI official IP protected');
+ok(TrapGuard::IP::is_search_crawler_ip('5.102.173.71'),       'MojeekBot official IP protected');
+ok(TrapGuard::IP::is_search_crawler_ip('68.67.112.10'),       'You.com AI (YouBot) official IP protected');
+ok(TrapGuard::IP::is_search_crawler_ip('77.75.77.50'),        'SeznamBot official IP protected');
+ok(TrapGuard::IP::is_search_crawler_ip('194.187.168.50'),     'Qwantbot official IP protected');
+ok(TrapGuard::IP::is_search_crawler_ip('180.76.15.20'),       'Baiduspider official IP protected');
+ok(TrapGuard::IP::is_search_crawler_ip('125.209.235.10'),     'Naver Yeti official IP protected');
+ok(TrapGuard::IP::is_search_crawler_ip('207.241.224.50'),     'Internet Archive (ia_archiver) IP protected');
+ok(TrapGuard::IP::is_search_crawler_ip('157.240.1.35'),       'Meta AI / Facebook official IP protected');
 is(scalar(@{ TrapGuard::IP::builtin_yandexbot_cidrs() }), 16, '16 official YandexBot CIDRs built-in');
 is(scalar(@{ TrapGuard::IP::builtin_claude_cidrs() }),    14, '14 official Anthropic/Claude CIDRs built-in');
 is(scalar(@{ TrapGuard::IP::builtin_openai_cidrs() }),    42, '42 official OpenAI/ChatGPT CIDRs built-in');
 is(scalar(@{ TrapGuard::IP::builtin_gemini_cidrs() }),   120, '120 official Google/Gemini CIDRs built-in');
+is(scalar(@{ TrapGuard::IP::builtin_mistral_cidrs() }),    4, '4 official Mistral AI CIDRs built-in');
 
 my $real_yb = '77.88.5.100 - - [02/Dec/2026:12:05:00 +0000] "GET / HTTP/1.1" 200 120 "-" "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)"';
 ok(!defined $d->process_line($real_yb, 'shop.example.com'), 'real YandexBot IP is never flagged as spoofed');

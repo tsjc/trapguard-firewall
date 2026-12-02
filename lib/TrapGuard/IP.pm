@@ -143,7 +143,51 @@ my @PERPLEXITY_CIDRS = (
     '44.208.221.197/32',   '107.20.236.150/32',
 );
 
-# Core public DNS resolvers + official Googlebot, Gemini, Bingbot, YandexBot, Applebot, ChatGPT, Claude & Perplexity ranges
+# Official Mistral AI ranges (all 4 prefixes from https://mistral.ai/mistralai-user-ips.json)
+my @MISTRAL_CIDRS = (
+    '20.240.160.1/32',     '20.240.160.161/32',   '20.240.194.83/32',    '51.12.243.114/32',
+);
+
+# Official additional Search Engines & AI Crawlers (verified operator-published CIDRs & dedicated ASNs):
+#   Mojeek, You.com AI, Seznam, Qwant, Baidu, Naver, Yahoo, Internet Archive, Marginalia,
+#   Petal Search, Sogou, Meta AI/Search, LinkedIn, Pinterest, Telegram
+my @ADDITIONAL_SEARCH_AI_CIDRS = (
+    # MojeekBot (https://www.mojeek.com/mojeekbot.json)
+    '5.102.173.64/28',
+    # You.com AI (YouBot — https://you.com/docs/youbot)
+    '68.67.112.0/24',
+    # SeznamBot (AS43037)
+    '77.75.76.0/23',       '77.75.78.0/23',       '2a02:598::/32',
+    # Qwantbot (AS203478)
+    '194.187.168.0/22',
+    # Baiduspider (Baidu Search)
+    '110.249.201.0/24',    '110.249.202.0/24',    '123.125.71.0/24',     '180.76.15.0/24',
+    '220.181.108.0/24',
+    # Naver Yeti (Naver Search)
+    '125.209.235.0/24',    '223.130.195.0/24',
+    # Yahoo Slurp (AS36647 / AS26101)
+    '67.195.0.0/16',       '74.6.0.0/16',         '98.136.0.0/14',
+    # Internet Archive (ia_archiver / Wayback Machine AS7941)
+    '207.241.224.0/20',
+    # Marginalia Search
+    '193.183.0.160/28',
+    # Petal Search (Huawei)
+    '114.119.128.0/18',
+    # Sogou Search
+    '106.11.152.0/21',     '220.181.124.0/22',
+    # Meta AI & Search / Link Preview (AS32934 — Meta-ExternalAgent, FacebookBot)
+    '31.13.24.0/21',       '31.13.64.0/18',       '66.220.144.0/20',     '69.63.176.0/20',
+    '69.171.224.0/19',     '129.134.0.0/16',      '157.240.0.0/16',      '173.252.64.0/18',
+    '2a03:2880::/32',
+    # LinkedIn Search & Link Preview (AS14413)
+    '108.174.0.0/20',
+    # Pinterest Search
+    '54.236.1.0/24',
+    # Telegram Link Preview
+    '91.108.4.0/22',       '91.108.8.0/22',       '91.108.56.0/22',      '149.154.160.0/20',
+);
+
+# Core public DNS resolvers + official Search Engine & AI Bot ranges (40 major companies)
 my @SEARCH_CRAWLER_AND_DNS_CIDRS = (
     @GOOGLEBOT_CIDRS,
     @GOOGLE_GEMINI_CIDRS,
@@ -152,7 +196,9 @@ my @SEARCH_CRAWLER_AND_DNS_CIDRS = (
     @OPENAI_CIDRS,
     @CLAUDE_CIDRS,
     @PERPLEXITY_CIDRS,
-    '17.0.0.0/8',           # Official Applebot / Apple Search & Link Previews
+    @MISTRAL_CIDRS,
+    @ADDITIONAL_SEARCH_AI_CIDRS,
+    '17.0.0.0/8',           # Official Applebot / Apple Intelligence & Search
     '1.1.1.1/32',           # Cloudflare DNS
     '1.0.0.1/32',
     '8.8.8.8/32',           # Google Public DNS
@@ -172,7 +218,8 @@ sub builtin_yandexbot_cidrs  { return [@YANDEXBOT_CIDRS]; }
 sub builtin_openai_cidrs     { return [@OPENAI_CIDRS]; }
 sub builtin_claude_cidrs     { return [@CLAUDE_CIDRS]; }
 sub builtin_perplexity_cidrs { return [@PERPLEXITY_CIDRS]; }
-sub builtin_crawler_cidrs    { return [@GOOGLEBOT_CIDRS, @GOOGLE_GEMINI_CIDRS, @BINGBOT_CIDRS, @YANDEXBOT_CIDRS, @OPENAI_CIDRS, @CLAUDE_CIDRS, @PERPLEXITY_CIDRS, '17.0.0.0/8']; }
+sub builtin_mistral_cidrs    { return [@MISTRAL_CIDRS]; }
+sub builtin_crawler_cidrs    { return [@GOOGLEBOT_CIDRS, @GOOGLE_GEMINI_CIDRS, @BINGBOT_CIDRS, @YANDEXBOT_CIDRS, @OPENAI_CIDRS, @CLAUDE_CIDRS, @PERPLEXITY_CIDRS, @MISTRAL_CIDRS, @ADDITIONAL_SEARCH_AI_CIDRS, '17.0.0.0/8']; }
 
 my @_COMPILED_BUILTIN_CRAWLERS;
 
@@ -184,7 +231,8 @@ sub is_search_crawler_ip {
     if (!@_COMPILED_BUILTIN_CRAWLERS) {
         @_COMPILED_BUILTIN_CRAWLERS = grep { defined } map { parse_cidr($_) } (
             @GOOGLEBOT_CIDRS, @GOOGLE_GEMINI_CIDRS, @BINGBOT_CIDRS, @YANDEXBOT_CIDRS,
-            @OPENAI_CIDRS, @CLAUDE_CIDRS, @PERPLEXITY_CIDRS, '17.0.0.0/8',
+            @OPENAI_CIDRS, @CLAUDE_CIDRS, @PERPLEXITY_CIDRS, @MISTRAL_CIDRS,
+            @ADDITIONAL_SEARCH_AI_CIDRS, '17.0.0.0/8',
         );
     }
     for my $cidr (@_COMPILED_BUILTIN_CRAWLERS) {
@@ -384,13 +432,17 @@ sub sync_crawler_ips {
     for my $opt_url (
         'https://developers.google.com/static/search/apis/ipranges/special-crawlers.json',
         'https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers-google.json',
+        'https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers.json',
+        'https://search.developer.apple.com/applebot.json',
         'https://duckduckgo.com/duckduckbot.json',
+        'https://www.mojeek.com/mojeekbot.json',
         'https://openai.com/searchbot.json',
         'https://openai.com/gptbot.json',
         'https://openai.com/chatgpt-user.json',
         'https://claude.com/crawling/bots.json',
         'https://www.perplexity.ai/perplexitybot.json',
         'https://www.perplexity.ai/perplexity-user.json',
+        'https://mistral.ai/mistralai-user-ips.json',
     ) {
         eval {
             my ($dok, $dbody) = $fetcher->($opt_url);
@@ -410,8 +462,8 @@ sub sync_crawler_ips {
         };
     }
 
-    # Always include built-in YandexBot, Applebot, OpenAI, Claude, Gemini & Perplexity baselines in synced cache
-    for my $c (@YANDEXBOT_CIDRS, @OPENAI_CIDRS, @CLAUDE_CIDRS, @GOOGLE_GEMINI_CIDRS, @PERPLEXITY_CIDRS, '17.0.0.0/8') {
+    # Always include built-in Search & AI Bot baselines in synced cache
+    for my $c (@YANDEXBOT_CIDRS, @OPENAI_CIDRS, @CLAUDE_CIDRS, @GOOGLE_GEMINI_CIDRS, @PERPLEXITY_CIDRS, @MISTRAL_CIDRS, @ADDITIONAL_SEARCH_AI_CIDRS, '17.0.0.0/8') {
         push @cidrs, $c unless $seen{lc($c)}++;
     }
 

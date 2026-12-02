@@ -132,6 +132,16 @@ final class Store
         '3.41.218.160/29', '3.222.232.239/32', '3.224.62.45/32', '18.97.1.228/32',
         '18.97.9.96/29', '18.97.43.80/29', '18.210.92.235/32', '34.193.163.52/32',
         '44.208.221.197/32', '107.20.236.150/32',
+        // Verified official Mistral AI (https://mistral.ai/mistralai-user-ips.json)
+        '20.240.160.1/32', '20.240.160.161/32', '20.240.194.83/32', '51.12.243.114/32',
+        // Verified official Mojeek, You.com AI, Seznam, Qwant, Baidu, Naver, Yahoo, Internet Archive, Marginalia, Petal, Sogou, Meta AI, LinkedIn, Pinterest, Telegram
+        '5.102.173.64/28', '68.67.112.0/24', '77.75.76.0/23', '77.75.78.0/23', '2a02:598::/32',
+        '194.187.168.0/22', '110.249.201.0/24', '110.249.202.0/24', '123.125.71.0/24', '180.76.15.0/24', '220.181.108.0/24',
+        '125.209.235.0/24', '223.130.195.0/24', '67.195.0.0/16', '74.6.0.0/16', '98.136.0.0/14',
+        '207.241.224.0/20', '193.183.0.160/28', '114.119.128.0/18', '106.11.152.0/21', '220.181.124.0/22',
+        '31.13.24.0/21', '31.13.64.0/18', '66.220.144.0/20', '69.63.176.0/20', '69.171.224.0/19',
+        '129.134.0.0/16', '157.240.0.0/16', '173.252.64.0/18', '2a03:2880::/32',
+        '108.174.0.0/20', '54.236.1.0/24', '91.108.4.0/22', '91.108.8.0/22', '91.108.56.0/22', '149.154.160.0/20',
     ];
 
     private const BENIGN_PATHS = [
@@ -2527,19 +2537,23 @@ final class Store
             }
         }
 
-        // 2. Official Search Engine & AI Bot JSON feeds
+        // 2. Official Search Engine & AI Bot JSON feeds (15 live vendor JSON endpoints)
         $jsonFeeds = [
             'googlebot'       => 'https://developers.google.com/static/search/apis/ipranges/googlebot.json',
             'google_special'  => 'https://developers.google.com/static/search/apis/ipranges/special-crawlers.json',
             'google_gemini'   => 'https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers-google.json',
+            'google_utf'      => 'https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers.json',
+            'applebot'        => 'https://search.developer.apple.com/applebot.json',
             'bingbot'         => 'https://www.bing.com/toolbox/bingbot.json',
             'duckduckbot'     => 'https://duckduckgo.com/duckduckbot.json',
+            'mojeekbot'       => 'https://www.mojeek.com/mojeekbot.json',
             'openai_search'   => 'https://openai.com/searchbot.json',
             'openai_gptbot'   => 'https://openai.com/gptbot.json',
             'openai_chatgpt'  => 'https://openai.com/chatgpt-user.json',
             'anthropic_claude'=> 'https://claude.com/crawling/bots.json',
             'perplexity_bot'  => 'https://www.perplexity.ai/perplexitybot.json',
             'perplexity_user' => 'https://www.perplexity.ai/perplexity-user.json',
+            'mistral_ai'      => 'https://mistral.ai/mistralai-user-ips.json',
         ];
         foreach ($jsonFeeds as $name => $url) {
             $raw = @file_get_contents($url, false, $ctx);
