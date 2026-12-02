@@ -1152,9 +1152,9 @@ sub render_body {
             ignore_private_ips     => TrapGuard::Config::to_bool($cfg->{ignore_private_ips}),
             respect_csf_lists      => TrapGuard::Config::to_bool($cfg->{respect_csf_lists}),
             protect_cloudflare_ips => TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips}),
-            cloudflare_file        => $paths->{cloudflare_file},
+            cloudflare_file        => $st->{paths}{cloudflare_file},
             csf_list_files         => $cfg->{csf_list_files},
-            allowlist_file         => $paths->{allowlist_file},
+            allowlist_file         => $st->{paths}{allowlist_file},
         );
         my ($v_prot) = $v_guard->is_protected($viewer_ip);
         if ($v_prot) {
