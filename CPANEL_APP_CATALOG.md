@@ -13,7 +13,7 @@ Everything required to submit and pass review for **TrapGuard Firewall** as an o
 - **Category:** `Security` (Subcategory: `Firewall / Intrusion Prevention`)
 - **Pricing Model:** `Free / Open Source (MIT License)`
 - **Homepage URL:** `https://trapguardfirewall.com/`
-- **cPanel Addon Landing / Docs URL:** `https://trapguardfirewall.com/cpanel`
+- **cPanel Addon Landing / Docs URL:** `https://trapguardfirewall.com/cpanel-plugin`
 - **Installation Guide URL:** `https://trapguardfirewall.com/install`
 - **Support URL:** `https://trapguardfirewall.com/support`
 - **Privacy Policy URL:** `https://trapguardfirewall.com/privacy`
@@ -76,4 +76,4 @@ trapguard-ctl status
 - [x] Protects cPanel AutoSSL (`/.well-known/acme-challenge/`, `/.well-known/pki-validation/`), `csf.allow`/`cpanel.allow`, Imunify whitelists, Cloudflare (22 CIDRs), Googlebot (59 CIDRs), and Bingbot (29 CIDRs)
 - [x] Clean, idempotent uninstaller (`uninstall.sh --purge`) calling `/usr/local/cpanel/bin/unregister_appconfig trapguard`
 - [x] Verified by 25 automated Perl test suites (`prove -l t/` — 974+ passing assertions)
-- [x] Explicit open-source license (`LICENSE` — MIT), `SECURITY.md`, `CHANGELOG.md`, and live `/cpanel`, `/privacy`, `/support` URLs on `trapguardfirewall.com`
+- [x] Explicit open-source license (`LICENSE` — MIT), `SECURITY.md`, `CHANGELOG.md`, and live `/cpanel-plugin`, `/privacy`, `/support` URLs on `trapguardfirewall.com`

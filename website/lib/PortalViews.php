@@ -254,7 +254,7 @@ final class PortalViews
     <div class="tp-footer-links">
       <a href="{$ghUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="/install">Install</a>
-      <a href="/cpanel">cPanel Addon</a>
+      <a href="/cpanel-plugin">cPanel Addon</a>
       <a href="/countries">Countries</a>
       <a href="/feeds/rules.txt">Master Rules</a>
       <a href="/docs/api">API Docs</a>
@@ -1053,7 +1053,7 @@ HTML;
 
         return self::shell("cPanel & WHM Addon Plugin — $siteName", 'install', $h, $siteName,
             'Official cPanel & WHM AppConfig security plugin for Apache EA4, LiteSpeed, ea-nginx, CSF, and Imunify360.',
-            ['pub_url' => $pubUrl, 'canonical' => $pubUrl . '/cpanel']
+            ['pub_url' => $pubUrl, 'canonical' => $pubUrl . '/cpanel-plugin']
         );
     }
 
@@ -1090,7 +1090,7 @@ HTML;
            . '<div class="tp-feed-grid">'
            . '<a class="tp-feed-btn" href="' . self::GITHUB_URL . '" target="_blank" rel="noopener noreferrer"><strong>GitHub Repository</strong><small>Source code, issues &amp; PRs</small></a>'
            . '<a class="tp-feed-btn" href="/install"><strong>Universal Installer</strong><small>One-line install &amp; flags</small></a>'
-           . '<a class="tp-feed-btn" href="/cpanel"><strong>cPanel &amp; WHM Guide</strong><small>AppConfig, CSF &amp; Imunify360</small></a>'
+           . '<a class="tp-feed-btn" href="/cpanel-plugin"><strong>cPanel &amp; WHM Guide</strong><small>AppConfig, CSF &amp; Imunify360</small></a>'
            . '<a class="tp-feed-btn" href="/appeal"><strong>Delist an IP</strong><small>False-positive review portal</small></a>'
            . '<a class="tp-feed-btn" href="/status"><strong>Live System Status</strong><small>Feed health &amp; rule SHA-256</small></a>'
            . '</div></div></div>';

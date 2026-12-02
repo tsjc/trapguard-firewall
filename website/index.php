@@ -396,7 +396,7 @@ if ($path === '/sitemap.xml') {
     $core = [
         ['/',        'hourly',  '1.0'],
         ['/install', 'weekly',  '0.9'],
-        ['/cpanel',  'weekly',  '0.9'],
+        ['/cpanel-plugin',  'weekly',  '0.9'],
         ['/rules',   'daily',   '0.9'],
         ['/feeds',   'daily',   '0.8'],
         ['/lookup',  'weekly',  '0.8'],
@@ -790,7 +790,7 @@ if ($path === '/install') {
     exit;
 }
 
-if ($path === '/cpanel') {
+if ($path === '/cpanel-plugin' || $path === '/whm-plugin') {
     echo PortalViews::renderCpanelPage($store, $pubUrl, $siteName);
     exit;
 }
