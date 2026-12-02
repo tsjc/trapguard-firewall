@@ -399,6 +399,29 @@ HTML;
             . '<div class="tp-step"><div class="tp-step-num">03</div><h3>Modular Categories &amp; Custom Rules</h3><p>Toggle any of <strong>13 rule categories</strong> ON or OFF (including opt-in AI dataset scrapers), create custom sections, preview safely via <code>trapguard-ctl replay</code>, and sync ' . (int)($rmeta['rule_count'] ?? 0) . ' Master Rules daily.</p></div>'
             . '</div>';
 
+        // Live Global Network & Worst Countries Snapshot Strip
+        $intelHome = $store->intelStats();
+        $topC5     = array_slice($store->countryBreakdown(), 0, 5);
+        $enrH      = max(1, (int)($intelHome['enriched_ips'] ?? 0));
+        $ctH       = (array)($intelHome['connection_types'] ?? []);
+        if (!empty($intelHome['enriched_ips'])) {
+            $h .= '<div class="tp-card tp-mb" style="padding:16px 20px"><div class="tp-card-head" style="margin-bottom:10px"><div>'
+                . '<div class="tp-kicker" style="margin-bottom:2px">LIVE GLOBAL NETWORK &amp; COUNTRY INTELLIGENCE (30-MIN CRON)</div>'
+                . '<div class="tp-chips" style="margin-top:6px">'
+                . '<a class="tp-conn-tag tp-conn-proxy" style="text-decoration:none" href="/?conn_type=vpn_proxy">VPN / Proxy: ' . (int)($ctH['vpn_proxy'] ?? 0) . ' (' . (int)round(((int)($ctH['vpn_proxy'] ?? 0) / $enrH) * 100) . '%)</a>'
+                . '<a class="tp-conn-tag tp-conn-dc" style="text-decoration:none" href="/?conn_type=datacenter">Datacenter: ' . (int)($ctH['datacenter'] ?? 0) . ' (' . (int)round(((int)($ctH['datacenter'] ?? 0) / $enrH) * 100) . '%)</a>'
+                . '<a class="tp-conn-tag tp-conn-isp" style="text-decoration:none" href="/?conn_type=isp">ISP: ' . (int)($ctH['isp'] ?? 0) . '</a>'
+                . '<a class="tp-conn-tag tp-conn-mob" style="text-decoration:none" href="/?conn_type=mobile">Mobile: ' . (int)($ctH['mobile'] ?? 0) . '</a>';
+            foreach ($topC5 as $tc) {
+                $h .= '<a class="tp-country-tag" style="text-decoration:none" href="/country/' . rawurlencode((string)$tc['cc']) . '">'
+                    . Store::countryFlagHtml((string)$tc['cc']) . ' ' . self::esc($tc['cc']) . ' · ' . (int)$tc['count'] . '</a>';
+            }
+            $h .= '</div></div><div class="tp-chips">'
+                . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/proxies.txt">Proxy Plaintext (.txt)</a>'
+                . '<a class="tp-btn tp-btn-sm tp-btn-dark" href="/stats">Full Stats &rarr;</a>'
+                . '</div></div></div>';
+        }
+
         // One-Line Universal Installer Banner
         $instCmd = 'curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash';
         $h .= '<div class="tp-card tp-mb" style="background:linear-gradient(135deg,#0f172a,#1e293b);color:#f8fafc;border-color:#334155">'
@@ -867,13 +890,21 @@ HTML;
            . '<a class="tp-btn tp-btn-outline" href="' . self::GITHUB_URL . '/blob/main/config/rules.conf" target="_blank" rel="noopener noreferrer">View on GitHub</a></div></div>'
            . '<div class="tp-play-box">'
            . '<div class="tp-kicker">INTERACTIVE RULE PLAYGROUND (TEST AGAINST ALL ' . $cnt . ' LIVE RULES)</div>'
+           . '<div class="tp-chips" style="margin-bottom:10px"><span class="tp-sub" style="margin:0">One-click presets:</span>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgPreset(\'/.env.production\',\'Mozilla/5.0\')">.env Probe</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgPreset(\'/item?id=1 UNION SELECT 1,2,3\',\'Mozilla/5.0\')">SQLi Query</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgPreset(\'/\',\'Nuclei - Open-source project\')">Nuclei Scanner</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgPreset(\'/\',\'Mozilla/5.0 (compatible; Googlebot/2.1)\')">Googlebot</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgPreset(\'/\',\'OAI-SearchBot/1.0\')">ChatGPT Bot</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgPreset(\'/blog/hello-world\',\'Mozilla/5.0\')">Normal Visitor</button>'
+           . '</div>'
            . '<div class="tp-filter-row" style="margin:0">'
            . '<input type="text" id="tg-play-path" placeholder="URL path (e.g. /.env.production or /?id=1 UNION SELECT 1)" class="tp-input tp-grow tp-mono">'
            . '<input type="text" id="tg-play-ua" placeholder="Optional User-Agent (e.g. nuclei/3.3)" class="tp-input tp-mono" style="max-width:250px">'
            . '<button type="button" class="tp-btn tp-btn-emerald" onclick="tgTestRule()">Test Safely</button></div>'
            . '<div id="tg-play-out" style="margin-top:8px;font-size:13px"></div></div>'
            . '<pre class="tp-code" style="max-height:660px;overflow:auto;white-space:pre">' . self::esc($txt) . '</pre>'
-           . '<script>function tgTestRule(){var p=document.getElementById("tg-play-path").value||"/";var u=document.getElementById("tg-play-ua").value||"";var o=document.getElementById("tg-play-out");o.textContent="Testing...";fetch("/api/test-rule",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p,user_agent:u})}).then(function(r){return r.json();}).then(function(d){o.innerHTML=d.matched?"<span class=\\"tp-status-bl\\">BLOCKED</span> Matched rule: <code>"+d.rule+"</code> (normalized: <code>"+d.normalized_path+"</code>)":"<span class=\\"tp-status-ok\\">ALLOWED · CLEAN</span> Zero rules matched (normalized: <code>"+d.normalized_path+"</code>)";}).catch(function(){o.textContent="Error testing rule.";});}</script>'
+           . '<script>function tgPreset(p,u){document.getElementById("tg-play-path").value=p;document.getElementById("tg-play-ua").value=u;tgTestRule();}function tgTestRule(){var p=document.getElementById("tg-play-path").value||"/";var u=document.getElementById("tg-play-ua").value||"";var o=document.getElementById("tg-play-out");o.textContent="Testing...";fetch("/api/test-rule",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p,user_agent:u})}).then(function(r){return r.json();}).then(function(d){o.innerHTML=d.matched?"<span class=\\"tp-status-bl\\">BLOCKED</span> Matched rule: <code>"+d.rule+"</code> (normalized: <code>"+d.normalized_path+"</code>)":"<span class=\\"tp-status-ok\\">ALLOWED · CLEAN</span> Zero rules matched (normalized: <code>"+d.normalized_path+"</code>)";}).catch(function(){o.textContent="Error testing rule.";});}</script>'
            . '</div></div>';
 
         return self::shell("Master Rules ($cnt Rules · 13 Categories) — $siteName", 'rules', $h, $siteName);

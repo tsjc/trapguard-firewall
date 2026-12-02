@@ -102,6 +102,12 @@ sub defaults {
         adaptive_polling             => JSON::PP::true,
         idle_poll_max_ms             => 1000,
         daemon_nice                  => 5,
+        auto_update                  => JSON::PP::true,
+        paused_until                 => 0,
+        proxy_collapse_guard         => JSON::PP::true,
+        kill_conntrack_on_ban        => JSON::PP::false,
+        allow_hostnames              => [],
+        heartbeat_url                => '',
         disabled_categories          => [],
         enabled_categories           => [],
         honeypot_enabled        => JSON::PP::true,
@@ -182,7 +188,7 @@ sub validate_config {
         push @errors, 'csf_bin must be a valid absolute path';
     }
 
-    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories)) {
+    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories allow_hostnames)) {
         if (defined $cfg->{$arr_key} && ref($cfg->{$arr_key}) ne 'ARRAY') {
             push @errors, "$arr_key must be an array";
         }
@@ -261,6 +267,9 @@ sub validate_config {
 
     if (defined $cfg->{webhook_url} && $cfg->{webhook_url} ne '' && $cfg->{webhook_url} !~ m{\Ahttps?://[^\s]+\z}i) {
         push @errors, 'webhook_url must start with http:// or https:// (or be empty)';
+    }
+    if (defined $cfg->{heartbeat_url} && $cfg->{heartbeat_url} ne '' && $cfg->{heartbeat_url} !~ m{\Ahttps?://[^\s]+\z}i) {
+        push @errors, 'heartbeat_url must start with http:// or https:// (or be empty)';
     }
     _check_int(\@errors, $cfg, 'escalation_threshold',   2, 50);
     _check_int(\@errors, $cfg, 'escalation_window_days', 1, 365);

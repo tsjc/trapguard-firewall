@@ -67,7 +67,11 @@ ENROLLMENT_KEY=""
 NO_MASTER_REG=0
 DRY_RUN_DEFAULT=0
 SKIP_SERVICE=0
+REPLACE_MODE=0
+RESET_CONFIG=0
+AUTO_UPDATE=1
 DOWNLOAD_BASE="${TRAPGUARD_DOWNLOAD_BASE:-https://trapguardfirewall.com}"
+DOWNLOADED_SHA=""
 
 usage_short() {
     cat <<'USAGE'
@@ -78,6 +82,9 @@ One-line install OR safe in-place upgrade (re-run anytime):
 
 Options:
   --upgrade | --update           (auto-detected when TrapGuard is already installed)
+  --replace | --reinstall        (cleanly replace installed binaries/libs while preserving config)
+  --reset-config                 (with --replace: also reset config.json to clean defaults)
+  --no-auto-update               (disable daily automatic TrapGuard software updates)
   --edition auto|cpanel|directadmin|standalone
   --driver auto|csf|imunify360|fail2ban|nftables|ufw|firewalld|iptables|noop
   --with-ui | --no-ui
@@ -94,6 +101,9 @@ USAGE
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --upgrade|--update)          shift ;;
+        --replace|--reinstall)       REPLACE_MODE=1; shift ;;
+        --reset-config)              RESET_CONFIG=1; shift ;;
+        --no-auto-update)            AUTO_UPDATE=0; shift ;;
         --edition)                   EDITION="$2"; shift 2 ;;
         --driver)                    FORCE_DRIVER="$2"; shift 2 ;;
         --with-ui)                   WITH_UI=1; shift ;;
@@ -158,7 +168,8 @@ if [[ -z "$SCRIPT_DIR" || ! -f "$SCRIPT_DIR/lib/TrapGuard/Config.pm" ]]; then
             echo "  Actual:   $ACTUAL_SHA" >&2
             exit 1
         fi
-        echo "    Verified SHA-256: ${ACTUAL_SHA:0:16}..."
+        DOWNLOADED_SHA="${ACTUAL_SHA:-$EXPECTED_SHA}"
+        echo "    Verified SHA-256: ${DOWNLOADED_SHA:0:16}..."
     fi
 
     tar -xzf "$TG_BOOTSTRAP_TMP/trapguard.tar.gz" -C "$TG_BOOTSTRAP_TMP"
@@ -370,8 +381,16 @@ fi
 # STEP 4 - INSTALL BINARIES + LIBRARIES
 # ----------------------------------------------------------------------------
 banner "Installing TrapGuard to $INSTALL_PREFIX"
+if [[ "$REPLACE_MODE" -eq 1 && -d "$INSTALL_PREFIX" ]]; then
+    echo "    Replacing existing code in $INSTALL_PREFIX cleanly..."
+    rm -rf "$INSTALL_PREFIX/bin" "$INSTALL_PREFIX/lib" "$INSTALL_PREFIX/whm"
+fi
 install -d -m 0755 "$INSTALL_PREFIX/bin" "$INSTALL_PREFIX/lib/TrapGuard" "$INSTALL_PREFIX/whm"
 install -d -m 0750 "$CONFIG_DIR" "$DATA_DIR" "$LOG_DIR"
+if [[ -n "${DOWNLOADED_SHA:-}" ]]; then
+    printf '%s\n' "$DOWNLOADED_SHA" > "$DATA_DIR/installed_release.sha256"
+    chmod 0644 "$DATA_DIR/installed_release.sha256"
+fi
 install -m 0644 "$SCRIPT_DIR"/lib/TrapGuard/*.pm "$INSTALL_PREFIX/lib/TrapGuard/"
 install -m 0755 "$SCRIPT_DIR/bin/trapguardd"         "$INSTALL_PREFIX/bin/trapguardd"
 install -m 0755 "$SCRIPT_DIR/bin/trapguard-ctl"      "$INSTALL_PREFIX/bin/trapguard-ctl"
@@ -400,7 +419,12 @@ ln -sf "$INSTALL_PREFIX/bin/trapguard-honeypot" /usr/local/sbin/trapguard-honeyp
 # ----------------------------------------------------------------------------
 FRESH_CONFIG=0
 for cfg_file in config.json rules.conf allowlist.conf exclusions.conf; do
-    if [[ ! -f "$CONFIG_DIR/$cfg_file" ]]; then
+    if [[ "$RESET_CONFIG" -eq 1 && "$cfg_file" == "config.json" && -f "$CONFIG_DIR/$cfg_file" ]]; then
+        cp -f "$CONFIG_DIR/$cfg_file" "$CONFIG_DIR/$cfg_file.pre-reset.bak" 2>/dev/null || true
+        install -m 0640 "$SCRIPT_DIR/config/$cfg_file" "$CONFIG_DIR/$cfg_file"
+        echo "    Reset $CONFIG_DIR/$cfg_file to clean defaults (backup saved)"
+        FRESH_CONFIG=1
+    elif [[ ! -f "$CONFIG_DIR/$cfg_file" ]]; then
         install -m 0640 "$SCRIPT_DIR/config/$cfg_file" "$CONFIG_DIR/$cfg_file"
         echo "    Created $CONFIG_DIR/$cfg_file"
         [[ "$cfg_file" == "config.json" ]] && FRESH_CONFIG=1
@@ -408,6 +432,20 @@ for cfg_file in config.json rules.conf allowlist.conf exclusions.conf; do
         echo "    Preserved existing $CONFIG_DIR/$cfg_file"
     fi
 done
+
+# Auto-whitelist the current SSH installer session IP so admins can never lock themselves out!
+SSH_ADMIN_IP=""
+if [[ -n "${SSH_CLIENT:-}" ]]; then
+    SSH_ADMIN_IP="$(echo "$SSH_CLIENT" | awk '{print $1}')"
+elif [[ -n "${SSH_CONNECTION:-}" ]]; then
+    SSH_ADMIN_IP="$(echo "$SSH_CONNECTION" | awk '{print $1}')"
+fi
+if [[ -n "$SSH_ADMIN_IP" ]] && [[ ! "$SSH_ADMIN_IP" =~ ^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|::1$) ]]; then
+    if ! grep -qsF "$SSH_ADMIN_IP" "$CONFIG_DIR/allowlist.conf" 2>/dev/null; then
+        printf '\n%s  # Auto-whitelisted installer SSH IP\n' "$SSH_ADMIN_IP" >> "$CONFIG_DIR/allowlist.conf"
+        echo "    Auto-whitelisted your current SSH IP ($SSH_ADMIN_IP) in $CONFIG_DIR/allowlist.conf"
+    fi
+fi
 
 if [[ "$FRESH_CONFIG" -eq 1 || "$UPGRADE_MODE" -eq 1 || -n "$FORCE_DRIVER" ]]; then
     # Keep a pre-upgrade safety backup of config.json
@@ -450,6 +488,9 @@ print {$out} JSON::PP->new->utf8->canonical->pretty->encode($cfg);
 close $out;
 rename "$file.tmp", $file;
 PATCH
+    if [[ "$AUTO_UPDATE" -eq 0 ]]; then
+        CONFIG_JSON="$CONFIG_DIR/config.json" "$PERL_BIN" -e 'use JSON::PP; my $f=$ENV{CONFIG_JSON}; open my $i,"<",$f or exit; local $/; my $c=JSON::PP->new->utf8->decode(<$i>); close $i; $c->{auto_update}=JSON::PP::false; open my $o,">","$f.tmp" or exit; print {$o} JSON::PP->new->utf8->canonical->pretty->encode($c); close $o; rename "$f.tmp",$f;' 2>/dev/null || true
+    fi
     chmod 0600 "$CONFIG_DIR/config.json"
 fi
 
@@ -495,18 +536,23 @@ fi
 "$INSTALL_PREFIX/bin/trapguard-ctl" sync-rules || \
     echo "    Note: initial Master Rules fetch deferred (local 660+ shipped rules are active immediately)."
 
-# Install a daily cron fallback alongside the daemon's built-in midnight UTC sync
-# with deterministic jitter so updates stay reliable even across reboots/containers.
+# Install daily Master Rules sync + weekly Crawler/Cloudflare whitelist sync + daily Auto-Update check
 if [[ -d /etc/cron.d ]]; then
     JITTER_MIN="$("$PERL_BIN" -MDigest::SHA=sha256_hex -MPOSIX=uname -e 'my (undef,$h)=uname(); print 15 + (hex(substr(sha256_hex($h||"node"),0,4)) % 40)')"
+    UPG_MIN="$(( (JITTER_MIN + 17) % 55 ))"
     cat > /etc/cron.d/trapguard-rules-sync <<CRON
-# TrapGuard Daily Master Rules Sync & Midnight Check-In (fallback safety net)
+# TrapGuard Automated Maintenance (Rules Sync, Search/AI/CDN Whitelist Sync & Auto-Update)
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ${JITTER_MIN} 0 * * * root /usr/local/sbin/trapguard-ctl sync-rules >/dev/null 2>&1
+${JITTER_MIN} 2 * * 0 root /usr/local/sbin/trapguard-ctl sync-crawlers >/dev/null 2>&1 && /usr/local/sbin/trapguard-ctl sync-cloudflare >/dev/null 2>&1
+${UPG_MIN} 3 * * * root /usr/local/sbin/trapguard-ctl upgrade --auto >/dev/null 2>&1
 CRON
     chmod 0644 /etc/cron.d/trapguard-rules-sync
-    echo "    Daily Master Rules auto-update active: daemon midnight UTC sync + /etc/cron.d/trapguard-rules-sync (00:${JITTER_MIN} daily)."
+    echo "    Automated maintenance active in /etc/cron.d/trapguard-rules-sync:"
+    echo "      * Daily Master Rules sync (00:${JITTER_MIN} UTC)"
+    echo "      * Weekly Search/AI Bot & Cloudflare whitelist sync (Sun 02:${JITTER_MIN} UTC)"
+    echo "      * Daily SHA-256 verified Auto-Update check (03:${UPG_MIN} UTC; toggle via auto_update in config.json)"
 fi
 
 # ----------------------------------------------------------------------------

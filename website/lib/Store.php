@@ -402,6 +402,23 @@ final class Store
         if (self::isCloudflareIp($ip)) {
             return [true, 'cloudflare_edge'];
         }
+        // Check dynamically synced official Cloudflare + Search/AI Bot CIDRs (daily cron)
+        static $syncedCache = null;
+        static $syncedMtime = -1;
+        $syncFile = $this->dataDir . '/synced_whitelists.json';
+        if (is_file($syncFile)) {
+            $mt = (int)@filemtime($syncFile);
+            if ($syncedCache === null || $mt !== $syncedMtime) {
+                $d = $this->readJsonHash($syncFile);
+                $syncedCache = is_array($d['cidrs'] ?? null) ? $d['cidrs'] : [];
+                $syncedMtime = $mt;
+            }
+            foreach ($syncedCache as $sc) {
+                if (is_string($sc) && self::ipInCidr($ip, $sc)) {
+                    return [true, "synced_official_whitelist:$sc"];
+                }
+            }
+        }
         if (is_file($this->allowlistFile)) {
             $lines = @file($this->allowlistFile, FILE_IGNORE_NEW_LINES) ?: [];
             foreach ($lines as $raw) {
@@ -2473,6 +2490,127 @@ final class Store
         ];
         $this->writeJsonHash($metaFile, $summary, 0640);
         return $summary;
+    }
+
+    public function syncOfficialWhitelists(): array
+    {
+        $t0   = microtime(true);
+        $now  = time();
+        $iso  = gmdate('Y-m-d\TH:i:s\Z', $now);
+        $ctx  = stream_context_create(['http' => ['timeout' => 10.0, 'ignore_errors' => true, 'user_agent' => 'TrapGuard/5.0']]);
+
+        $seen      = [];
+        $cidrs     = [];
+        $bySource  = [];
+        $sourcesOk = 0;
+
+        $addCidr = function (string $c, string $src) use (&$seen, &$cidrs, &$bySource): void {
+            $c = trim($c);
+            if ($c === '' || !preg_match('/^[0-9a-fA-F:.]+(?:\/\d{1,3})?$/', $c)) return;
+            $k = strtolower($c);
+            if (isset($seen[$k])) return;
+            $seen[$k] = true;
+            $cidrs[] = $c;
+            $bySource[$src] = ($bySource[$src] ?? 0) + 1;
+        };
+
+        // 1. Cloudflare plaintext IPv4 & IPv6 lists
+        foreach (['cloudflare_v4' => 'https://www.cloudflare.com/ips-v4', 'cloudflare_v6' => 'https://www.cloudflare.com/ips-v6'] as $name => $url) {
+            $raw = @file_get_contents($url, false, $ctx);
+            if (is_string($raw) && $raw !== '') {
+                $got = 0;
+                foreach (preg_split('/\r?\n/', $raw) ?: [] as $ln) {
+                    $ln = trim($ln);
+                    if ($ln !== '' && !str_starts_with($ln, '#')) { $addCidr($ln, $name); $got++; }
+                }
+                if ($got > 0) $sourcesOk++;
+            }
+        }
+
+        // 2. Official Search Engine & AI Bot JSON feeds
+        $jsonFeeds = [
+            'googlebot'       => 'https://developers.google.com/static/search/apis/ipranges/googlebot.json',
+            'google_special'  => 'https://developers.google.com/static/search/apis/ipranges/special-crawlers.json',
+            'google_gemini'   => 'https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers-google.json',
+            'bingbot'         => 'https://www.bing.com/toolbox/bingbot.json',
+            'duckduckbot'     => 'https://duckduckgo.com/duckduckbot.json',
+            'openai_search'   => 'https://openai.com/searchbot.json',
+            'openai_gptbot'   => 'https://openai.com/gptbot.json',
+            'openai_chatgpt'  => 'https://openai.com/chatgpt-user.json',
+            'anthropic_claude'=> 'https://claude.com/crawling/bots.json',
+            'perplexity_bot'  => 'https://www.perplexity.ai/perplexitybot.json',
+            'perplexity_user' => 'https://www.perplexity.ai/perplexity-user.json',
+        ];
+        foreach ($jsonFeeds as $name => $url) {
+            $raw = @file_get_contents($url, false, $ctx);
+            if (!is_string($raw) || $raw === '') continue;
+            $j = json_decode($raw, true);
+            if (!is_array($j) || !is_array($j['prefixes'] ?? null)) continue;
+            $got = 0;
+            foreach ($j['prefixes'] as $p) {
+                if (!is_array($p)) continue;
+                foreach (['ipv4Prefix', 'ipv6Prefix'] as $k) {
+                    if (!empty($p[$k]) && is_string($p[$k])) { $addCidr($p[$k], $name); $got++; }
+                }
+            }
+            if ($got > 0) $sourcesOk++;
+        }
+
+        // 3. Persist atomically only if we got healthy vendor coverage (>= 50 CIDRs)
+        $syncFile = $this->dataDir . '/synced_whitelists.json';
+        if (count($cidrs) >= 50) {
+            $this->writeJsonHash($syncFile, [
+                'synced_at'  => $iso,
+                'synced_ts'  => $now,
+                'sources_ok' => $sourcesOk,
+                'by_source'  => $bySource,
+                'total_cidrs'=> count($cidrs),
+                'cidrs'      => $cidrs,
+            ], 0640);
+        }
+
+        // 4. Auto-purge any newly-whitelisted official bot/CDN IP if present in master_blacklist.json
+        $purged = 0;
+        if (count($cidrs) >= 50) {
+            $this->withLock(function () use (&$purged, $cidrs, $iso): void {
+                $bl = $this->readJsonHash($this->blacklistFile);
+                $dirty = false;
+                foreach ($bl as $ip => $r) {
+                    if (($r['status'] ?? '') !== 'blocked' && ($r['status'] ?? '') !== 'pending') continue;
+                    foreach ($cidrs as $sc) {
+                        if (self::ipInCidr((string)$ip, $sc)) {
+                            $bl[$ip]['status'] = 'unbanned';
+                            $bl[$ip]['unbanned_at'] = $iso;
+                            $bl[$ip]['unban_reason'] = "Auto-delisted: matched official whitelist ($sc)";
+                            $purged++;
+                            $dirty = true;
+                            break;
+                        }
+                    }
+                }
+                if ($dirty) $this->writeJsonHash($this->blacklistFile, $bl);
+            });
+        }
+
+        return [
+            'synced_at'             => $iso,
+            'sources_ok'            => $sourcesOk,
+            'by_source'             => $bySource,
+            'total_cidrs'           => count($cidrs),
+            'purged_from_blacklist' => $purged,
+            'elapsed_sec'           => round(microtime(true) - $t0, 2),
+        ];
+    }
+
+    public function whitelistSyncMeta(): array
+    {
+        $d = $this->readJsonHash($this->dataDir . '/synced_whitelists.json');
+        return [
+            'synced_at'   => (string)($d['synced_at'] ?? ''),
+            'sources_ok'  => (int)($d['sources_ok'] ?? 0),
+            'total_cidrs' => (int)($d['total_cidrs'] ?? 0),
+            'by_source'   => is_array($d['by_source'] ?? null) ? $d['by_source'] : [],
+        ];
     }
 
     // -----------------------------------------------------------------------

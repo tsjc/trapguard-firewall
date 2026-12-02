@@ -254,10 +254,116 @@ sub handle_request {
             }
             elsif ($action eq 'toggle_enabled') {
                 $cfg->{enabled} = TrapGuard::Config::to_bool($cfg->{enabled}) ? JSON::PP::false : JSON::PP::true;
+                $cfg->{paused_until} = 0;
                 TrapGuard::Config::save_config($cfg, $paths->{config_file});
                 my ($rok, $rmsg) = reload_daemon($paths);
                 my $label = TrapGuard::Config::to_bool($cfg->{enabled}) ? 'Enabled' : 'Paused';
                 push @alerts, { type => 'success', text => "TrapGuard detection is now $label. $rmsg" };
+            }
+            elsif ($action eq 'pause_15m') {
+                $cfg->{paused_until} = time() + 900;
+                TrapGuard::Config::save_config($cfg, $paths->{config_file});
+                my ($rok, $rmsg) = reload_daemon($paths);
+                push @alerts, { type => 'warning', text => "Paused blocking for 15 minutes (auto-resumes automatically). $rmsg" };
+            }
+            elsif ($action eq 'resume_now') {
+                $cfg->{paused_until} = 0;
+                $cfg->{enabled} = JSON::PP::true;
+                TrapGuard::Config::save_config($cfg, $paths->{config_file});
+                my ($rok, $rmsg) = reload_daemon($paths);
+                push @alerts, { type => 'success', text => "Protection resumed immediately. $rmsg" };
+            }
+            elsif ($action eq 'whitelist_my_ip') {
+                my $my_ip = TrapGuard::IP::normalize_ip($ENV{REMOTE_ADDR} // '');
+                if (!defined $my_ip) {
+                    push @alerts, { type => 'warning', text => 'Could not determine your current IP address.' };
+                }
+                else {
+                    my $current = TrapGuard::Config::read_text_file($paths->{allowlist_file});
+                    if ($current !~ /^\Q$my_ip\E(?:\s|#|$)/m) {
+                        $current .= "\n" if $current ne '' && substr($current, -1) ne "\n";
+                        $current .= "$my_ip  # Whitelisted admin browser IP\n";
+                        TrapGuard::Config::write_file_atomic($paths->{allowlist_file}, $current, 0640);
+                    }
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    push @alerts, { type => 'success', text => "Your IP ($my_ip) is permanently whitelisted. $rmsg" };
+                }
+            }
+            elsif ($action eq 'apply_preset') {
+                $tab = 'rules';
+                my $preset = lc(_trim($params->{preset} // ''));
+                TrapGuard::Config::write_file_atomic("$paths->{config_file}.bak", TrapGuard::Config::read_text_file($paths->{config_file}), 0600)
+                    if -f $paths->{config_file};
+                if ($preset eq 'safe') {
+                    $cfg->{dry_run} = JSON::PP::true; $cfg->{disabled_categories} = []; $cfg->{enabled_categories} = [];
+                }
+                elsif ($preset eq 'standard') {
+                    $cfg->{dry_run} = JSON::PP::false; $cfg->{ban_mode} = 'permanent'; $cfg->{burst_scan_threshold} = 30; $cfg->{login_brute_threshold} = 12; $cfg->{disabled_categories} = []; $cfg->{enabled_categories} = [];
+                }
+                elsif ($preset eq 'strict') {
+                    $cfg->{dry_run} = JSON::PP::false; $cfg->{ban_mode} = 'permanent'; $cfg->{burst_scan_threshold} = 18; $cfg->{login_brute_threshold} = 8; $cfg->{xmlrpc_brute_threshold} = 5; $cfg->{cross_domain_scan_threshold} = 3; $cfg->{disabled_categories} = [];
+                }
+                elsif ($preset eq 'anti-ai') {
+                    $cfg->{dry_run} = JSON::PP::false;
+                    my %e = map { lc($_) => 1 } @{$cfg->{enabled_categories} || []};
+                    $e{ai_scrapers} = 1;
+                    $cfg->{enabled_categories} = [ sort keys %e ];
+                }
+                else {
+                    push @alerts, { type => 'warning', text => "Unknown preset '$preset'." };
+                    $preset = '';
+                }
+                if ($preset ne '') {
+                    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    push @alerts, { type => 'success', text => "Applied protection preset '" . uc($preset) . "'. $rmsg" };
+                }
+            }
+            elsif ($action eq 'unban_and_allow') {
+                $tab = 'activity';
+                my $ip = TrapGuard::IP::normalize_ip($params->{ip} // '');
+                if (!defined $ip) {
+                    push @alerts, { type => 'danger', text => 'Invalid IP address.' };
+                }
+                else {
+                    my $fw = TrapGuard::Firewall->new(config => $cfg, data_dir => $paths->{data_dir}, history_file => $paths->{history_file});
+                    $fw->unban_ip($ip);
+                    my $current = TrapGuard::Config::read_text_file($paths->{allowlist_file});
+                    if ($current !~ /^\Q$ip\E(?:\s|#|$)/m) {
+                        $current .= "\n" if $current ne '' && substr($current, -1) ne "\n";
+                        $current .= "$ip  # Unbanned & whitelisted via Admin Panel\n";
+                        TrapGuard::Config::write_file_atomic($paths->{allowlist_file}, $current, 0640);
+                    }
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    push @alerts, { type => 'success', text => "Unbanned $ip and permanently added it to allowlist.conf. $rmsg" };
+                }
+            }
+            elsif ($action eq 'exclude_event_path') {
+                $tab = 'activity';
+                my $dom = lc(_trim($params->{domain} // ''));
+                my $pth = _trim($params->{path} // '');
+                $dom =~ s/[^a-z0-9.\-]//g;
+                $pth =~ s/[\r\n\s]//g;
+                if ($pth !~ m{\A/}) {
+                    push @alerts, { type => 'warning', text => 'Cannot exclude invalid path.' };
+                }
+                else {
+                    my $line = ($dom ne '' && $dom ne 'unknown' && $dom ne 'manual') ? "domain:$dom:$pth" : $pth;
+                    my $cur  = TrapGuard::Config::read_text_file($paths->{exclusions_file});
+                    if ($cur !~ /^\Q$line\E\s*$/m) {
+                        $cur .= "\n" if $cur ne '' && substr($cur, -1) ne "\n";
+                        $cur .= "$line\n";
+                        TrapGuard::Config::write_file_atomic($paths->{exclusions_file}, $cur, 0640);
+                    }
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    push @alerts, { type => 'success', text => "Excluded '$line' from future blocking. $rmsg" };
+                }
+            }
+            elsif ($action eq 'panic_unban_all') {
+                $tab = 'system';
+                my $fw  = TrapGuard::Firewall->new(config => $cfg, data_dir => $paths->{data_dir}, history_file => $paths->{history_file});
+                my $res = $fw->unban_all_trapguard();
+                push @alerts, { type => 'warning', text => "Emergency Unban Complete: $res->{unbanned} IP(s) unbanned ($res->{failed} failed)." };
             }
             elsif ($action eq 'reload_daemon') {
                 my ($rok, $rmsg) = reload_daemon($paths);
@@ -1021,6 +1127,49 @@ sub render_body {
            . '<button type="submit" class="tg-btn tg-btn-ghost">'
            . ($enabled ? 'Pause' : 'Resume') . '</button></form>';
 
+    my $paused_rem = (int($cfg->{paused_until} || 0) > time()) ? (int($cfg->{paused_until}) - time()) : 0;
+    if ($paused_rem > 0) {
+        my $mins = int(($paused_rem + 59) / 60);
+        $html .= '<form method="post" action="' . $action_u . '" class="tg-inline-form">'
+               . $hid_auth
+               . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+               . '<input type="hidden" name="tab" value="' . html_escape($tab) . '">'
+               . '<input type="hidden" name="action" value="resume_now">'
+               . '<button type="submit" class="tg-btn tg-btn-ok">Paused (' . $mins . 'm left) — Resume Now</button></form>';
+    }
+    else {
+        $html .= '<form method="post" action="' . $action_u . '" class="tg-inline-form">'
+               . $hid_auth
+               . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+               . '<input type="hidden" name="tab" value="' . html_escape($tab) . '">'
+               . '<input type="hidden" name="action" value="pause_15m">'
+               . '<button type="submit" class="tg-btn tg-btn-ghost">Pause 15m</button></form>';
+    }
+
+    my $viewer_ip = TrapGuard::IP::normalize_ip($ENV{REMOTE_ADDR} // '');
+    if (defined $viewer_ip && $viewer_ip ne '') {
+        my $v_guard = TrapGuard::IP->new(
+            ignore_private_ips     => TrapGuard::Config::to_bool($cfg->{ignore_private_ips}),
+            respect_csf_lists      => TrapGuard::Config::to_bool($cfg->{respect_csf_lists}),
+            protect_cloudflare_ips => TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips}),
+            cloudflare_file        => $paths->{cloudflare_file},
+            csf_list_files         => $cfg->{csf_list_files},
+            allowlist_file         => $paths->{allowlist_file},
+        );
+        my ($v_prot) = $v_guard->is_protected($viewer_ip);
+        if ($v_prot) {
+            $html .= '<span class="tg-pill tg-pill-ok" title="Your current IP cannot be banned">Your IP (' . html_escape($viewer_ip) . '): Protected</span>';
+        }
+        else {
+            $html .= '<form method="post" action="' . $action_u . '" class="tg-inline-form">'
+                   . $hid_auth
+                   . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+                   . '<input type="hidden" name="tab" value="' . html_escape($tab) . '">'
+                   . '<input type="hidden" name="action" value="whitelist_my_ip">'
+                   . '<button type="submit" class="tg-btn tg-btn-ok">Whitelist My IP (' . html_escape($viewer_ip) . ')</button></form>';
+        }
+    }
+
     $html .= '<form method="post" action="' . $action_u . '" class="tg-inline-form">'
            . $hid_auth
            . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
@@ -1326,6 +1475,16 @@ sub _render_activity_tab {
                   . '<input type="hidden" name="action" value="allow_and_unban">'
                   . '<input type="hidden" name="ip" value="' . $ip_esc . '">'
                   . '<button type="submit" class="tg-btn tg-btn-xs tg-btn-ok">Allow &amp; Unban</button></form>';
+            if (($ev->{path} // '') =~ m{\A/}) {
+                $out .= ' <form method="post" action="' . $action_u . '" class="tg-inline-form">'
+                      . $hid_auth
+                      . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+                      . '<input type="hidden" name="tab" value="activity">'
+                      . '<input type="hidden" name="action" value="exclude_event_path">'
+                      . '<input type="hidden" name="domain" value="' . html_escape($ev->{domain} // '') . '">'
+                      . '<input type="hidden" name="path" value="' . html_escape($ev->{path} // '') . '">'
+                      . '<button type="submit" class="tg-btn tg-btn-xs tg-btn-ghost" title="Exclude this path on this domain">Exclude Path</button></form>';
+            }
         }
         else {
             $out .= '<span class="tg-muted">&mdash;</span>';
@@ -1386,6 +1545,26 @@ sub _render_rules_tab {
         }
     }
     $out .= '</div>';
+
+    # One-Click Plug-and-Play Protection Presets
+    $out .= '<div class="tg-card"><div class="tg-card-head"><div><h3>One-Click Protection Presets</h3>'
+          . '<p class="tg-help">Apply a battle-tested profile in one click (automatically backs up your current config first so you can undo anytime).</p></div></div>'
+          . '<div style="display:flex;flex-wrap:wrap;gap:8px">';
+    for my $pr (
+        ['safe',     'Safe (Dry-Run)',        'tg-btn-outline'],
+        ['standard', 'Standard (Recommended)','tg-btn-primary'],
+        ['strict',   'Strict Fortress',       'tg-btn-amber'],
+        ['anti-ai',  'Block AI Scrapers',     'tg-btn-ok'],
+    ) {
+        $out .= '<form method="post" action="' . $action_u . '" class="tg-inline-form">'
+              . $hid_auth
+              . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+              . '<input type="hidden" name="tab" value="rules">'
+              . '<input type="hidden" name="action" value="apply_preset">'
+              . '<input type="hidden" name="preset" value="' . $pr->[0] . '">'
+              . '<button type="submit" class="tg-btn ' . $pr->[2] . '">' . $pr->[1] . '</button></form>';
+    }
+    $out .= '</div></div>';
 
     # Rule Categories & Sections Toggle Panel
     my $cats = $st->{rule_categories} || [];

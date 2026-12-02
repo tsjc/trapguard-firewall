@@ -215,6 +215,30 @@ if (preg_match('#^/feeds/(proxies|datacenter|isp|mobile)\.txt$#', $path, $fm)) {
     sendCachedBody('text/plain; charset=utf-8', $body, 60);
 }
 
+if ($path === '/feeds/open-proxies.txt') {
+    $rows = $store->queryBlacklist(['status' => 'blocked', 'limit' => 50000]);
+    $intelMap = $store->getIpIntelMap(array_map(fn($r) => (string)$r['ip'], $rows));
+    $matchedIps = [];
+    foreach ($rows as $r) {
+        $ip = (string)$r['ip'];
+        if (!empty($intelMap[$ip]['has_any_proxy'])) $matchedIps[] = $ip;
+    }
+    $body = "# $siteName — Confirmed Open SOCKS/HTTP/HTTPS Proxy Attackers (" . count($matchedIps) . " IPs)\n"
+          . "# Generated: " . gmdate('Y-m-d\TH:i:s\Z') . "\n"
+          . implode("\n", $matchedIps) . "\n";
+    sendCachedBody('text/plain; charset=utf-8', $body, 60);
+}
+
+if (preg_match('#^/feeds/country/([A-Za-z]{2})\.txt$#', $path, $cm)) {
+    $cc   = strtoupper($cm[1]);
+    $rows = $store->queryBlacklist(['status' => 'blocked', 'country' => $cc, 'limit' => 50000]);
+    $ips  = array_map(fn($r) => (string)$r['ip'], $rows);
+    $body = "# $siteName — Plaintext Attacker Blocklist for Country $cc (" . count($ips) . " IPs)\n"
+          . "# Generated: " . gmdate('Y-m-d\TH:i:s\Z') . "\n"
+          . implode("\n", $ips) . "\n";
+    sendCachedBody('text/plain; charset=utf-8', $body, 120);
+}
+
 if ($path === '/feeds/nftables.txt') {
     $ips = $store->exportActiveIps();
     $v4 = array_values(array_filter($ips, fn($ip) => !str_contains($ip, ':')));
@@ -357,13 +381,18 @@ if ($path === '/feeds/recent.xml') {
 if ($path === '/badge.svg') {
     $stats = $store->computeStats();
     [, $rmeta] = $store->getMasterRules();
-    $lbl = (int)$stats['active_blacklisted'] . ' IPs · ' . (int)($rmeta['rule_count'] ?? 0) . ' rules';
+    $lbl   = (int)$stats['active_blacklisted'] . ' IPs · ' . (int)($rmeta['rule_count'] ?? 0) . ' rules';
+    $light = strtolower((string)($_GET['theme'] ?? '')) === 'light';
+    $bgL   = $light ? '#f1f5f9' : '#0f172a';
+    $fgL   = $light ? '#0f172a' : '#ffffff';
+    $bgR   = $light ? '#10b981' : '#e11d48';
+    $fgR   = $light ? '#022c22' : '#ffffff';
     header('Content-Type: image/svg+xml; charset=utf-8');
     header('Cache-Control: public, max-age=120');
     echo '<svg xmlns="http://www.w3.org/2000/svg" width="248" height="22" role="img" aria-label="TrapGuard Firewall: ' . htmlspecialchars($lbl, ENT_XML1) . '">'
-       . '<rect width="120" height="22" rx="4" fill="#0f172a"/><rect x="116" width="132" height="22" rx="4" fill="#e11d48"/>'
-       . '<text x="60" y="15" text-anchor="middle" fill="#fff" font-family="Verdana,sans-serif" font-size="11" font-weight="700">TrapGuard Live</text>'
-       . '<text x="182" y="15" text-anchor="middle" fill="#fff" font-family="Verdana,sans-serif" font-size="11" font-weight="700">' . htmlspecialchars($lbl, ENT_XML1) . '</text></svg>';
+       . '<rect width="120" height="22" rx="4" fill="' . $bgL . '"/><rect x="116" width="132" height="22" rx="4" fill="' . $bgR . '"/>'
+       . '<text x="60" y="15" text-anchor="middle" fill="' . $fgL . '" font-family="Verdana,sans-serif" font-size="11" font-weight="700">TrapGuard Live</text>'
+       . '<text x="182" y="15" text-anchor="middle" fill="' . $fgR . '" font-family="Verdana,sans-serif" font-size="11" font-weight="700">' . htmlspecialchars($lbl, ENT_XML1) . '</text></svg>';
     exit;
 }
 
@@ -481,6 +510,7 @@ if ($path === '/api/stats') {
         'master_rules_sha256'=> (string)($rmeta['sha256'] ?? ''),
         'top_countries'      => array_slice($store->countryBreakdown(), 0, 10),
         'ip_intel'           => $store->intelStats(),
+        'whitelists'         => $store->whitelistSyncMeta(),
         'utc_time'           => gmdate('Y-m-d\TH:i:s\Z'),
     ], true);
 }
@@ -767,6 +797,16 @@ if ($path === '/admin' || $path === '/admin/') {
                     (int)$res['net_enriched'], (int)$res['proxy_probed'], (int)$res['proxies_found'], (float)$res['elapsed_sec']
                 );
                 $store->appendAudit('run_intel_enrich', $msg, $peerIp);
+                $alerts[] = ['type' => 'success', 'text' => $msg];
+            } elseif ($act === 'sync_whitelists') {
+                $tab = 'allowlist';
+                @set_time_limit(60);
+                $res = $store->syncOfficialWhitelists();
+                $msg = sprintf(
+                    'Official whitelists synced: %d CIDRs from %d vendor feeds (Cloudflare, Google/Gemini, Bing, DuckDuckGo, ChatGPT, Claude, Perplexity); %d purged from blacklist in %.1fs.',
+                    (int)$res['total_cidrs'], (int)$res['sources_ok'], (int)$res['purged_from_blacklist'], (float)$res['elapsed_sec']
+                );
+                $store->appendAudit('sync_whitelists', $msg, $peerIp);
                 $alerts[] = ['type' => 'success', 'text' => $msg];
             }
         }

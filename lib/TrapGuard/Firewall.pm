@@ -460,6 +460,11 @@ sub ban_ip {
 
     if ($ok && $res_status ne 'csf_allowed') {
         $self->{_cooldown}{$ip} = $now;
+        # Optional: sever active keep-alive attacker sockets via conntrack when enabled
+        if ($res_status eq 'blocked' && TrapGuard::Config::to_bool($self->{config}{kill_conntrack_on_ban})) {
+            my $ct = find_binary('conntrack');
+            $self->_run_tool($ct, '-D', '-s', $ip) if defined $ct;
+        }
     }
     if (!$ok) {
         $self->{logger}->('error', "[$self->{driver}] failed banning $ip: $msg");
@@ -860,6 +865,62 @@ sub _ban_iptables {
 
     $self->_note_ipt_expiry($ip, $ban_mode, $now, $comment);
     return (1, 'blocked', $ban_mode, 'dropped via iptables INPUT');
+}
+
+sub restore_persisted_bans {
+    my ($self, $now) = @_;
+    $now ||= CORE::time();
+    return 0 unless $self->{driver} eq 'iptables' && !$self->{dry_run};
+    my $state = $self->{_ipt_expiry} || {};
+    my $restored = 0;
+    for my $ip (sort keys %{$state}) {
+        my $rec = $state->{$ip};
+        next unless ref($rec) eq 'HASH';
+        my $exp = int($rec->{expiry} || 0);
+        next if $exp > 0 && $exp <= $now;    # already expired
+        next if TrapGuard::IP::is_cloudflare_ip($ip) || TrapGuard::IP::is_search_crawler_ip($ip);
+        my ($ok, $st) = $self->_ban_iptables($ip, ($exp == 0 ? 'permanent' : 'temporary'), ($rec->{comment} || 'TrapGuard restored'), $now);
+        $restored++ if $ok && $st eq 'blocked';
+    }
+    return $restored;
+}
+
+sub verify_chains {
+    my ($self) = @_;
+    return 1 if $self->{dry_run};
+    if ($self->{driver} eq 'nftables' && defined $self->{nft_bin}) {
+        my ($rc) = $self->_run_tool($self->{nft_bin}, 'list', 'table', 'inet', 'trapguard');
+        if ($rc != 0) {
+            $self->{_nft_ready} = 0;
+            $self->_ensure_nft_table();
+            $self->{logger}->('warn', '[nftables] Re-attached self-healing inet trapguard table after external firewall reload');
+            return 0;
+        }
+    }
+    elsif ($self->{driver} eq 'iptables') {
+        $self->restore_persisted_bans();
+    }
+    return 1;
+}
+
+sub unban_all_trapguard {
+    my ($self) = @_;
+    my $rows = TrapGuard::CSF::read_history($self->{history_file}, limit => 10000);
+    my (%state_by_ip, @to_unban);
+    # read_history returns newest first; find IPs whose latest action was a block
+    for my $r (@{$rows}) {
+        my $ip = $r->{ip} // next;
+        next if exists $state_by_ip{$ip};
+        $state_by_ip{$ip} = $r->{action} // '';
+        push @to_unban, $ip if $state_by_ip{$ip} =~ /\A(?:permanent|temporary)\z/;
+    }
+    my ($removed, $failed) = (0, 0);
+    for my $ip (@to_unban) {
+        my $res = $self->unban_ip($ip);
+        if ($res->{ok}) { $removed++; } else { $failed++; }
+    }
+    $self->{_cooldown} = {};
+    return { total => scalar(@to_unban), unbanned => $removed, failed => $failed };
 }
 
 sub _note_ipt_expiry {

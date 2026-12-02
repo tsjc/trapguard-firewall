@@ -58,6 +58,12 @@ sub new {
         _rule_counts    => {},
         _idle_streak    => 0,
         _last_sleep_ms  => 200,
+        _last_dns_allow => 0,
+        _last_chain_chk => 0,
+        _last_hb_push   => 0,
+        _recent_ip_win  => { start => 0, total => 0, counts => {} },
+        _proxy_warn_ts  => 0,
+        _dyn_allow_ips  => [],
         _ban_times      => [],
         _cb_active      => 0,
         _cb_last_warn   => 0,
@@ -165,6 +171,9 @@ sub load_all {
 
     my $logger = sub { my ($lvl, $m) = @_; $self->log_msg($lvl, $m); };
 
+    $self->{_dyn_allow_ips} = $self->_resolve_allow_hostnames($cfg->{allow_hostnames});
+    $self->{_last_dns_allow} = CORE::time();
+
     $self->{ip_guard} = TrapGuard::IP->new(
         ignore_private_ips      => TrapGuard::Config::to_bool($cfg->{ignore_private_ips}),
         respect_csf_lists       => TrapGuard::Config::to_bool($cfg->{respect_csf_lists}),
@@ -174,6 +183,7 @@ sub load_all {
         crawler_file            => File::Spec->catfile($paths->{data_dir}, 'crawler_ips.conf'),
         csf_list_files          => $cfg->{csf_list_files},
         allowlist_file          => $paths->{allowlist_file},
+        extra_allowlist         => $self->{_dyn_allow_ips},
         (defined $self->{server_ip_files} ? (server_ip_files => $self->{server_ip_files}) : ()),
     );
     $self->{_ip_file_sigs} = $self->_snapshot_ip_files();
@@ -267,14 +277,34 @@ sub process_line {
 
     return undef unless TrapGuard::Config::to_bool($self->{config}{enabled});
 
+    $now //= CORE::time();
+
+    # Timed Maintenance Pause: automatically resumes once paused_until expires!
+    my $paused_until = int($self->{config}{paused_until} || 0);
+    if ($paused_until > $now) {
+        return { ok => 1, status => 'paused', remaining_sec => ($paused_until - $now) };
+    }
+
     my $entry = TrapGuard::LogParser::parse_line($line, $source_path);
     return undef unless $entry;
+
+    # Track per-minute IP share for Reverse-Proxy Collapse Guard
+    if (TrapGuard::Config::to_bool($self->{config}{proxy_collapse_guard})) {
+        my $rw = $self->{_recent_ip_win};
+        if (($now - ($rw->{start} || 0)) >= 60) {
+            $rw->{start}  = $now;
+            $rw->{total}  = 0;
+            $rw->{counts} = {};
+        }
+        $rw->{total}++;
+        if (scalar(keys %{$rw->{counts}}) < 500 || exists $rw->{counts}{$entry->{ip}}) {
+            $rw->{counts}{$entry->{ip}}++;
+        }
+    }
 
     if ($entry->{status} && $self->{_ignore_status}{$entry->{status}}) {
         return undef;
     }
-
-    $now //= CORE::time();
 
     # O(1) Already-In-Cooldown Fast-Path: if this IP was just banned & is in
     # cooldown, skip all regex/rule/burst work in <1us to stay impervious to floods!
@@ -487,6 +517,30 @@ sub _dispatch_block {
             $entry->{ip}, $reason, $entry->{domain}, $match->{path}, $match->{rule},
         ));
         return { status => 'protected', reason => $reason, ip => $entry->{ip} };
+    }
+
+    # Reverse-Proxy Collapse Safety Guard: if a single public IP accounts for >=80%
+    # of >=100 requests in the last 60s, warn loudly (almost certainly an unconfigured
+    # reverse proxy / CDN missing CF-Connecting-IP / X-Real-IP!) and protect from lockout!
+    if (TrapGuard::Config::to_bool($self->{config}{proxy_collapse_guard})
+        && !TrapGuard::Config::to_bool($self->{config}{dry_run}))
+    {
+        my $rw = $self->{_recent_ip_win};
+        if (($rw->{total} || 0) >= 100) {
+            my $share = ($rw->{counts}{$entry->{ip}} || 0) / $rw->{total};
+            if ($share >= 0.80) {
+                $self->{protected_skips}++;
+                if (($now - ($self->{_proxy_warn_ts} || 0)) >= 300) {
+                    $self->{_proxy_warn_ts} = $now;
+                    $self->log_msg('warn', sprintf(
+                        'PROXY COLLAPSE GUARD: skipped banning %s because it represents %.0f%% of recent traffic (%d/%d reqs). '
+                        . 'Check Cloudflare Real-IP / X-Real-IP configuration (trapguard-ctl cloudflare-realip status)!',
+                        $entry->{ip}, $share * 100, ($rw->{counts}{$entry->{ip}} || 0), $rw->{total},
+                    ));
+                }
+                return { ok => 1, status => 'protected', reason => 'proxy_collapse_guard', ip => $entry->{ip} };
+            }
+        }
     }
 
     # Hit threshold handling (default 1 = immediate ban; honeypot and burst-scan hits always ban immediately)
@@ -767,6 +821,8 @@ sub write_status {
         rss_mib         => $rss_mib,
         enabled         => TrapGuard::Config::to_bool($cfg->{enabled}) ? JSON::PP::true : JSON::PP::false,
         dry_run         => TrapGuard::Config::to_bool($cfg->{dry_run}) ? JSON::PP::true : JSON::PP::false,
+        paused_until    => int($cfg->{paused_until} || 0),
+        paused_remaining_sec => (int($cfg->{paused_until} || 0) > CORE::time() ? (int($cfg->{paused_until}) - CORE::time()) : 0),
         ban_mode        => $cfg->{ban_mode} || 'permanent',
         driver          => $self->{fw} ? $self->{fw}->driver() : 'unknown',
         watched_files   => $self->{watcher} ? $self->{watcher}->watched_count() : 0,
@@ -843,6 +899,32 @@ sub step {
     if (($now - $self->{_last_ip_watch}) >= 15) {
         $self->{_last_ip_watch} = $now;
         $self->_check_ip_file_changes();
+    }
+
+    # Refresh Dynamic DNS allow_hostnames every 10 minutes
+    if (ref($self->{config}{allow_hostnames}) eq 'ARRAY' && @{$self->{config}{allow_hostnames}}
+        && ($now - ($self->{_last_dns_allow} || 0)) >= 600)
+    {
+        $self->{_last_dns_allow} = $now;
+        my $new_ips = $self->_resolve_allow_hostnames($self->{config}{allow_hostnames});
+        if (join(',', @{$new_ips}) ne join(',', @{$self->{_dyn_allow_ips} || []})) {
+            $self->{_dyn_allow_ips} = $new_ips;
+            $self->{ip_guard}{extra_allowlist} = $new_ips;
+            $self->{ip_guard}->reload();
+            $self->log_msg('info', 'Refreshed Dynamic DNS allow_hostnames (' . scalar(@{$new_ips}) . ' IP(s))');
+        }
+    }
+
+    # Self-healing firewall chain check every 5 minutes (recovers if Docker/UFW flushed chains)
+    if ($self->{fw} && ($now - ($self->{_last_chain_chk} || 0)) >= 300) {
+        $self->{_last_chain_chk} = $now;
+        eval { $self->{fw}->verify_chains(); };
+    }
+
+    # Optional external heartbeat push (Uptime Kuma / Healthchecks.io) every 5 minutes
+    if (($self->{config}{heartbeat_url} // '') ne '' && ($now - ($self->{_last_hb_push} || 0)) >= 300) {
+        $self->{_last_hb_push} = $now;
+        $self->_push_heartbeat_async($self->{config}{heartbeat_url});
     }
 
     if (($now - $self->{_last_status}) >= 10) {
@@ -975,7 +1057,8 @@ sub _run_daily_master_sync_async {
     return 1;
 }
 
-# Non-blocking, rate-limited webhook alert (Slack/Discord/generic JSON compatible)
+# Non-blocking, rate-limited multi-platform webhook alert
+# Auto-detects Discord, Slack, Microsoft Teams, Telegram, or Generic JSON!
 sub _send_webhook_async {
     my ($self, $event_type, $data) = @_;
     my $url = $self->{config}{webhook_url} // '';
@@ -985,17 +1068,53 @@ sub _send_webhook_async {
     return 0 if ($now - ($self->{_last_webhook_ts}{$event_type} || 0)) < 15;
     $self->{_last_webhook_ts}{$event_type} = $now;
 
-    my $text = $data->{title} || "TrapGuard Alert ($event_type)";
+    my $title = $data->{title} || "TrapGuard Alert ($event_type)";
+    my $text  = $title;
     $text .= " — $data->{message}" if $data->{message};
     $text .= " ($data->{ip} hit $data->{path} via $data->{rule} on $data->{domain})" if $data->{ip};
 
-    my $payload = JSON::PP->new->utf8->canonical->encode({
-        event   => $event_type,
-        text    => $text,     # Slack-compatible
-        content => $text,     # Discord-compatible
-        ts      => $now,
-        details => $data,
-    });
+    my $body_obj;
+    if ($url =~ m{discord(?:app)?\.com/api/webhooks/}i) {
+        my @fields;
+        push @fields, { name => 'IP Address', value => "`$data->{ip}`",     inline => JSON::PP::true } if $data->{ip};
+        push @fields, { name => 'Rule',       value => "`$data->{rule}`",   inline => JSON::PP::true } if $data->{rule};
+        push @fields, { name => 'Domain',     value => "$data->{domain}",   inline => JSON::PP::true } if $data->{domain};
+        push @fields, { name => 'Path',       value => "`$data->{path}`",   inline => JSON::PP::false } if $data->{path};
+        $body_obj = {
+            username => 'TrapGuard Firewall',
+            embeds   => [{
+                title       => $title,
+                description => $data->{message} || "Blocked attacker via TrapGuard Firewall.",
+                color       => ($event_type eq 'circuit_breaker' ? 15105570 : 14423100),
+                fields      => \@fields,
+                footer      => { text => 'TrapGuard Firewall' },
+            }],
+        };
+    }
+    elsif ($url =~ m{webhook\.office\.com|logic\.azure\.com}i) {
+        $body_obj = {
+            '@type'    => 'MessageCard',
+            '@context' => 'http://schema.org/extensions',
+            themeColor => 'DC2626',
+            summary    => $title,
+            sections   => [{ activityTitle => $title, text => $text }],
+        };
+    }
+    elsif ($url =~ m{api\.telegram\.org/bot}i) {
+        $body_obj = { text => $text };
+    }
+    else {
+        # Slack + Generic JSON compatible
+        $body_obj = {
+            event   => $event_type,
+            text    => $text,
+            content => $text,
+            ts      => $now,
+            details => $data,
+        };
+    }
+
+    my $payload = JSON::PP->new->utf8->canonical->encode($body_obj);
 
     # Cap concurrent forked webhook processes to prevent fork storms
     return 0 if scalar(keys %{$self->{_webhook_pids} || {}}) >= 4;
@@ -1005,7 +1124,7 @@ sub _send_webhook_async {
     if ($pid == 0) {
         eval {
             require HTTP::Tiny;
-            my $http = HTTP::Tiny->new(timeout => 4, verify_SSL => 0);
+            my $http = HTTP::Tiny->new(timeout => 4, verify_SSL => 1);
             $http->post($url, {
                 headers => { 'Content-Type' => 'application/json', 'User-Agent' => "TrapGuard/$TrapGuard::Config::VERSION" },
                 content => $payload,
@@ -1015,6 +1134,42 @@ sub _send_webhook_async {
     }
     $self->{_webhook_pids}{$pid} = $now;
     return 1;
+}
+
+sub _push_heartbeat_async {
+    my ($self, $url) = @_;
+    return 0 unless defined $url && $url =~ m{\Ahttps?://\S+\z}i;
+    return 0 if scalar(keys %{$self->{_webhook_pids} || {}}) >= 4;
+    my $pid = fork();
+    return 0 unless defined $pid;
+    if ($pid == 0) {
+        eval {
+            require HTTP::Tiny;
+            HTTP::Tiny->new(timeout => 4, verify_SSL => 1)->get($url);
+        };
+        POSIX::_exit(0);
+    }
+    $self->{_webhook_pids}{$pid} = CORE::time();
+    return 1;
+}
+
+sub _resolve_allow_hostnames {
+    my ($self, $hosts) = @_;
+    return [] unless ref($hosts) eq 'ARRAY' && @{$hosts};
+    require Socket;
+    my (@ips, %seen);
+    for my $h (@{$hosts}) {
+        next unless defined $h && $h =~ /\A[A-Za-z0-9.\-]{2,253}\z/;
+        my ($err, @res) = eval { Socket::getaddrinfo($h, '', { socktype => Socket::SOCK_STREAM() }) };
+        next if $@ || $err;
+        for my $ai (@res) {
+            my ($gerr, $ip) = Socket::getnameinfo($ai->{addr}, Socket::NI_NUMERICHOST());
+            next if $gerr || !defined $ip;
+            my $norm = TrapGuard::IP::normalize_ip($ip) or next;
+            push @ips, $norm unless $seen{$norm}++;
+        }
+    }
+    return \@ips;
 }
 
 sub _snapshot_ip_files {
@@ -1076,6 +1231,12 @@ sub run {
     my $nice_inc = defined $self->{config}{daemon_nice} ? int($self->{config}{daemon_nice}) : 5;
     if ($nice_inc > 0 && $nice_inc <= 19) {
         eval { POSIX::nice($nice_inc); };
+    }
+
+    # Restore any unexpired persisted iptables bans on startup (survives server reboots!)
+    if ($self->{fw} && $self->{fw}->driver() eq 'iptables') {
+        my $restored = eval { $self->{fw}->restore_persisted_bans(); } || 0;
+        $self->log_msg('info', "Restored $restored persisted iptables ban(s) after boot") if $restored > 0;
     }
 
     $self->log_msg('info', "TrapGuard daemon started (PID=$$, nice=+$nice_inc)");

@@ -6,7 +6,7 @@ Options -Indexes
     RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
 
     # Block direct web access to internal PHP libraries, cron jobs, seeds, or fallback storage
-    RewriteRule ^(?:lib|data|storage|cron_enrich_ips\.php)(?:/|$) - [F,L]
+    RewriteRule ^(?:lib|data|storage|cron_enrich_ips\.php|cron_sync_whitelists\.php)(?:/|$) - [F,L]
 
     # Route all non-file requests through index.php
     RewriteCond %{REQUEST_FILENAME} !-f
