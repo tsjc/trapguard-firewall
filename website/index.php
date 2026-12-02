@@ -167,6 +167,54 @@ if ($path === '/feeds/blocklist.csv') {
     exit;
 }
 
+if ($path === '/feeds/blocklist-detailed.txt') {
+    $rows     = $store->queryBlacklist(['status' => 'blocked', 'limit' => 50000]);
+    $intelMap = $store->getIpIntelMap(array_map(fn($r) => (string)$r['ip'], $rows));
+    $lines    = [
+        "# $siteName — Annotated Plaintext Master Blocklist (" . count($rows) . " active IPs)",
+        "# Generated: " . gmdate('Y-m-d\TH:i:s\Z'),
+        "# Columns: IP | COUNTRY | CONNECTION_TYPE | PROXY | ISP | HITS | LAST_RULE",
+        "# For pure IP-per-line CSF/firewall import use: $pubUrl/feeds/blocklist.txt",
+    ];
+    foreach ($rows as $r) {
+        $ip  = (string)$r['ip'];
+        $in  = $intelMap[$ip] ?? [];
+        $cc  = strtoupper((string)($in['country_code'] ?? $r['country_code'] ?? '--'));
+        $ct  = (string)($in['connection_type'] ?? 'Unknown');
+        $prx = !empty($in['open_proxies'])
+            ? implode(',', array_map(fn($p) => (string)($p['label'] ?? ''), (array)$in['open_proxies']))
+            : (!empty($in['is_proxy_intel']) ? 'VPN/Proxy' : 'None');
+        $isp = str_replace('|', '/', (string)($in['isp'] ?? '-'));
+        $lines[] = sprintf("%s | %s | %s | %s | %s | %d | %s",
+            $ip, $cc, $ct, $prx, $isp, (int)($r['hit_count'] ?? 0), (string)($r['last_reason'] ?? '-')
+        );
+    }
+    sendConditionalText(implode("\n", $lines) . "\n", 'text/plain; charset=utf-8');
+}
+
+if (preg_match('#^/feeds/(proxies|datacenter|isp|mobile)\.txt$#', $path, $fm)) {
+    $want = $fm[1];
+    $rows = $store->queryBlacklist(['status' => 'blocked', 'limit' => 50000]);
+    $intelMap = $store->getIpIntelMap(array_map(fn($r) => (string)$r['ip'], $rows));
+    $matchedIps = [];
+    foreach ($rows as $r) {
+        $ip = (string)$r['ip'];
+        $in = $intelMap[$ip] ?? null;
+        if (!is_array($in)) continue;
+        if ($want === 'proxies') {
+            if (!empty($in['has_any_proxy']) || !empty($in['is_proxy_intel']) || ($in['conn_slug'] ?? '') === 'vpn_proxy') {
+                $matchedIps[] = $ip;
+            }
+        } elseif (($in['conn_slug'] ?? '') === $want) {
+            $matchedIps[] = $ip;
+        }
+    }
+    $body = "# $siteName — Plaintext " . strtoupper($want) . " Attacker Blocklist (" . count($matchedIps) . " IPs)\n"
+          . "# Generated: " . gmdate('Y-m-d\TH:i:s\Z') . "\n"
+          . implode("\n", $matchedIps) . "\n";
+    sendConditionalText($body, 'text/plain; charset=utf-8');
+}
+
 if ($path === '/feeds/nftables.txt') {
     $ips = $store->exportActiveIps();
     $v4 = array_values(array_filter($ips, fn($ip) => !str_contains($ip, ':')));
@@ -780,7 +828,7 @@ if ($path === '/' || $path === '/index.php' || $path === '/index.html') {
     exit;
 }
 
-if ($path === '/status') {
+if ($path === '/status' || $path === '/stats') {
     echo PortalViews::renderStatusPage($store, $pubUrl, $siteName);
     exit;
 }

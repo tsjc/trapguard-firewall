@@ -42,7 +42,7 @@ final class PortalViews
         return '<span class="tp-risk tp-risk-clean">0% CLEAN</span>';
     }
 
-    private static function connTypeBadge(?array $intel): string
+    public static function connTypeBadge(?array $intel): string
     {
         if (!is_array($intel) || empty($intel['connection_type'])) return '';
         $slug = (string)($intel['conn_slug'] ?? '');
@@ -53,7 +53,7 @@ final class PortalViews
         return '<span class="tp-conn-tag ' . $cls . '">' . self::esc($lbl) . '</span>';
     }
 
-    private static function proxyBadges(?array $intel): string
+    public static function proxyBadges(?array $intel): string
     {
         if (!is_array($intel) || empty($intel['open_proxies'])) return '';
         $parts = [];
@@ -191,7 +191,7 @@ final class PortalViews
       {$nav('rules', '/rules', 'Master Rules')}
       {$nav('feeds', '/feeds', 'Feeds &amp; API')}
       {$nav('appeal', '/appeal', 'Delist')}
-      {$nav('status', '/status', 'Status')}
+      {$nav('status', '/status', 'Stats &amp; Status')}
       {$nav('admin', '/admin', 'Admin')}
     </nav>
     <div style="display:flex;align-items:center;gap:8px">
@@ -735,7 +735,8 @@ HTML;
         $h .= '</div>';
 
         $h .= '<div class="tp-card" style="min-width:0"><div class="tp-card-head"><div><h2>Attack Log for <span class="tp-mono">' . self::esc($date) . '</span> (UTC)</h2>'
-            . '<p class="tp-muted" style="margin-bottom:0">' . count($events) . ' incident(s) logged across all platforms.</p></div></div>'
+            . '<p class="tp-muted" style="margin-bottom:0">' . count($events) . ' incident(s) logged across all platforms.</p></div>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/blocklist.txt">Plaintext List (.txt)</a></div>'
             . '<form method="get" action="/daily/' . rawurlencode($date) . '" class="tp-filter-row">'
             . '<input type="text" name="search" value="' . self::esc($search) . '" placeholder="Filter IP, path, rule, or User-Agent..." class="tp-input tp-grow">'
             . '<button type="submit" class="tp-btn tp-btn-primary">Filter</button></form>';
@@ -743,13 +744,55 @@ HTML;
         if (!$events) {
             $h .= '<div class="tp-empty">No attack events recorded for ' . self::esc($date) . '.</div>';
         } else {
-            $h .= '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>Time (UTC)</th><th>IP Address</th><th>Platform</th><th>Attempted Action &amp; Path</th></tr></thead><tbody>';
+            $evIps    = array_values(array_unique(array_map(fn($e) => (string)($e['ip'] ?? ''), $events)));
+            $intelMap = $store->getIpIntelMap($evIps);
+            $geoMap   = $store->resolveCountries($evIps, 4);
+
+            // Daily summary strip: Proxy / Datacenter / ISP / Mobile + top countries for this day
+            $dTypes = ['vpn_proxy' => 0, 'datacenter' => 0, 'isp' => 0, 'mobile' => 0, 'open_proxy' => 0];
+            $dCountries = [];
+            foreach ($evIps as $eip) {
+                $in = $intelMap[$eip] ?? null;
+                if (is_array($in)) {
+                    $sl = (string)($in['conn_slug'] ?? '');
+                    if (isset($dTypes[$sl])) $dTypes[$sl]++;
+                    if (!empty($in['has_any_proxy'])) $dTypes['open_proxy']++;
+                }
+                $ccD = strtoupper((string)($in['country_code'] ?? $geoMap[$eip]['cc'] ?? ''));
+                if ($ccD !== '') $dCountries[$ccD] = ($dCountries[$ccD] ?? 0) + 1;
+            }
+            arsort($dCountries);
+            $h .= '<div class="tp-chips tp-mb-sm">'
+                . '<span class="tp-conn-tag tp-conn-proxy">VPN/Proxy: ' . (int)$dTypes['vpn_proxy'] . '</span>'
+                . ($dTypes['open_proxy'] > 0 ? '<span class="tp-proxy-open">Open Proxy: ' . (int)$dTypes['open_proxy'] . '</span>' : '')
+                . '<span class="tp-conn-tag tp-conn-dc">Datacenter: ' . (int)$dTypes['datacenter'] . '</span>'
+                . '<span class="tp-conn-tag tp-conn-isp">ISP: ' . (int)$dTypes['isp'] . '</span>'
+                . '<span class="tp-conn-tag tp-conn-mob">Mobile: ' . (int)$dTypes['mobile'] . '</span>';
+            foreach (array_slice($dCountries, 0, 5, true) as $ccD => $cntD) {
+                $h .= '<a class="tp-country-tag" style="text-decoration:none" href="/country/' . rawurlencode($ccD) . '">' . Store::countryFlagHtml($ccD) . ' ' . self::esc($ccD) . ' · ' . (int)$cntD . '</a>';
+            }
+            $h .= '</div>';
+
+            $h .= '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>Time (UTC)</th><th>IP, Country &amp; Network</th><th>Platform</th><th>Attempted Action &amp; Path</th></tr></thead><tbody>';
             foreach ($events as $ev) {
                 $sp  = Store::sanitizePublicPath((string)($ev['path'] ?? '/'));
                 $cls = Store::classifyAttack((string)($ev['rule'] ?? ''), $sp, (string)($ev['user_agent'] ?? ''));
                 $t   = str_replace('Z', '', preg_replace('/^\d{4}-\d{2}-\d{2}T/', '', (string)($ev['iso_time'] ?? '')));
+                $eip = (string)($ev['ip'] ?? '');
+                $in  = $intelMap[$eip] ?? null;
+                $cc  = strtoupper((string)($in['country_code'] ?? $geoMap[$eip]['cc'] ?? ''));
+                $cn  = (string)($in['country'] ?? $geoMap[$eip]['country'] ?? '');
+                $tags = [];
+                if ($cc !== '') $tags[] = '<span class="tp-country-tag">' . Store::countryFlagHtml($cc) . ' ' . self::esc($cc . ($cn ? " · $cn" : '')) . '</span>';
+                $cb = self::connTypeBadge($in);
+                if ($cb !== '') $tags[] = $cb;
+                $pb = self::proxyBadges($in);
+                if ($pb !== '') $tags[] = $pb;
+                $tagsHtml = $tags ? '<div class="tp-chips" style="margin-top:4px;gap:4px">' . implode(' ', $tags) . '</div>' : '';
+                $ispLine  = is_array($in) && !empty($in['isp']) ? '<div class="tp-sub">' . self::esc(mb_strimwidth((string)$in['isp'], 0, 34, '...')) . '</div>' : '';
+
                 $h .= '<tr><td class="tp-mono tp-nowrap tp-dim">' . self::esc($t) . '</td>'
-                    . '<td class="tp-nowrap"><a class="tp-ip-link" href="/ip/' . rawurlencode((string)$ev['ip']) . '">' . self::esc((string)$ev['ip']) . '</a></td>'
+                    . '<td><a class="tp-ip-link" href="/ip/' . rawurlencode($eip) . '">' . self::esc($eip) . '</a>' . $tagsHtml . $ispLine . '</td>'
                     . '<td><span class="tp-chip">' . self::esc((string)($ev['platform'] ?? 'Linux')) . '</span></td>'
                     . '<td class="tp-break"><div style="margin-bottom:4px">' . self::sevBadge($cls['severity'], $cls['category']) . ' <span class="tp-rule">' . self::esc((string)($ev['rule'] ?? '-')) . '</span></div>'
                     . '<div class="tp-sub"><code>' . self::esc(((string)($ev['method'] ?? 'GET')) . ' ' . $sp) . '</code>'
@@ -897,6 +940,8 @@ HTML;
            . '<a class="tp-feed-btn" href="/feeds/rules.txt"><strong>/feeds/rules.txt</strong><small>662+ Master rules (13 categories)</small></a>'
            . '<a class="tp-feed-btn" href="/api/rules/categories"><strong>/api/rules/categories</strong><small>Modular categories JSON</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.txt"><strong>/feeds/blocklist.txt</strong><small>Plaintext IPs (CSF ready)</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/blocklist-detailed.txt"><strong>/feeds/blocklist-detailed.txt</strong><small>Plaintext IP + Country + Proxy/ISP</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/proxies.txt"><strong>/feeds/proxies.txt</strong><small>Plaintext VPN / Proxy IPs only</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.json"><strong>/feeds/blocklist.json</strong><small>JSON feed with risk scores</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.csv"><strong>/feeds/blocklist.csv</strong><small>CSV export (SIEM / Excel)</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/nginx-deny.txt"><strong>/feeds/nginx-deny.txt</strong><small>NGINX deny directives</small></a>'
@@ -997,26 +1042,100 @@ HTML;
 
     public static function renderStatusPage(Store $store, string $pubUrl, string $siteName): string
     {
-        $stats = $store->computeStats();
+        $stats     = $store->computeStats();
+        $intelStat = $store->intelStats();
+        $countries = $store->countryBreakdown();
         [, $rmeta] = $store->getMasterRules();
         $s = $store->getSecuritySettings();
-        $h = '<div class="tp-container tp-main"><div class="tp-card tp-mb">'
-           . '<div class="tp-card-head"><div><h2>System Health &amp; Threat Feed Status</h2>'
-           . '<p class="tp-muted" style="margin:0">Live operational telemetry for <code>' . self::esc($pubUrl) . '</code></p></div>'
-           . '<span class="tp-status-ok">ALL SYSTEMS OPERATIONAL</span></div>'
-           . '<div class="tp-meta-grid">'
-           . '<div class="tp-meta-tile"><span>Active Blocked IPs</span><strong class="tp-mono">' . (int)$stats['active_blacklisted'] . '</strong></div>'
-           . '<div class="tp-meta-tile"><span>Master Rules Published</span><strong class="tp-mono">' . (int)($rmeta['rule_count'] ?? 0) . '</strong></div>'
-           . '<div class="tp-meta-tile"><span>Master Rules SHA-256</span><strong class="tp-mono">' . self::esc(substr((string)($rmeta['sha256'] ?? '-'), 0, 16)) . '</strong></div>'
-           . '<div class="tp-meta-tile"><span>Registered Servers</span><strong class="tp-mono">' . (int)$stats['connected_nodes'] . '</strong></div>'
-           . '<div class="tp-meta-tile"><span>Log-Watcher Proof Gate</span><strong class="tp-mono">' . (!empty($s['require_log_proof']) ? 'ENFORCED (HMAC + Log)' : 'OPTIONAL') . '</strong></div>'
-           . '<div class="tp-meta-tile"><span>Probation Quorum</span><strong class="tp-mono">' . (int)($s['quorum_required'] ?? 2) . ' distinct /24 subnets</strong></div>'
-           . '<div class="tp-meta-tile"><span>IP Auto-Decay Window</span><strong class="tp-mono">' . (int)($s['ip_decay_days'] ?? 90) . ' days</strong></div>'
-           . '<div class="tp-meta-tile"><span>UTC Server Time</span><strong class="tp-mono">' . gmdate('Y-m-d H:i:s') . 'Z</strong></div>'
-           . '</div>'
-           . '<div style="margin-top:16px"><div class="tp-kicker">EMBEDDABLE STATUS BADGE</div><img src="/badge.svg" alt="TrapGuard Firewall Live Status Badge" style="vertical-align:middle;margin-right:10px"><code>&lt;img src="' . self::esc($pubUrl) . '/badge.svg"&gt;</code></div>'
-           . '</div></div>';
-        return self::shell("System Status — $siteName", 'status', $h, $siteName);
+
+        $enr   = max(1, (int)($intelStat['enriched_ips'] ?? 0));
+        $ct    = (array)($intelStat['connection_types'] ?? []);
+        $nDc   = (int)($ct['datacenter'] ?? 0);
+        $nVpn  = (int)($ct['vpn_proxy']  ?? 0);
+        $nIsp  = (int)($ct['isp']        ?? 0);
+        $nMob  = (int)($ct['mobile']     ?? 0);
+        $nOpen = (int)($intelStat['open_proxy_ips'] ?? 0);
+        $pct   = fn(int $n) => (int)round(($n / $enr) * 100);
+
+        $h = '<div class="tp-container tp-main">';
+
+        // 1. Live Threat Intelligence & Network Breakdown Card
+        $h .= '<div class="tp-card tp-mb"><div class="tp-card-head"><div><h2>Global Threat Stats &amp; Network Intelligence</h2>'
+            . '<p class="tp-muted" style="margin:0">Live breakdown of active attackers by connection type (Proxy, Datacenter, ISP, Mobile) and worst offending countries. Updated automatically every 30 minutes.</p></div>'
+            . '<span class="tp-status-ok">ALL SYSTEMS OPERATIONAL</span></div>'
+            . '<div class="tp-meta-grid" style="margin-top:0">'
+            . '<div class="tp-meta-tile"><span>Active Blocked IPs</span><strong class="tp-mono">' . (int)$stats['active_blacklisted'] . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>VPN / Proxy Attackers</span><strong class="tp-mono">' . $nVpn . ' (' . $pct($nVpn) . '%)</strong></div>'
+            . '<div class="tp-meta-tile"><span>Open Proxy (SOCKS/HTTP/S)</span><strong class="tp-mono">' . $nOpen . ' confirmed</strong></div>'
+            . '<div class="tp-meta-tile"><span>Datacenter / Hosting</span><strong class="tp-mono">' . $nDc . ' (' . $pct($nDc) . '%)</strong></div>'
+            . '<div class="tp-meta-tile"><span>Residential / ISP</span><strong class="tp-mono">' . $nIsp . ' (' . $pct($nIsp) . '%)</strong></div>'
+            . '<div class="tp-meta-tile"><span>Mobile Carrier</span><strong class="tp-mono">' . $nMob . ' (' . $pct($nMob) . '%)</strong></div>'
+            . '<div class="tp-meta-tile"><span>Blocked Today (UTC)</span><strong class="tp-mono">' . (int)$stats['today_blocks'] . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>Last 30-Min Intel Scan</span><strong class="tp-mono">' . self::esc((string)($intelStat['last_cron_at'] ?: 'Pending')) . '</strong></div>'
+            . '</div>'
+            . '<div style="margin-top:14px" class="tp-chips">'
+            . '<a class="tp-btn tp-btn-sm tp-btn-dark" href="/feeds/blocklist.txt">Plaintext Blocklist (.txt)</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/blocklist-detailed.txt">Annotated Plaintext (IP + Country + Proxy/ISP)</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/proxies.txt">Proxy IPs Plaintext (.txt)</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/stats">Stats JSON</a>'
+            . '</div></div>';
+
+        // 2. Worst Attacking Countries + Top Attacking ISPs
+        $h .= '<div class="tp-grid-2 tp-mb">';
+        $h .= '<div class="tp-card"><div class="tp-card-head"><div><h2>Worst Attacking Countries</h2>'
+            . '<p class="tp-muted" style="margin:0">Ranked by unique actively blacklisted attacker IPs.</p></div>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/countries">All Countries &rarr;</a></div>';
+        if ($countries) {
+            $topC = array_slice($countries, 0, 12);
+            $maxC = max(1, (int)$topC[0]['count']);
+            $h .= '<div class="tp-bars">';
+            foreach ($topC as $c) {
+                $w = max(6, (int)round(((int)$c['count'] / $maxC) * 100));
+                $h .= '<a class="tp-bar-row" href="/country/' . rawurlencode((string)$c['cc']) . '">'
+                    . '<div class="tp-bar-head"><span>' . Store::countryFlagHtml((string)$c['cc']) . ' ' . self::esc($c['cc'] . ' · ' . $c['country']) . '</span><strong>' . (int)$c['count'] . ' IPs</strong></div>'
+                    . '<div class="tp-bar-track"><div class="tp-bar-fill" style="width:' . $w . '%"></div></div></a>';
+            }
+            $h .= '</div>';
+        } else {
+            $h .= '<div class="tp-empty-sm">Country rankings populate automatically as IPs are enriched.</div>';
+        }
+        $h .= '</div>';
+
+        $topIsps = (array)($intelStat['top_isps'] ?? []);
+        $h .= '<div class="tp-card"><h2>Top Attacking ISPs &amp; Networks</h2>'
+            . '<p class="tp-muted">Hosting providers, VPN networks, and ISPs originating the most confirmed attacks.</p>';
+        if ($topIsps) {
+            $maxI = max(1, (int)$topIsps[0]['count']);
+            $h .= '<div class="tp-bars">';
+            foreach (array_slice($topIsps, 0, 12) as $it) {
+                $w = max(6, (int)round(((int)$it['count'] / $maxI) * 100));
+                $h .= '<a class="tp-bar-row" href="/?search=' . rawurlencode((string)$it['isp']) . '">'
+                    . '<div class="tp-bar-head"><span>' . self::esc((string)$it['isp']) . '</span><strong>' . (int)$it['count'] . ' IPs</strong></div>'
+                    . '<div class="tp-bar-track"><div class="tp-bar-fill" style="width:' . $w . '%"></div></div></a>';
+            }
+            $h .= '</div>';
+        } else {
+            $h .= '<div class="tp-empty-sm">ISP rankings populate automatically every 30 minutes.</div>';
+        }
+        $h .= '</div></div>';
+
+        // 3. System Health & Feed Integrity
+        $h .= '<div class="tp-card tp-mb"><h2>System Health &amp; Feed Integrity</h2>'
+            . '<p class="tp-muted">Live operational telemetry for <code>' . self::esc($pubUrl) . '</code></p>'
+            . '<div class="tp-meta-grid">'
+            . '<div class="tp-meta-tile"><span>Master Rules Published</span><strong class="tp-mono">' . (int)($rmeta['rule_count'] ?? 0) . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>Master Rules SHA-256</span><strong class="tp-mono">' . self::esc(substr((string)($rmeta['sha256'] ?? '-'), 0, 16)) . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>Registered Servers</span><strong class="tp-mono">' . (int)$stats['connected_nodes'] . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>Log-Watcher Proof Gate</span><strong class="tp-mono">' . (!empty($s['require_log_proof']) ? 'ENFORCED (HMAC + Log)' : 'OPTIONAL') . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>Probation Quorum</span><strong class="tp-mono">' . (int)($s['quorum_required'] ?? 2) . ' distinct /24 subnets</strong></div>'
+            . '<div class="tp-meta-tile"><span>IP Auto-Decay Window</span><strong class="tp-mono">' . ((int)($s['ip_decay_days'] ?? 0) > 0 ? (int)$s['ip_decay_days'] . ' days' : 'Off (manual prune)') . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>Enriched Coverage</span><strong class="tp-mono">' . (int)($intelStat['enriched_ips'] ?? 0) . ' / ' . (int)($intelStat['active_ips'] ?? 0) . ' IPs</strong></div>'
+            . '<div class="tp-meta-tile"><span>UTC Server Time</span><strong class="tp-mono">' . gmdate('Y-m-d H:i:s') . 'Z</strong></div>'
+            . '</div>'
+            . '<div style="margin-top:16px"><div class="tp-kicker">EMBEDDABLE STATUS BADGE</div><img src="/badge.svg" alt="TrapGuard Firewall Live Status Badge" style="vertical-align:middle;margin-right:10px"><code>&lt;img src="' . self::esc($pubUrl) . '/badge.svg"&gt;</code></div>'
+            . '</div></div>';
+
+        return self::shell("Threat Stats, Worst Countries & System Status — $siteName", 'status', $h, $siteName);
     }
 
     public static function renderCpanelPage(Store $store, string $pubUrl, string $siteName): string

@@ -76,11 +76,82 @@ my @YANDEXBOT_CIDRS = (
     '2a02:6b8::/29',
 );
 
-# Core public DNS resolvers + official Googlebot, Bingbot, YandexBot & Applebot ranges
+# Official OpenAI / ChatGPT ranges (collapsed from https://openai.com/searchbot.json
+# & https://openai.com/gptbot.json; chatgpt-user.json also refreshed via sync-crawlers)
+my @OPENAI_CIDRS = (
+    '4.227.36.0/25',       '13.66.216.176/28',    '20.14.99.96/28',      '20.25.151.224/28',
+    '20.42.10.176/28',     '20.125.66.80/28',     '20.168.18.32/28',     '20.169.6.224/28',
+    '20.169.7.48/28',      '20.169.77.0/25',      '20.171.53.224/28',    '20.171.123.64/28',
+    '20.171.206.0/23',     '23.102.145.48/28',    '40.67.175.0/25',      '40.90.214.16/28',
+    '51.8.102.0/24',       '52.230.152.0/24',     '74.7.175.128/25',     '74.7.227.0/24',
+    '74.7.228.0/23',       '74.7.230.0/25',       '74.7.241.0/24',       '74.7.242.0/23',
+    '74.7.244.0/25',       '104.210.140.128/28',  '132.196.86.0/24',     '135.234.64.0/24',
+    '172.182.193.80/28',   '172.182.193.224/28',  '172.182.194.32/28',   '172.182.194.144/28',
+    '172.182.195.48/28',   '172.182.202.0/25',    '172.182.207.0/25',    '172.182.209.208/28',
+    '172.182.211.192/28',  '172.182.213.192/28',  '172.182.224.0/28',    '172.203.190.80/28',
+    '172.203.190.112/28',  '172.203.190.128/28',
+);
+
+# Official Anthropic / Claude crawler ranges (all 14 prefixes from https://claude.com/crawling/bots.json)
+my @CLAUDE_CIDRS = (
+    '34.152.124.140/32',   '34.153.21.190/32',    '34.162.27.34/32',     '34.162.86.102/32',
+    '34.162.90.102/32',    '34.162.111.78/32',    '34.162.153.71/32',    '34.162.191.81/32',
+    '34.162.230.222/32',   '34.162.244.71/32',    '34.186.252.4/32',     '136.79.143.251/32',
+    '136.83.20.215/32',    '216.73.216.0/22',
+);
+
+# Official Google Special Crawlers & Gemini / User-Triggered Google Fetchers
+# (collapsed from special-crawlers.json & user-triggered-fetchers-google.json)
+my @GOOGLE_GEMINI_CIDRS = (
+    '64.233.172.0/23',     '66.102.6.0/23',       '66.102.8.0/23',       '66.249.80.0/22',
+    '66.249.84.0/24',      '66.249.85.0/25',      '66.249.85.128/26',    '66.249.87.0/24',
+    '66.249.88.0/22',      '66.249.92.0/23',      '72.14.199.0/24',      '74.125.148.0/23',
+    '74.125.150.0/25',     '74.125.150.128/26',   '74.125.150.192/27',   '74.125.151.0/24',
+    '74.125.208.0/24',     '74.125.209.0/25',     '74.125.209.128/26',   '74.125.209.192/27',
+    '74.125.210.0/24',     '74.125.211.0/25',     '74.125.212.0/24',     '74.125.213.0/25',
+    '74.125.214.0/23',     '74.125.216.0/22',     '108.177.2.0/24',      '142.250.32.0/24',
+    '142.250.33.0/25',     '142.250.33.128/27',   '172.253.180.0/26',    '172.253.180.64/27',
+    '172.253.181.0/24',    '172.253.182.0/25',    '172.253.182.128/27',  '172.253.183.0/24',
+    '192.178.8.0/25',      '192.178.8.128/27',    '192.178.9.0/24',      '192.178.10.0/25',
+    '192.178.10.128/27',   '192.178.11.0/24',     '192.178.12.0/25',     '192.178.12.128/26',
+    '192.178.12.192/27',   '192.178.13.0/24',     '192.178.14.0/27',     '192.178.15.0/24',
+    '192.178.16.0/24',     '192.178.17.0/27',     '209.85.238.0/24',
+    '2001:4860:4801:2008::/64', '2001:4860:4801:200c::/63', '2001:4860:4801:2010::/60', '2001:4860:4801:2020::/59',
+    '2001:4860:4801:2040::/61', '2001:4860:4801:2048::/62', '2001:4860:4801:204c::/63', '2001:4860:4801:204e::/64',
+    '2001:4860:4801:2050::/62', '2001:4860:4801:2054::/63', '2001:4860:4801:2056::/64', '2001:4860:4801:2060::/59',
+    '2001:4860:4801:2080::/61', '2001:4860:4801:2088::/64', '2001:4860:4801:2090::/61', '2001:4860:4801:20a0::/62',
+    '2001:4860:4801:20a4::/63', '2001:4860:4801:20a6::/64', '2001:4860:4801:20b0::/62', '2001:4860:4801:20b4::/63',
+    '2001:4860:4801:20b6::/64', '2001:4860:4801:4004::/64', '2001:4860:4801:4008::/63', '2001:4860:4801:400f::/64',
+    '2001:4860:4801:4010::/64', '2001:4860:4801:4015::/64', '2001:4860:4801:4016::/63', '2001:4860:4801:4018::/64',
+    '2001:4860:4801:401a::/63', '2001:4860:4801:401c::/64', '2001:4860:4801:4020::/61', '2001:4860:4801:4028::/62',
+    '2001:4860:4801:4030::/60', '2001:4860:4801:4040::/59', '2001:4860:4801:4060::/61', '2001:4860:4801:4068::/62',
+    '2001:4860:4801:406c::/63', '2001:4860:4801:406e::/64', '2001:4860:4801:4070::/60', '2001:4860:4801:4080::/61',
+    '2001:4860:4801:4088::/62', '2001:4860:4801:4090::/62', '2001:4860:4801:4094::/63', '2001:4860:4801:4096::/64',
+    '2001:4860:4801:40a0::/62', '2001:4860:4801:40a4::/64', '2001:4860:4801:40b0::/61', '2001:4860:4801:40b8::/63',
+    '2001:4860:4801:40ba::/64', '2001:4860:4801:40c0::/62', '2001:4860:4801:40c4::/63', '2001:4860:4801:40c6::/64',
+    '2001:4860:4801:40d0::/60', '2001:4860:4801:40e0::/62', '2001:4860:4801:40f0::/60', '2001:4860:4801:4100::/61',
+    '2001:4860:4801:4110::/62', '2001:4860:4801:4114::/64', '2001:4860:4801:4120::/60', '2001:4860:4801:4130::/62',
+    '2001:4860:4801:4134::/63', '2001:4860:4801:4136::/64', '2001:4860:4801:4140::/61', '2001:4860:4801:4150::/61',
+    '2001:4860:4801:4158::/62', '2001:4860:4801:415c::/63', '2001:4860:4801:415e::/64', '2001:4860:4801:4160::/61',
+    '2001:4860:4801:4168::/62',
+);
+
+# Official Perplexity ranges (from perplexitybot.json & perplexity-user.json)
+my @PERPLEXITY_CIDRS = (
+    '3.41.218.160/29',     '3.222.232.239/32',    '3.224.62.45/32',      '18.97.1.228/32',
+    '18.97.9.96/29',       '18.97.43.80/29',      '18.210.92.235/32',    '34.193.163.52/32',
+    '44.208.221.197/32',   '107.20.236.150/32',
+);
+
+# Core public DNS resolvers + official Googlebot, Gemini, Bingbot, YandexBot, Applebot, ChatGPT, Claude & Perplexity ranges
 my @SEARCH_CRAWLER_AND_DNS_CIDRS = (
     @GOOGLEBOT_CIDRS,
+    @GOOGLE_GEMINI_CIDRS,
     @BINGBOT_CIDRS,
     @YANDEXBOT_CIDRS,
+    @OPENAI_CIDRS,
+    @CLAUDE_CIDRS,
+    @PERPLEXITY_CIDRS,
     '17.0.0.0/8',           # Official Applebot / Apple Search & Link Previews
     '1.1.1.1/32',           # Cloudflare DNS
     '1.0.0.1/32',
@@ -94,10 +165,14 @@ my @SEARCH_CRAWLER_AND_DNS_CIDRS = (
     '2001:4860:4860::8888/128', '2001:4860:4860::8844/128',
 );
 
-sub builtin_googlebot_cidrs { return [@GOOGLEBOT_CIDRS]; }
-sub builtin_bingbot_cidrs   { return [@BINGBOT_CIDRS]; }
-sub builtin_yandexbot_cidrs { return [@YANDEXBOT_CIDRS]; }
-sub builtin_crawler_cidrs   { return [@GOOGLEBOT_CIDRS, @BINGBOT_CIDRS, @YANDEXBOT_CIDRS, '17.0.0.0/8']; }
+sub builtin_googlebot_cidrs  { return [@GOOGLEBOT_CIDRS]; }
+sub builtin_gemini_cidrs     { return [@GOOGLE_GEMINI_CIDRS]; }
+sub builtin_bingbot_cidrs    { return [@BINGBOT_CIDRS]; }
+sub builtin_yandexbot_cidrs  { return [@YANDEXBOT_CIDRS]; }
+sub builtin_openai_cidrs     { return [@OPENAI_CIDRS]; }
+sub builtin_claude_cidrs     { return [@CLAUDE_CIDRS]; }
+sub builtin_perplexity_cidrs { return [@PERPLEXITY_CIDRS]; }
+sub builtin_crawler_cidrs    { return [@GOOGLEBOT_CIDRS, @GOOGLE_GEMINI_CIDRS, @BINGBOT_CIDRS, @YANDEXBOT_CIDRS, @OPENAI_CIDRS, @CLAUDE_CIDRS, @PERPLEXITY_CIDRS, '17.0.0.0/8']; }
 
 my @_COMPILED_BUILTIN_CRAWLERS;
 
@@ -107,7 +182,10 @@ sub is_search_crawler_ip {
     return 0 unless defined $family;
 
     if (!@_COMPILED_BUILTIN_CRAWLERS) {
-        @_COMPILED_BUILTIN_CRAWLERS = grep { defined } map { parse_cidr($_) } (@GOOGLEBOT_CIDRS, @BINGBOT_CIDRS, @YANDEXBOT_CIDRS, '17.0.0.0/8');
+        @_COMPILED_BUILTIN_CRAWLERS = grep { defined } map { parse_cidr($_) } (
+            @GOOGLEBOT_CIDRS, @GOOGLE_GEMINI_CIDRS, @BINGBOT_CIDRS, @YANDEXBOT_CIDRS,
+            @OPENAI_CIDRS, @CLAUDE_CIDRS, @PERPLEXITY_CIDRS, '17.0.0.0/8',
+        );
     }
     for my $cidr (@_COMPILED_BUILTIN_CRAWLERS) {
         next if $cidr->{family} != $family;
@@ -301,38 +379,51 @@ sub sync_crawler_ips {
         }
     }
 
-    # Optional DuckDuckBot live JSON feed (best-effort; never fails sync if unreachable)
-    eval {
-        my ($dok, $dbody) = $fetcher->('https://duckduckgo.com/duckduckbot.json');
-        if ($dok && defined $dbody && $dbody ne '') {
-            my $dj = eval { JSON::PP->new->utf8->decode($dbody) };
-            if (ref($dj) eq 'HASH' && ref($dj->{prefixes}) eq 'ARRAY') {
-                for my $p (@{$dj->{prefixes}}) {
-                    next unless ref($p) eq 'HASH';
-                    for my $k (qw(ipv4Prefix ipv6Prefix)) {
-                        my $c = $p->{$k};
-                        next unless defined $c && parse_cidr($c);
-                        push @cidrs, $c unless $seen{lc($c)}++;
+    # Optional official live JSON feeds (Gemini/Google special, DuckDuckBot, OpenAI/ChatGPT, Claude, Perplexity)
+    # Best-effort: never fails sync if any optional vendor feed is temporarily unreachable
+    for my $opt_url (
+        'https://developers.google.com/static/search/apis/ipranges/special-crawlers.json',
+        'https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers-google.json',
+        'https://duckduckgo.com/duckduckbot.json',
+        'https://openai.com/searchbot.json',
+        'https://openai.com/gptbot.json',
+        'https://openai.com/chatgpt-user.json',
+        'https://claude.com/crawling/bots.json',
+        'https://www.perplexity.ai/perplexitybot.json',
+        'https://www.perplexity.ai/perplexity-user.json',
+    ) {
+        eval {
+            my ($dok, $dbody) = $fetcher->($opt_url);
+            if ($dok && defined $dbody && $dbody ne '') {
+                my $dj = eval { JSON::PP->new->utf8->decode($dbody) };
+                if (ref($dj) eq 'HASH' && ref($dj->{prefixes}) eq 'ARRAY') {
+                    for my $p (@{$dj->{prefixes}}) {
+                        next unless ref($p) eq 'HASH';
+                        for my $k (qw(ipv4Prefix ipv6Prefix)) {
+                            my $c = $p->{$k};
+                            next unless defined $c && parse_cidr($c);
+                            push @cidrs, $c unless $seen{lc($c)}++;
+                        }
                     }
                 }
             }
-        }
-    };
+        };
+    }
 
-    # Always include built-in YandexBot & Applebot ranges in synced cache too
-    for my $c (@YANDEXBOT_CIDRS, '17.0.0.0/8') {
+    # Always include built-in YandexBot, Applebot, OpenAI, Claude, Gemini & Perplexity baselines in synced cache
+    for my $c (@YANDEXBOT_CIDRS, @OPENAI_CIDRS, @CLAUDE_CIDRS, @GOOGLE_GEMINI_CIDRS, @PERPLEXITY_CIDRS, '17.0.0.0/8') {
         push @cidrs, $c unless $seen{lc($c)}++;
     }
 
     if (@cidrs < 40) {
-        return (0, 'Unexpected Googlebot/Bingbot/YandexBot IP list size (' . scalar(@cidrs) . '); kept existing cache', 0);
+        return (0, 'Unexpected crawler IP list size (' . scalar(@cidrs) . '); kept existing cache', 0);
     }
     require POSIX;
     my $ts = POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime());
-    my $content = "# Official Googlebot + Bingbot + YandexBot + DuckDuckBot + Applebot IP ranges synced on $ts\n"
+    my $content = "# Official Search & AI Bot IP ranges (Googlebot, Gemini, Bingbot, YandexBot, DuckDuckBot, Applebot, ChatGPT, Claude, Perplexity) synced on $ts\n"
                 . join("\n", @cidrs) . "\n";
     TrapGuard::Config::write_file_atomic($cache_file, $content, 0644);
-    return (1, 'Synced ' . scalar(@cidrs) . " official search-bot CIDR ranges (Googlebot, Bingbot, YandexBot, DuckDuckBot, Applebot) to $cache_file", scalar(@cidrs));
+    return (1, 'Synced ' . scalar(@cidrs) . " official search & AI bot CIDR ranges (Google, Gemini, Bing, Yandex, DuckDuckGo, Apple, ChatGPT, Claude, Perplexity) to $cache_file", scalar(@cidrs));
 }
 
 sub new {
