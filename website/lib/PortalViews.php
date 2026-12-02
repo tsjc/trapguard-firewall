@@ -42,6 +42,29 @@ final class PortalViews
         return '<span class="tp-risk tp-risk-clean">0% CLEAN</span>';
     }
 
+    private static function connTypeBadge(?array $intel): string
+    {
+        if (!is_array($intel) || empty($intel['connection_type'])) return '';
+        $slug = (string)($intel['conn_slug'] ?? '');
+        $lbl  = (string)$intel['connection_type'];
+        $cls  = $slug === 'vpn_proxy' ? 'tp-conn-proxy'
+              : ($slug === 'datacenter' ? 'tp-conn-dc'
+              : ($slug === 'mobile' ? 'tp-conn-mob' : 'tp-conn-isp'));
+        return '<span class="tp-conn-tag ' . $cls . '">' . self::esc($lbl) . '</span>';
+    }
+
+    private static function proxyBadges(?array $intel): string
+    {
+        if (!is_array($intel) || empty($intel['open_proxies'])) return '';
+        $parts = [];
+        foreach (array_slice((array)$intel['open_proxies'], 0, 3) as $pr) {
+            if (!is_array($pr) || empty($pr['label'])) continue;
+            $cls = !empty($pr['open']) ? 'tp-proxy-open' : 'tp-proxy-auth';
+            $parts[] = '<span class="' . $cls . '">' . self::esc((string)$pr['label']) . '</span>';
+        }
+        return implode(' ', $parts);
+    }
+
     private static function sevBadge(string $sev, string $label): string
     {
         $cls = $sev === 'critical' ? 'tp-cat-crit' : ($sev === 'high' ? 'tp-cat-high' : 'tp-cat-med');
@@ -309,6 +332,7 @@ HTML;
         $search   = trim((string)($q['search'] ?? ''));
         $platform = (string)($q['platform'] ?? 'all');
         $category = (string)($q['category'] ?? 'all');
+        $connType = (string)($q['conn_type'] ?? 'all');
 
         $stats   = $store->computeStats();
         $cats    = $store->categoryBreakdown();
@@ -317,7 +341,7 @@ HTML;
         $subnets = $store->topSubnets(6);
         $tpaths  = $store->topPaths(6);
         [, $rmeta] = $store->getMasterRules();
-        $allRaw  = $store->queryBlacklist(['status' => 'blocked', 'search' => $search, 'platform' => $platform, 'category' => $category, 'limit' => 2500]);
+        $allRaw  = $store->queryBlacklist(['status' => 'blocked', 'search' => $search, 'platform' => $platform, 'category' => $category, 'conn_type' => $connType, 'limit' => 2500]);
         $perPage = 50;
         $total   = count($allRaw);
         $pages   = max(1, (int)ceil($total / $perPage));
@@ -454,7 +478,15 @@ HTML;
             . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds">Integration Guide &rarr;</a></div></div>';
 
         $h .= '<form method="get" action="/" class="tp-filter-row">'
-            . '<input type="text" name="search" value="' . self::esc($search) . '" placeholder="Filter by IP, probe path (/.env, backup.zip), or rule..." class="tp-input tp-grow">'
+            . '<input type="text" name="search" value="' . self::esc($search) . '" placeholder="Filter by IP, ISP, ASN, SOCKS/HTTP proxy, path, or rule..." class="tp-input tp-grow">'
+            . '<select name="conn_type" class="tp-select">'
+            . '<option value="all"' . ($connType === 'all' ? ' selected' : '') . '>All Connection Types</option>'
+            . '<option value="open_proxy"' . ($connType === 'open_proxy' ? ' selected' : '') . '>Hosting Proxy (SOCKS/HTTP/HTTPS)</option>'
+            . '<option value="vpn_proxy"' . ($connType === 'vpn_proxy' ? ' selected' : '') . '>VPN / Proxy</option>'
+            . '<option value="datacenter"' . ($connType === 'datacenter' ? ' selected' : '') . '>Datacenter / Hosting</option>'
+            . '<option value="isp"' . ($connType === 'isp' ? ' selected' : '') . '>Residential / ISP</option>'
+            . '<option value="mobile"' . ($connType === 'mobile' ? ' selected' : '') . '>Mobile Carrier</option>'
+            . '</select>'
             . '<select name="category" class="tp-select"><option value="all">All Attack Categories</option>';
         foreach ($cats as $c) {
             $sel = strcasecmp($category, $c['category']) === 0 ? ' selected' : '';
@@ -466,7 +498,7 @@ HTML;
             $h .= '<option value="' . self::esc($pl['platform']) . '"' . $sel . '>' . self::esc($pl['platform']) . '</option>';
         }
         $h .= '</select><button type="submit" class="tp-btn tp-btn-primary">Filter</button>';
-        if ($search !== '' || $category !== 'all' || $platform !== 'all') {
+        if ($search !== '' || $category !== 'all' || $platform !== 'all' || $connType !== 'all') {
             $h .= '<a href="/" class="tp-btn tp-btn-outline">Reset</a>';
         }
         $h .= '</form>';
@@ -474,20 +506,33 @@ HTML;
         if (!$rows) {
             $h .= '<div class="tp-empty"><div class="tp-empty-title">No blacklisted IPs match this filter yet</div><div class="tp-empty-sub">When connected TrapGuard servers block attackers, they appear here in real time.</div></div>';
         } else {
-            $geoMap = $store->resolveCountries(array_map(fn($r) => (string)$r['ip'], $rows), 6);
-            $h .= '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>IP Address &amp; Region</th><th>Risk &amp; Hits</th><th>What They Were Trying To Do</th><th>Platforms Targeted</th><th>Last Seen (UTC)</th><th style="text-align:right">Dossier</th></tr></thead><tbody>';
+            $geoMap   = $store->resolveCountries(array_map(fn($r) => (string)$r['ip'], $rows), 6);
+            $intelMap = $store->getIpIntelMap(array_map(fn($r) => (string)$r['ip'], $rows));
+            $h .= '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>IP Address, Network &amp; Proxy</th><th>Risk &amp; Hits</th><th>What They Were Trying To Do</th><th>Platforms Targeted</th><th>Last Seen (UTC)</th><th style="text-align:right">Dossier</th></tr></thead><tbody>';
             foreach ($rows as $r) {
                 $ipu = '/ip/' . rawurlencode($r['ip']);
                 $cls0 = Store::classifyAttack($r['last_reason'], $r['last_path'], '');
                 $catsH = implode(' ', array_map(fn($c) => self::sevBadge($cls0['severity'], $c), array_slice($r['categories'], 0, 2)));
                 $pathsH = implode(' &middot; ', array_map(fn($p) => '<code>' . self::esc($p) . '</code>', array_slice($r['paths'], 0, 3)));
                 $platsH = implode(' ', array_map(fn($p) => '<span class="tp-chip">' . self::esc($p) . '</span>', $r['platforms']));
-                $cc = strtoupper((string)($geoMap[$r['ip']]['cc'] ?? ''));
-                $cn = (string)($geoMap[$r['ip']]['country'] ?? '');
-                $geoB = $cc !== '' ? '<div style="margin-top:4px"><span class="tp-country-tag">' . Store::countryFlagHtml($cc) . ' ' . self::esc($cc . ($cn ? ' · ' . $cn : '')) . '</span></div>' : '';
+                $intel = $intelMap[$r['ip']] ?? null;
+                $cc = strtoupper((string)($intel['country_code'] ?? $geoMap[$r['ip']]['cc'] ?? ''));
+                $cn = (string)($intel['country'] ?? $geoMap[$r['ip']]['country'] ?? '');
+                $tags = [];
+                if ($cc !== '') {
+                    $tags[] = '<span class="tp-country-tag">' . Store::countryFlagHtml($cc) . ' ' . self::esc($cc . ($cn ? ' · ' . $cn : '')) . '</span>';
+                }
+                $cBadge = self::connTypeBadge($intel);
+                if ($cBadge !== '') $tags[] = $cBadge;
+                $pBadges = self::proxyBadges($intel);
+                if ($pBadges !== '') $tags[] = $pBadges;
+                $tagsHtml = $tags ? '<div class="tp-chips" style="margin-top:4px;gap:4px">' . implode(' ', $tags) . '</div>' : '';
+                $ispLine  = is_array($intel) && !empty($intel['isp'])
+                    ? '<div class="tp-sub" title="' . self::esc((string)($intel['asn'] ?? '')) . '">' . self::esc(mb_strimwidth((string)$intel['isp'], 0, 40, '...')) . '</div>'
+                    : '';
 
                 $h .= '<tr>'
-                    . '<td class="tp-nowrap"><a class="tp-ip-link" href="' . $ipu . '">' . self::esc($r['ip']) . '</a>' . $geoB . '<div class="tp-sub">First: ' . self::esc(self::shortTs($r['first_seen'])) . '</div></td>'
+                    . '<td><a class="tp-ip-link" href="' . $ipu . '">' . self::esc($r['ip']) . '</a>' . $tagsHtml . $ispLine . '<div class="tp-sub">First: ' . self::esc(self::shortTs($r['first_seen'])) . '</div></td>'
                     . '<td class="tp-nowrap">' . self::riskBadge((int)$r['risk_score']) . '<div class="tp-sub"><strong>' . (int)$r['hit_count'] . '</strong> incident(s)</div></td>'
                     . '<td class="tp-break"><div class="tp-chips" style="margin-bottom:5px">' . $catsH . '</div><div class="tp-sub">' . $pathsH . '</div></td>'
                     . '<td><div class="tp-chips">' . $platsH . '</div></td>'
@@ -499,7 +544,7 @@ HTML;
             if ($pages > 1) {
                 $h .= '<div class="tp-chips" style="margin-top:14px;justify-content:space-between">'
                     . '<span class="tp-sub">Page ' . $page . ' of ' . $pages . ' (' . $total . ' active IPs)</span><div class="tp-chips">';
-                $qbase = '/?search=' . rawurlencode($search) . '&amp;category=' . rawurlencode($category) . '&amp;platform=' . rawurlencode($platform);
+                $qbase = '/?search=' . rawurlencode($search) . '&amp;category=' . rawurlencode($category) . '&amp;platform=' . rawurlencode($platform) . '&amp;conn_type=' . rawurlencode($connType);
                 if ($page > 1) $h .= '<a class="tp-btn tp-btn-sm tp-btn-outline" href="' . $qbase . '&amp;page=' . ($page - 1) . '">&larr; Prev</a>';
                 if ($page < $pages) $h .= '<a class="tp-btn tp-btn-sm tp-btn-outline" href="' . $qbase . '&amp;page=' . ($page + 1) . '">Next &rarr;</a>';
                 $h .= '</div></div>';
@@ -599,6 +644,32 @@ HTML;
             . '<div><div class="tp-kicker">PLATFORMS ATTACKED</div><div class="tp-chips">' . implode('', array_map(fn($p) => '<span class="tp-chip">' . self::esc($p) . '</span>', $pub['platforms'])) . '</div></div>'
             . '<div><div class="tp-kicker">TRIGGERED SIGNATURES</div><div class="tp-chips">' . implode('', array_map(fn($r) => '<span class="tp-rule">' . self::esc($r) . '</span>', $pub['reasons'])) . '</div></div>'
             . '</div></div>';
+
+        // Network Type (ISP / Datacenter / Mobile / VPN) & Open Proxy Scan Card
+        $intel = $store->getIpIntel($ip);
+        if (is_array($intel)) {
+            $ccI = strtoupper((string)($intel['country_code'] ?? ''));
+            $cnI = (string)($intel['country'] ?? '');
+            $proxyHtml = !empty($intel['open_proxies'])
+                ? self::proxyBadges($intel)
+                : (!empty($intel['proxy_checked_at'])
+                    ? '<span class="tp-status-ok">No open SOCKS / HTTP / HTTPS proxy detected</span>'
+                    : '<span class="tp-chip">Queued for next 30-min proxy scan</span>');
+            $h .= '<div class="tp-card tp-mb"><div class="tp-card-head"><div>'
+                . '<h2>Network Intelligence &amp; Open Proxy Scan</h2>'
+                . '<p class="tp-muted" style="margin-bottom:0">Automated ISP/connection-type classification and SOCKS4 / SOCKS5 / HTTP / HTTPS proxy check (updated every 30 minutes).</p>'
+                . '</div><div class="tp-chips">' . self::connTypeBadge($intel) . '</div></div>'
+                . '<div class="tp-meta-grid" style="margin-top:0">'
+                . '<div class="tp-meta-tile"><span>Connection Type</span><strong>' . self::esc((string)($intel['connection_type'] ?? 'Unknown')) . '</strong></div>'
+                . '<div class="tp-meta-tile"><span>ISP / Network</span><strong>' . self::esc((string)($intel['isp'] ?: '-')) . '</strong></div>'
+                . '<div class="tp-meta-tile"><span>Organization / ASN</span><strong class="tp-mono">' . self::esc((string)($intel['asn'] ?: ($intel['org'] ?: '-'))) . '</strong></div>'
+                . '<div class="tp-meta-tile"><span>Location &amp; PTR</span><strong>' . ($ccI ? Store::countryFlagHtml($ccI) . ' ' . self::esc($ccI . ($cnI ? " · $cnI" : '')) : '-') . (!empty($intel['reverse_dns']) ? '<div class="tp-sub tp-mono">' . self::esc((string)$intel['reverse_dns']) . '</div>' : '') . '</strong></div>'
+                . '</div>'
+                . '<div style="margin-top:14px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding-top:12px;border-top:1px solid #e2e8f0">'
+                . '<div><div class="tp-kicker" style="margin-bottom:5px">PROXY DETECTION (SOCKS5 / SOCKS4 / HTTP / HTTPS)</div><div class="tp-chips">' . $proxyHtml . '</div></div>'
+                . (!empty($intel['proxy_checked_at']) ? '<div class="tp-sub tp-mono">Scanned: ' . self::esc((string)$intel['proxy_checked_at']) . '</div>' : '')
+                . '</div></div>';
+        }
 
         $rel = $store->relatedSubnetIps($ip, 12);
         if (!empty($rel['peers'])) {
@@ -1194,6 +1265,13 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monos
 .tp-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .tp-chip { display: inline-block; padding: 3px 8px; border-radius: 6px; background: #f1f5f9; border: 1px solid #e2e8f0; color: #334155; font-size: 11.5px; font-weight: 600; }
 .tp-country-tag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; background: #eef2ff; border: 1px solid #c7d2fe; color: #3730a3; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.tp-conn-tag { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 700; white-space: nowrap; border: 1px solid transparent; }
+.tp-conn-dc { background: #f1f5f9; border-color: #cbd5e1; color: #334155; }
+.tp-conn-isp { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+.tp-conn-mob { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; }
+.tp-conn-proxy { background: #fef3c7; border-color: #fcd34d; color: #92400e; }
+.tp-proxy-open { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 6px; background: #dc2626; color: #ffffff; font-size: 11px; font-weight: 800; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
+.tp-proxy-auth { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 6px; background: #9a3412; color: #ffedd5; font-size: 11px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
 .tp-plat-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 7px; background: #f8fafc; border: 1px solid #cbd5e1; color: #0f172a; font-size: 12.5px; font-weight: 600; text-decoration: none; }
 .tp-plat-chip:hover { border-color: #2563eb; background: #eff6ff; }
 .tp-plat-chip span { background: #e2e8f0; color: #334155; padding: 1px 6px; border-radius: 999px; font-size: 11px; }

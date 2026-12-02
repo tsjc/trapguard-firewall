@@ -1720,22 +1720,38 @@ final class Store
         $platform = strtolower((string)($opts['platform'] ?? 'all'));
         $category = strtolower((string)($opts['category'] ?? 'all'));
         $country  = strtoupper((string)($opts['country'] ?? 'ALL'));
+        $connType = strtolower((string)($opts['conn_type'] ?? 'all'));
         $limit    = (int)($opts['limit'] ?? 250);
 
         $bl = $this->readJsonHash($this->blacklistFile);
-        $geoCache = $this->readJsonHash($this->dataDir . '/geo_cache.json');
+        $geoCache   = $this->readJsonHash($this->dataDir . '/geo_cache.json');
+        $intelCache = $this->readJsonHash($this->dataDir . '/ip_intel.json');
         $rows = array_values($bl);
         usort($rows, fn($a, $b) => ((int)($b['last_ts'] ?? 0) <=> (int)($a['last_ts'] ?? 0)) ?: strcmp((string)($a['ip'] ?? ''), (string)($b['ip'] ?? '')));
 
         $out = [];
         foreach ($rows as $r) {
             $ipKey = (string)($r['ip'] ?? '');
+            $intel = is_array($intelCache[$ipKey] ?? null) ? $intelCache[$ipKey] : null;
             if (empty($r['country_code']) && isset($geoCache[$ipKey]['cc'])) {
                 $r['country_code'] = (string)$geoCache[$ipKey]['cc'];
                 $r['country']      = (string)($geoCache[$ipKey]['country'] ?? '');
+            } elseif (empty($r['country_code']) && !empty($intel['country_code'])) {
+                $r['country_code'] = (string)$intel['country_code'];
+                $r['country']      = (string)($intel['country'] ?? '');
+            }
+            if ($intel !== null) {
+                $r['network_intel'] = $intel;
             }
             if ($status !== '' && $status !== 'all' && strtolower((string)($r['status'] ?? '')) !== $status) continue;
             if ($country !== '' && $country !== 'ALL' && strtoupper((string)($r['country_code'] ?? '')) !== $country) continue;
+            if ($connType !== '' && $connType !== 'all') {
+                if ($connType === 'open_proxy') {
+                    if (empty($intel['has_any_proxy'])) continue;
+                } else {
+                    if (strtolower((string)($intel['conn_slug'] ?? '')) !== $connType) continue;
+                }
+            }
             if ($server !== '' && $server !== 'all') {
                 if (!in_array($server, array_map('strtolower', $r['servers'] ?? []), true)) continue;
             }
@@ -1746,9 +1762,13 @@ final class Store
                 if (!in_array($category, array_map('strtolower', $r['categories'] ?? []), true)) continue;
             }
             if ($search !== '') {
+                $intelTokens = $intel !== null ? [
+                    (string)($intel['isp'] ?? ''), (string)($intel['org'] ?? ''), (string)($intel['asn'] ?? ''),
+                    (string)($intel['connection_type'] ?? ''), implode(' ', (array)($intel['proxy_protocols'] ?? [])),
+                ] : [];
                 $hay = strtolower(implode(' ', array_merge(
                     [(string)($r['ip'] ?? ''), (string)($r['last_reason'] ?? ''), (string)($r['last_path'] ?? ''), (string)($r['last_domain'] ?? ''), (string)($r['last_server'] ?? '')],
-                    $r['servers'] ?? [], $r['platforms'] ?? [], $r['reasons'] ?? [], $r['categories'] ?? []
+                    $r['servers'] ?? [], $r['platforms'] ?? [], $r['reasons'] ?? [], $r['categories'] ?? [], $intelTokens
                 )));
                 if (strpos($hay, $search) === false) continue;
             }
@@ -2057,6 +2077,330 @@ final class Store
         if ($cc === null || !preg_match('/^([A-Z]{2})$/i', $cc, $m)) return '';
         $u = strtoupper($m[1]);
         return sprintf('&#x%X;&#x%X;', 0x1F1E6 + ord($u[0]) - 65, 0x1F1E6 + ord($u[1]) - 65);
+    }
+
+    // -----------------------------------------------------------------------
+    // Network Type (ISP / Datacenter / Mobile / VPN) & Open Proxy Scanner
+    // (Populated asynchronously every 30 min by website/cron_enrich_ips.php)
+    // -----------------------------------------------------------------------
+    public function getIpIntel(string $rawIp): ?array
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return null;
+        $cache = $this->readJsonHash($this->dataDir . '/ip_intel.json');
+        return is_array($cache[$ip] ?? null) ? $cache[$ip] : null;
+    }
+
+    public function getIpIntelMap(array $ips): array
+    {
+        $cache = $this->readJsonHash($this->dataDir . '/ip_intel.json');
+        $out = [];
+        foreach ($ips as $raw) {
+            $ip = self::normalizeIp((string)$raw);
+            if ($ip !== null && is_array($cache[$ip] ?? null)) {
+                $out[$ip] = $cache[$ip];
+            }
+        }
+        return $out;
+    }
+
+    public function intelStats(): array
+    {
+        $bl    = $this->readJsonHash($this->blacklistFile);
+        $cache = $this->readJsonHash($this->dataDir . '/ip_intel.json');
+        $meta  = $this->readJsonHash($this->dataDir . '/ip_intel_meta.json');
+        $active = 0; $enriched = 0; $openProxies = 0;
+        $byType = ['datacenter' => 0, 'isp' => 0, 'vpn_proxy' => 0, 'mobile' => 0];
+        foreach ($bl as $ip => $r) {
+            if (($r['status'] ?? '') !== 'blocked') continue;
+            $active++;
+            $in = $cache[$ip] ?? null;
+            if (!is_array($in)) continue;
+            $enriched++;
+            if (!empty($in['has_any_proxy'])) $openProxies++;
+            $sl = (string)($in['conn_slug'] ?? '');
+            if (isset($byType[$sl])) $byType[$sl]++;
+        }
+        return [
+            'active_ips'      => $active,
+            'enriched_ips'    => $enriched,
+            'open_proxy_ips'  => $openProxies,
+            'connection_types'=> $byType,
+            'last_cron_at'    => (string)($meta['last_run_at'] ?? ''),
+        ];
+    }
+
+    public static function probeProxyServices(string $ip, float $timeout = 1.0): array
+    {
+        $found     = [];
+        $protocols = [];
+        $hasOpen   = false;
+        $isV6      = strpos($ip, ':') !== false;
+        $host      = $isV6 ? "[$ip]" : $ip;
+
+        // 1. SOCKS5 / SOCKS4 probe on common proxy ports
+        foreach ([1080, 9050, 1081] as $port) {
+            $errno = 0; $errstr = '';
+            $fp = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT);
+            if (!$fp) continue;
+            stream_set_timeout($fp, (int)max(1, ceil($timeout)), 0);
+            // RFC 1928 SOCKS5 greeting (ver=5, 1 method, 0x00=no-auth)
+            @fwrite($fp, "\x05\x01\x00");
+            $resp = @fread($fp, 8);
+            @fclose($fp);
+
+            if (is_string($resp) && strlen($resp) >= 2 && ord($resp[0]) === 0x05) {
+                $m = ord($resp[1]);
+                if ($m === 0x00) {
+                    $found[] = ['type' => 'SOCKS5', 'port' => $port, 'open' => true, 'label' => "SOCKS5 :$port (Open)"];
+                    $protocols['SOCKS5'] = true;
+                    $hasOpen = true;
+                    continue;
+                }
+                if ($m === 0x02 || $m === 0x01 || $m === 0xff) {
+                    $found[] = ['type' => 'SOCKS5', 'port' => $port, 'open' => false, 'label' => "SOCKS5 :$port (Auth)"];
+                    $protocols['SOCKS5'] = true;
+                    continue;
+                }
+            }
+
+            // Fallback SOCKS4 probe on port 1080 (connect to 0.0.0.0:0 -> safe zero-relay check)
+            if ($port === 1080) {
+                $fp4 = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT);
+                if ($fp4) {
+                    stream_set_timeout($fp4, (int)max(1, ceil($timeout)), 0);
+                    @fwrite($fp4, "\x04\x01\x00\x00\x00\x00\x00\x00\x00");
+                    $r4 = @fread($fp4, 8);
+                    @fclose($fp4);
+                    if (is_string($r4) && strlen($r4) >= 2 && ord($r4[0]) === 0x00 && ord($r4[1]) >= 0x5a && ord($r4[1]) <= 0x5d) {
+                        $isOpen4 = (ord($r4[1]) === 0x5a);
+                        $found[] = ['type' => 'SOCKS4', 'port' => $port, 'open' => $isOpen4, 'label' => "SOCKS4 :$port" . ($isOpen4 ? ' (Open)' : '')];
+                        $protocols['SOCKS4'] = true;
+                        if ($isOpen4) $hasOpen = true;
+                    }
+                }
+            }
+        }
+
+        // 2. HTTP / HTTPS (CONNECT) proxy probe on common HTTP proxy ports (probing only our own domain!)
+        foreach ([8080, 3128, 8888, 8000] as $port) {
+            $errno = 0; $errstr = '';
+            $fp = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT);
+            if (!$fp) continue;
+            stream_set_timeout($fp, (int)max(1, ceil($timeout)), 0);
+
+            $req = "CONNECT trapguardfirewall.com:443 HTTP/1.1\r\nHost: trapguardfirewall.com:443\r\nUser-Agent: TrapGuard-ProxyCheck/1.0\r\nConnection: close\r\n\r\n";
+            @fwrite($fp, $req);
+            $head = (string)@fread($fp, 1024);
+            @fclose($fp);
+
+            $portFlagged = false;
+            if (preg_match('/^HTTP\/1\.[01]\s+200\b/i', $head)) {
+                $found[] = ['type' => 'HTTPS', 'port' => $port, 'open' => true, 'label' => "HTTPS Proxy :$port (Open)"];
+                $protocols['HTTPS'] = true;
+                $hasOpen = true;
+                $portFlagged = true;
+            } elseif (preg_match('/^HTTP\/1\.[01]\s+407\b/i', $head) || preg_match('/^(?:Proxy-Authenticate|Proxy-Agent|X-Squid-Error):/im', $head)) {
+                $found[] = ['type' => 'HTTP', 'port' => $port, 'open' => false, 'label' => "HTTP/HTTPS Proxy :$port (Auth)"];
+                $protocols['HTTP'] = true;
+                $protocols['HTTPS'] = true;
+                $portFlagged = true;
+            } elseif (preg_match('/^Server:\s*(?:squid|tinyproxy|privoxy|3proxy|polipo|ccproxy|gost|mitmproxy)\b/im', $head)) {
+                $found[] = ['type' => 'HTTP', 'port' => $port, 'open' => false, 'label' => "HTTP Proxy :$port"];
+                $protocols['HTTP'] = true;
+                $portFlagged = true;
+            }
+
+            // If port accepted TCP but wasn't flagged by CONNECT, check open HTTP GET proxy against our own robots.txt
+            if (!$portFlagged) {
+                $fp2 = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT);
+                if ($fp2) {
+                    stream_set_timeout($fp2, (int)max(1, ceil($timeout)), 0);
+                    $greq = "GET http://trapguardfirewall.com/robots.txt HTTP/1.1\r\nHost: trapguardfirewall.com\r\nUser-Agent: TrapGuard-ProxyCheck/1.0\r\nConnection: close\r\n\r\n";
+                    @fwrite($fp2, $greq);
+                    $resp2 = (string)@fread($fp2, 2048);
+                    @fclose($fp2);
+                    if (preg_match('/^HTTP\/1\.[01]\s+200\b/i', $resp2) && stripos($resp2, 'User-agent:') !== false && stripos($resp2, 'Sitemap:') !== false) {
+                        $found[] = ['type' => 'HTTP', 'port' => $port, 'open' => true, 'label' => "HTTP Proxy :$port (Open)"];
+                        $protocols['HTTP'] = true;
+                        $hasOpen = true;
+                    } elseif (preg_match('/^HTTP\/1\.[01]\s+407\b/i', $resp2)) {
+                        $found[] = ['type' => 'HTTP', 'port' => $port, 'open' => false, 'label' => "HTTP Proxy :$port (Auth)"];
+                        $protocols['HTTP'] = true;
+                    }
+                }
+            }
+        }
+
+        return [
+            'proxies'        => $found,
+            'protocols'      => array_keys($protocols),
+            'has_open_proxy' => $hasOpen,
+            'has_any_proxy'  => !empty($found),
+            'checked_at'     => gmdate('Y-m-d\TH:i:s\Z'),
+        ];
+    }
+
+    public function enrichBlockedIps(int $maxNetBatch = 250, int $maxProxyProbes = 45, float $probeTimeout = 1.0): array
+    {
+        $t0         = microtime(true);
+        $now        = time();
+        $iso        = gmdate('Y-m-d\TH:i:s\Z', $now);
+        $netTtl     = 7 * 86400;
+        $proxyTtl   = 24 * 3600;
+        $intelFile  = $this->dataDir . '/ip_intel.json';
+        $geoFile    = $this->dataDir . '/geo_cache.json';
+        $metaFile   = $this->dataDir . '/ip_intel_meta.json';
+
+        $bl         = $this->readJsonHash($this->blacklistFile);
+        $cache      = $this->readJsonHash($intelFile);
+        $geoCache   = $this->readJsonHash($geoFile);
+
+        // Sort active blocked IPs newest-first so latest attackers get enriched first
+        $active = [];
+        foreach ($bl as $ip => $r) {
+            if (($r['status'] ?? '') !== 'blocked') continue;
+            [$prot] = $this->isProtectedIp((string)$ip, '', null, true);
+            if ($prot) continue;
+            $active[] = ['ip' => (string)$ip, 'last_ts' => (int)($r['last_ts'] ?? 0)];
+        }
+        usort($active, fn($a, $b) => $b['last_ts'] <=> $a['last_ts']);
+
+        // Phase 1: Batch ISP / Connection Type / ASN / Reverse DNS / Geo lookup (ip-api.com/batch, 90 per req)
+        $needNet = [];
+        foreach ($active as $row) {
+            $ip = $row['ip'];
+            $cur = $cache[$ip] ?? null;
+            if (!is_array($cur) || ($now - (int)($cur['net_checked_ts'] ?? 0)) >= $netTtl) {
+                $needNet[] = $ip;
+                if (count($needNet) >= $maxNetBatch) break;
+            }
+        }
+
+        $netEnriched = 0;
+        $geoDirty    = false;
+        foreach (array_chunk($needNet, 90) as $chunk) {
+            $body = json_encode($chunk);
+            $ctx  = stream_context_create([
+                'http' => [
+                    'method'        => 'POST',
+                    'header'        => "Content-Type: application/json\r\nUser-Agent: TrapGuard/4.0\r\n",
+                    'content'       => $body,
+                    'timeout'       => 8.0,
+                    'ignore_errors' => true,
+                ],
+            ]);
+            $raw = @file_get_contents('http://ip-api.com/batch?fields=status,query,countryCode,country,isp,org,as,asname,reverse,mobile,proxy,hosting', false, $ctx);
+            if (!is_string($raw) || $raw === '') continue;
+            $items = json_decode($raw, true);
+            if (!is_array($items)) continue;
+
+            foreach ($items as $it) {
+                if (!is_array($it) || ($it['status'] ?? '') !== 'success') continue;
+                $ip = self::normalizeIp((string)($it['query'] ?? ''));
+                if ($ip === null) continue;
+
+                $isHosting = !empty($it['hosting']);
+                $isMobile  = !empty($it['mobile']);
+                $isProxy   = !empty($it['proxy']);
+                $cur       = is_array($cache[$ip] ?? null) ? $cache[$ip] : [];
+
+                if ($isProxy || !empty($cur['has_any_proxy'])) {
+                    $connType = 'VPN / Proxy';
+                    $connSlug = 'vpn_proxy';
+                } elseif ($isHosting) {
+                    $connType = 'Datacenter / Hosting';
+                    $connSlug = 'datacenter';
+                } elseif ($isMobile) {
+                    $connType = 'Mobile Carrier';
+                    $connSlug = 'mobile';
+                } else {
+                    $connType = 'Residential / ISP';
+                    $connSlug = 'isp';
+                }
+
+                $cc = strtoupper((string)($it['countryCode'] ?? ''));
+                $cn = (string)($it['country'] ?? '');
+                $cache[$ip] = array_merge($cur, [
+                    'ip'              => $ip,
+                    'country_code'    => $cc,
+                    'country'         => $cn,
+                    'isp'             => (string)($it['isp'] ?? ''),
+                    'org'             => (string)($it['org'] ?? ''),
+                    'asn'             => (string)($it['as'] ?? ''),
+                    'asname'          => (string)($it['asname'] ?? ''),
+                    'reverse_dns'     => (string)($it['reverse'] ?? ''),
+                    'is_hosting'      => $isHosting,
+                    'is_mobile'       => $isMobile,
+                    'is_proxy_intel'  => $isProxy,
+                    'connection_type' => $connType,
+                    'conn_slug'       => $connSlug,
+                    'net_checked_ts'  => $now,
+                    'net_checked_at'  => $iso,
+                ]);
+                if ($cc !== '' && preg_match('/^[A-Z]{2}$/', $cc)) {
+                    $geoCache[$ip] = [
+                        'cc'      => $cc,
+                        'country' => $cn,
+                        'org'     => (string)($it['org'] ?: ($it['isp'] ?? '')),
+                        'ts'      => $now,
+                    ];
+                    $geoDirty = true;
+                }
+                $netEnriched++;
+            }
+        }
+
+        // Phase 2: Safe bounded open-proxy scan (SOCKS5 / SOCKS4 / HTTP / HTTPS) on active attackers
+        $proxyProbed = 0;
+        $proxiesFound = 0;
+        foreach ($active as $row) {
+            if ($proxyProbed >= $maxProxyProbes) break;
+            $ip  = $row['ip'];
+            $cur = is_array($cache[$ip] ?? null) ? $cache[$ip] : ['ip' => $ip];
+            if (($now - (int)($cur['proxy_checked_ts'] ?? 0)) < $proxyTtl) continue;
+
+            $probe = self::probeProxyServices($ip, $probeTimeout);
+            $cur['open_proxies']     = $probe['proxies'];
+            $cur['proxy_protocols']  = $probe['protocols'];
+            $cur['has_open_proxy']   = $probe['has_open_proxy'];
+            $cur['has_any_proxy']    = $probe['has_any_proxy'];
+            $cur['proxy_checked_ts'] = $now;
+            $cur['proxy_checked_at'] = $probe['checked_at'];
+            if ($probe['has_any_proxy']) {
+                $proxiesFound++;
+                $cur['is_proxy_intel'] = true;
+                if (($cur['conn_slug'] ?? '') === '' || ($cur['conn_slug'] ?? '') === 'isp') {
+                    $cur['connection_type'] = 'VPN / Proxy';
+                    $cur['conn_slug']       = 'vpn_proxy';
+                }
+            }
+            $cache[$ip] = $cur;
+            $proxyProbed++;
+        }
+
+        // Bound cache size safely
+        if (count($cache) > 50000) {
+            uasort($cache, fn($a, $b) => ((int)($b['net_checked_ts'] ?? 0)) <=> ((int)($a['net_checked_ts'] ?? 0)));
+            $cache = array_slice($cache, 0, 40000, true);
+        }
+        $this->writeJsonHash($intelFile, $cache, 0640);
+        if ($geoDirty) {
+            $this->writeJsonHash($geoFile, $geoCache, 0640);
+        }
+
+        $elapsed = round(microtime(true) - $t0, 2);
+        $summary = [
+            'last_run_at'     => $iso,
+            'last_run_ts'     => $now,
+            'active_ips'      => count($active),
+            'net_enriched'    => $netEnriched,
+            'proxy_probed'    => $proxyProbed,
+            'proxies_found'   => $proxiesFound,
+            'elapsed_sec'     => $elapsed,
+        ];
+        $this->writeJsonHash($metaFile, $summary, 0640);
+        return $summary;
     }
 
     // -----------------------------------------------------------------------

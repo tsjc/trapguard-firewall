@@ -432,6 +432,7 @@ if ($path === '/api/stats') {
         'master_rules_count' => (int)($rmeta['rule_count'] ?? 0),
         'master_rules_sha256'=> (string)($rmeta['sha256'] ?? ''),
         'top_countries'      => array_slice($store->countryBreakdown(), 0, 10),
+        'ip_intel'           => $store->intelStats(),
         'utc_time'           => gmdate('Y-m-d\TH:i:s\Z'),
     ], true);
 }
@@ -469,11 +470,12 @@ if ($path === '/api/lookup' || $path === '/api/v1/lookup') {
         ];
     }, $res['history']);
     sendJson(200, [
-        'valid'   => true,
-        'ip'      => $res['ip'],
-        'found'   => $res['found'],
-        'summary' => $res['found'] ? Store::publicIpRecord($res['summary'], false) : null,
-        'history' => $pubHist,
+        'valid'         => true,
+        'ip'            => $res['ip'],
+        'found'         => $res['found'],
+        'summary'       => $res['found'] ? Store::publicIpRecord($res['summary'], false) : null,
+        'network_intel' => $store->getIpIntel((string)$res['ip']),
+        'history'       => $pubHist,
     ], true);
 }
 
@@ -708,6 +710,16 @@ if ($path === '/admin' || $path === '/admin/') {
                 [$ok, $msg] = $store->resolveAppeal((string)($_POST['appeal_id'] ?? ''), (string)($_POST['decision'] ?? 'reject'));
                 if ($ok) $store->appendAudit('resolve_appeal', $msg, $peerIp);
                 $alerts[] = ['type' => $ok ? 'success' : 'danger', 'text' => $msg];
+            } elseif ($act === 'run_intel_enrich') {
+                $tab = 'blacklist';
+                @set_time_limit(90);
+                $res = $store->enrichBlockedIps(250, 25, 0.8);
+                $msg = sprintf(
+                    'IP Intel enrichment complete: %d network/ISP lookups, %d proxy probes (%d open/auth proxies found) in %.1fs.',
+                    (int)$res['net_enriched'], (int)$res['proxy_probed'], (int)$res['proxies_found'], (float)$res['elapsed_sec']
+                );
+                $store->appendAudit('run_intel_enrich', $msg, $peerIp);
+                $alerts[] = ['type' => 'success', 'text' => $msg];
             }
         }
     }
