@@ -189,7 +189,7 @@ if ($path === '/feeds/blocklist-detailed.txt') {
             $ip, $cc, $ct, $prx, $isp, (int)($r['hit_count'] ?? 0), (string)($r['last_reason'] ?? '-')
         );
     }
-    sendConditionalText(implode("\n", $lines) . "\n", 'text/plain; charset=utf-8');
+    sendCachedBody('text/plain; charset=utf-8', implode("\n", $lines) . "\n", 60);
 }
 
 if (preg_match('#^/feeds/(proxies|datacenter|isp|mobile)\.txt$#', $path, $fm)) {
@@ -212,7 +212,7 @@ if (preg_match('#^/feeds/(proxies|datacenter|isp|mobile)\.txt$#', $path, $fm)) {
     $body = "# $siteName — Plaintext " . strtoupper($want) . " Attacker Blocklist (" . count($matchedIps) . " IPs)\n"
           . "# Generated: " . gmdate('Y-m-d\TH:i:s\Z') . "\n"
           . implode("\n", $matchedIps) . "\n";
-    sendConditionalText($body, 'text/plain; charset=utf-8');
+    sendCachedBody('text/plain; charset=utf-8', $body, 60);
 }
 
 if ($path === '/feeds/nftables.txt') {
