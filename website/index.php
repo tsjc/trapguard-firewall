@@ -215,6 +215,17 @@ if (preg_match('#^/feeds/(proxies|datacenter|isp|mobile)\.txt$#', $path, $fm)) {
     sendCachedBody('text/plain; charset=utf-8', $body, 60);
 }
 
+if ($path === '/feeds/whitelisted-bots.txt') {
+    $d     = $store->whitelistSyncMeta();
+    $raw   = json_decode((string)@file_get_contents($store->dataDir . '/synced_whitelists.json'), true);
+    $cidrs = is_array($raw['cidrs'] ?? null) ? $raw['cidrs'] : [];
+    $out   = "# $siteName — Daily Synced Official Search, AI Bot & Cloudflare Whitelist (" . count($cidrs) . " CIDRs)\n"
+           . "# Last Synced: " . ($d['synced_at'] ?: gmdate('Y-m-d\TH:i:s\Z')) . " (" . (int)$d['sources_ok'] . " official vendor feeds)\n"
+           . "# Updated automatically every day at 02:00 UTC via cron_sync_whitelists.php\n"
+           . implode("\n", $cidrs) . "\n";
+    sendCachedBody('text/plain; charset=utf-8', $out, 300, true);
+}
+
 if ($path === '/feeds/open-proxies.txt') {
     $rows = $store->queryBlacklist(['status' => 'blocked', 'limit' => 50000]);
     $intelMap = $store->getIpIntelMap(array_map(fn($r) => (string)$r['ip'], $rows));

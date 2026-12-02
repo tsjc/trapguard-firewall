@@ -1075,6 +1075,7 @@ HTML;
     {
         $stats     = $store->computeStats();
         $intelStat = $store->intelStats();
+        $wlMeta    = $store->whitelistSyncMeta();
         $countries = $store->countryBreakdown();
         [, $rmeta] = $store->getMasterRules();
         $s = $store->getSecuritySettings();
@@ -1161,6 +1162,7 @@ HTML;
             . '<div class="tp-meta-tile"><span>Probation Quorum</span><strong class="tp-mono">' . (int)($s['quorum_required'] ?? 2) . ' distinct /24 subnets</strong></div>'
             . '<div class="tp-meta-tile"><span>IP Auto-Decay Window</span><strong class="tp-mono">' . ((int)($s['ip_decay_days'] ?? 0) > 0 ? (int)$s['ip_decay_days'] . ' days' : 'Off (manual prune)') . '</strong></div>'
             . '<div class="tp-meta-tile"><span>Enriched Coverage</span><strong class="tp-mono">' . (int)($intelStat['enriched_ips'] ?? 0) . ' / ' . (int)($intelStat['active_ips'] ?? 0) . ' IPs</strong></div>'
+            . '<div class="tp-meta-tile"><span>Daily Whitelist Cron</span><strong class="tp-mono">' . (int)($wlMeta['total_cidrs'] ?? 0) . ' CIDRs (' . (int)($wlMeta['sources_ok'] ?? 0) . ' feeds)</strong><div class="tp-sub tp-mono">' . self::esc((string)($wlMeta['synced_at'] ?: '02:00 UTC daily')) . '</div></div>'
             . '<div class="tp-meta-tile"><span>UTC Server Time</span><strong class="tp-mono">' . gmdate('Y-m-d H:i:s') . 'Z</strong></div>'
             . '</div>'
             . '<div style="margin-top:16px"><div class="tp-kicker">EMBEDDABLE STATUS BADGE</div><img src="/badge.svg" alt="TrapGuard Firewall Live Status Badge" style="vertical-align:middle;margin-right:10px"><code>&lt;img src="' . self::esc($pubUrl) . '/badge.svg"&gt;</code></div>'
