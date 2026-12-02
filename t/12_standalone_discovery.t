@@ -46,9 +46,12 @@ my $hp_paths = {
     home_prefix   => $tmp,
     manifest_file => File::Spec->catfile($tmp, 'manifest.json'),
 };
-# Point Honeypot at our nginx dir via the module's path table
-local $ENV{TRAPGUARD_USERDATA_DIR} = $hp_paths->{userdata_dir};
+# Point Honeypot at our nginx dir via the module's path table (isolated from host dirs)
+local $ENV{TRAPGUARD_USERDATA_DIR}    = $hp_paths->{userdata_dir};
+local $ENV{TRAPGUARD_DA_USERS_DIR}    = File::Spec->catdir($confroot, 'directadmin', 'users');
 local $ENV{TRAPGUARD_NGINX_CONF_DIRS} = $nginx_enabled;
+local $ENV{TRAPGUARD_APACHE_CONF_DIRS} = '';
+local $ENV{TRAPGUARD_OLS_VHOST_DIRS}   = '';
 
 # ---- web_roots merge semantics -------------------------------------------
 # nginx discovery (via env) yields alpha + beta; web_roots then ADDS gamma

@@ -91,6 +91,19 @@ sub defaults {
         subnet_burst_window_sec      => 60,
         method_anomaly_enabled       => JSON::PP::true,
         detect_fake_crawler_spoofing => JSON::PP::true,
+        login_brute_enabled          => JSON::PP::true,
+        login_brute_threshold        => 12,
+        login_brute_window_sec       => 60,
+        xmlrpc_brute_threshold       => 8,
+        auth_spray_enabled           => JSON::PP::true,
+        auth_spray_threshold         => 20,
+        cross_domain_scan_enabled    => JSON::PP::true,
+        cross_domain_scan_threshold  => 4,
+        adaptive_polling             => JSON::PP::true,
+        idle_poll_max_ms             => 1000,
+        daemon_nice                  => 5,
+        disabled_categories          => [],
+        enabled_categories           => [],
         honeypot_enabled        => JSON::PP::true,
         honeypot_marker         => '',
         ignore_status_codes     => [],
@@ -169,7 +182,7 @@ sub validate_config {
         push @errors, 'csf_bin must be a valid absolute path';
     }
 
-    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes)) {
+    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories)) {
         if (defined $cfg->{$arr_key} && ref($cfg->{$arr_key}) ne 'ARRAY') {
             push @errors, "$arr_key must be an array";
         }

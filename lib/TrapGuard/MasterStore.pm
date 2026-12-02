@@ -1080,6 +1080,29 @@ sub verify_event_evidence {
         }
         return (0, 'invalid_fake_crawler_evidence');
     }
+    # Case B4: Login / XML-RPC POST Credential Brute-Force
+    if ($rule =~ /\A(?:login|xmlrpc)-brute:(\d+)-posts\/(\d+)s\z/i) {
+        my ($cnt, $win) = (int($1), int($2));
+        return (0, 'invalid_brute_evidence') if $cnt < 6 || $win < 10 || $win > 600;
+        return (1, '') if uc($method) eq 'POST';
+        return (0, 'invalid_brute_method');
+    }
+    # Case B5: HTTP 401 Auth-Spray
+    if ($rule =~ /\Aauth-spray:(\d+)-401s\/(\d+)s\z/i) {
+        my ($cnt, $win) = (int($1), int($2));
+        return (0, 'invalid_auth_spray_evidence') if $cnt < 10 || $win < 10 || $win > 600;
+        return (1, '') if $status == 0 || $status == 401;
+        return (0, 'invalid_auth_spray_status');
+    }
+    # Case B6: Shared-Hosting Cross-Domain Mass Scanner
+    if ($rule =~ /\Across-domain-scan:(\d+)-domains\/(\d+)s\z/i) {
+        my ($cnt, $win) = (int($1), int($2));
+        return (0, 'invalid_cross_domain_evidence') if $cnt < 3 || $win < 10 || $win > 600;
+        if ($status > 0 && $status !~ /\A(?:400|401|403|404|405|429)\z/) {
+            return (0, 'invalid_cross_domain_status');
+        }
+        return (1, '');
+    }
 
     # Case C: Path / Query / User-Agent rule verification
     # Evaluate against BOTH submitted path AND raw parsed_target from log_excerpt
@@ -1268,6 +1291,15 @@ sub classify_attack {
     }
     if ($rule =~ /\Afake-crawler-spoof:/i) {
         return { category => 'Fake Search-Bot Spoofing',    slug => 'fake_crawler', severity => 'high',     desc => 'Impersonated Googlebot or Bingbot User-Agent from an unauthorized non-search IP' };
+    }
+    if ($rule =~ /\A(?:login|xmlrpc)-brute:/i) {
+        return { category => 'Credential / Login Brute-Force', slug => 'login_brute', severity => 'high', desc => 'Flooded login or XML-RPC endpoints with automated POST credential stuffing' };
+    }
+    if ($rule =~ /\Aauth-spray:/i) {
+        return { category => 'HTTP 401 Auth Spray',           slug => 'auth_spray',  severity => 'high', desc => 'Sprayed unauthorized Basic/Bearer credentials triggering rapid HTTP 401 errors' };
+    }
+    if ($rule =~ /\Across-domain-scan:/i) {
+        return { category => 'Cross-Domain Mass Scanner',     slug => 'cross_domain', severity => 'high', desc => 'Swept 404/403 exploit probes across multiple unrelated hosted domains simultaneously' };
     }
     if ($rule =~ /\Aburst-scan:/i) {
         return { category => 'Directory Burst Fuzzing',    slug => 'burst',       severity => 'high',     desc => 'Automated high-speed directory & file enumeration storm' };

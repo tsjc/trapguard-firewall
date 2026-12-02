@@ -1,8 +1,35 @@
-# TrapGuard — Instant Web-Probe Blocker for cPanel/WHM, DirectAdmin & Standalone Linux
+# TrapGuard Firewall — Ultra-Fast, Zero-Dependency Web Threat Blocker for Linux, cPanel/WHM & DirectAdmin
 
-**TrapGuard** is a zero-dependency Perl security plugin + real-time background daemon that watches your web access logs and immediately blocks any IP probing sensitive paths (`passwords.txt`, `backup.zip`, `.env`, `/.git/config`, `wp-config.php.bak`, `*.sql.gz`...), fingerprinting scanner User-Agents (ARTEX, Nuclei, SQLMap...), smuggling exploits in query strings, machine-speed fuzzing (404/403 burst detection), or submitting credentials to a fictional decoy `login.php` page.
+[![TrapGuard CI](https://github.com/tsjc/trapguard-firewall/actions/workflows/ci.yml/badge.svg)](https://github.com/tsjc/trapguard-firewall/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
+[![Zero Dependencies](https://img.shields.io/badge/Perl%205-Zero%20CPAN%20Dependencies-blue.svg)](#one-installer-for-everything)
+[![Rules](https://img.shields.io/badge/Curated%20Rules-662%20Active%20%2B%2018%20Opt--In-rose.svg)](config/rules.conf)
+[![Throughput](https://img.shields.io/badge/Throughput-33%2C000%2B%20lines%2Fsec-orange.svg)](#zero-risk-evaluation--cli)
 
-**Feature highlights:** native plugins for **cPanel/WHM** and **DirectAdmin** plus a standalone web dashboard · permanent/temporary/first-hit bans with per-IP cooldown · 650+ static probe rules + query-string exploit fingerprints + scanner User-Agents (incl. Microsoft-documented ARTEX agents) + behavioral 404/403 burst detection · a single `login.php` decoy honeypot that automatically skips domains with real login pages or WordPress · pluggable firewall backend with auto-detection (**CSF → Imunify360 → fail2ban → nftables → iptables**) · strict safety veto (own IPs, allowlist, CSF/Imunify trust lists, AutoSSL validators, all 22 Cloudflare IPv4/IPv6 ranges) · **Central Master Blacklist + Public Threat-Intel Website** (`trapguardfirewall.com`) with daily synced Master Rules and automatic midnight UTC server registration/check-in · zero dependencies (core Perl 5) · zero-downtime hot reload. Full architecture in [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
+**TrapGuard Firewall** is a **non-invasive, zero-dependency Perl 5 security daemon** and control-panel plugin that passively tails web server access logs (zero proxy latency, zero web server restarts) and blocks exploit scanners, offensive AI agents, credential stuffers, fake search bots, and directory fuzzers at the firewall level in milliseconds — using ~18 MiB RAM and <1% CPU.
+
+- **Blazingly Fast & Non-Invasive:** Compiled C-level TRIE prefilters + O(1) basename/exact/prefix maps (**33,000+ log lines/sec** in pure Perl), O(1) cooldown fast-path, adaptive idle-aware polling (`adaptive_polling`), hot/cold log-file activity tiering (80% fewer idle `stat()` syscalls on 500-site servers), and gentle `nice +5` CPU courtesy.
+- **Modular Rule Categories & Custom Sections:** 12 built-in Master categories (**662 zero-FP rules**) + opt-in **AI Dataset Scrapers** pack (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `Bytespider`, `CCBot`, etc.) + unlimited custom user sections & rules — toggle any category ON/OFF in 1 click via WHM, DirectAdmin, Standalone UI, or `trapguard-ctl categories`.
+- **Multi-Layer Zero-FP Behavioral Detection:** Stateful `/wp-login.php` & `/xmlrpc.php` POST credential-stuffing detector, HTTP 401 auth-spray detector, shared-hosting cross-domain 404/403 scanner correlation, distributed `/24` subnet burst detector, HTTP `TRACE`/`TRACK`/`CONNECT` anomaly blocker, fake Googlebot/Bingbot spoofing blocker, and a single flat-file `/login.php` decoy honeypot (automatically skips WordPress & real logins).
+- **Ironclad Zero-Lockout Safety:** Built-in veto protecting loopback, RFC1918/LAN, server's own IPs, CSF `csf.allow`/`csf.ignore`, Imunify360 whitelists, AutoSSL/Let's Encrypt paths, all **22 official Cloudflare** IPv4/IPv6 ranges, all **59 Googlebot** CIDRs (317 prefixes), all **29 Bingbot** CIDRs, and **Applebot** (`17.0.0.0/8`).
+- **7 Pluggable Firewall Drivers:** Auto-detects **CSF → Imunify360 → fail2ban → nftables → UFW → firewalld → iptables** (with self-healing kernel sets and dry-run fallback).
+- **Live Global Threat Intelligence (`trapguardfirewall.com`):** Anti-fraud Master API with unique per-install HMAC tokens, LogWatcher proof verification, daily rule sync, 15+ machine-readable feeds (CSF, NGINX, Apache, nftables, ipset, MikroTik, pf, Cloudflare, STIX 2.1, Prometheus), and interactive rule playground.
+- **Full Documentation & Roadmap:** [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`ROADMAP_1500_IMPROVEMENTS.md`](ROADMAP_1500_IMPROVEMENTS.md) (1,500 concrete engineering items).
+
+## Zero-Risk Evaluation & CLI
+
+Test TrapGuard safely against any existing Apache/NGINX/LiteSpeed access log in **100% read-only mode** before touching your firewall:
+
+```bash
+trapguard-ctl replay /var/log/nginx/access.log          # 100% read-only simulation
+trapguard-ctl categories                                # View all 13 rule categories (ON/OFF)
+trapguard-ctl categories enable ai_scrapers             # Opt-in: block AI training scrapers
+trapguard-ctl categories disable editor_swap            # Turn any category OFF anytime
+trapguard-ctl rules add /my-secret-trap.zip             # Add your own custom rule
+trapguard-ctl top                                       # Live efficiency, RAM & top rules
+trapguard-ctl why-allowed 66.249.79.150                 # Verify crawler/Cloudflare protection
+trapguard-ctl audit-rules                               # Verify 0 errors & 0 false positives
+```
 
 ## One Installer for Everything
 

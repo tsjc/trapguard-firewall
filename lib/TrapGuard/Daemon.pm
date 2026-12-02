@@ -45,10 +45,19 @@ sub new {
         rate_limited    => 0,
         cooldown_skips  => 0,
         subnet_bursts   => 0,
+        login_brutes    => 0,
+        auth_sprays     => 0,
+        cross_dom_scans => 0,
         _hits           => {},
         _burst          => {},
         _subnet_burst   => {},
+        _login_brute    => {},
+        _auth_spray     => {},
+        _cross_domain   => {},
         _domain_counts  => {},
+        _rule_counts    => {},
+        _idle_streak    => 0,
+        _last_sleep_ms  => 200,
         _ban_times      => [],
         _cb_active      => 0,
         _cb_last_warn   => 0,
@@ -170,10 +179,12 @@ sub load_all {
     $self->{_ip_file_sigs} = $self->_snapshot_ip_files();
 
     $self->{rules} = TrapGuard::RuleEngine->new(
-        case_insensitive  => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
-        rules_file        => $paths->{rules_file},
-        master_rules_file => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
-        exclusions_file   => $paths->{exclusions_file},
+        case_insensitive    => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file          => $paths->{rules_file},
+        master_rules_file   => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file     => $paths->{exclusions_file},
+        disabled_categories => $cfg->{disabled_categories},
+        enabled_categories  => $cfg->{enabled_categories},
     );
     my @mst = ($paths->{master_rules_file} && -f $paths->{master_rules_file}) ? stat($paths->{master_rules_file}) : ();
     $self->{_master_rule_mt} = @mst ? $mst[9] : 0;
@@ -329,15 +340,63 @@ sub process_line {
         }
     }
 
-    # Fast path: check rules (path, query-string, and scanner User-Agent)
-    my $match = $self->{rules}->match($entry->{target}, $entry->{domain}, $entry->{user_agent});
-    $now //= CORE::time();
+    # Fast path: check rules (path, query-string, and scanner User-Agent) reusing pre-normalized path!
+    my $match = $self->{rules}->match_fast($entry->{target}, $entry->{domain}, $entry->{user_agent}, $norm_path_pre, $basename_pre);
 
-    # If no static rule matched, evaluate behavioral burst-scan detection
-    # (catches ARTEX / ffuf / gobuster / nuclei machine-speed 404/403 directory fuzzing)
+    # Behavioral zero-false-positive detectors (only evaluated when no static rule matched)
     my $is_burst = 0;
     if (!$match) {
-        if (TrapGuard::Config::to_bool($self->{config}{burst_scan_enabled})
+        # 2a. Credential-Stuffing / Login & XML-RPC POST Brute-Force Detector
+        if (TrapGuard::Config::to_bool($self->{config}{login_brute_enabled})
+            && ($entry->{method} // '') eq 'POST'
+            && $norm_path_pre =~ m{\A(?:/[A-Za-z0-9._\-]+)?/(wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login|login)\z}i)
+        {
+            my $kind  = lc($1) eq 'xmlrpc.php' ? 'xmlrpc' : 'login';
+            my $win   = int($self->{config}{login_brute_window_sec} || 60);
+            my $limit = $kind eq 'xmlrpc'
+                ? int($self->{config}{xmlrpc_brute_threshold} || 8)
+                : int($self->{config}{login_brute_threshold}  || 12);
+            my $bkey  = "$kind:$entry->{ip}";
+            my $arr   = $self->{_login_brute}{$bkey} ||= [];
+            @{$arr} = grep { ($now - $_) <= $win } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= $limit) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_login_brute}{$bkey};
+                $self->{login_brutes}++;
+                $is_burst = 1;
+                $match = {
+                    rule => ($kind eq 'xmlrpc' ? "xmlrpc-brute:${cnt}-posts/${win}s" : "login-brute:${cnt}-posts/${win}s"),
+                    type => 'login_brute',
+                    path => $norm_path_pre,
+                };
+            }
+        }
+
+        # 2b. HTTP 401 Basic/Bearer Auth-Spray Detector
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{auth_spray_enabled})
+            && ($entry->{status} || 0) == 401)
+        {
+            my $win   = 60;
+            my $limit = int($self->{config}{auth_spray_threshold} || 20);
+            my $arr   = $self->{_auth_spray}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= $win } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= $limit) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_auth_spray}{$entry->{ip}};
+                $self->{auth_sprays}++;
+                $is_burst = 1;
+                $match = {
+                    rule => "auth-spray:${cnt}-401s/${win}s",
+                    type => 'auth_spray',
+                    path => $norm_path_pre,
+                };
+            }
+        }
+
+        # 2c. Per-IP 404/403 Burst Scan + Cross-Domain Scanner + Distributed /24 Subnet Burst
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{burst_scan_enabled})
             && $entry->{status}
             && $self->{_burst_status}{$entry->{status}})
         {
@@ -354,7 +413,31 @@ sub process_line {
                     path => $norm_path,
                 };
             }
-            elsif (TrapGuard::Config::to_bool($self->{config}{subnet_burst_enabled})
+            # Cross-domain scanner correlation: same IP throwing 404/403 across >= 4 distinct hosted domains in 60s!
+            elsif (TrapGuard::Config::to_bool($self->{config}{cross_domain_scan_enabled})
+                   && defined $entry->{domain} && $entry->{domain} ne ''
+                   && $entry->{domain} ne 'unknown' && $entry->{domain} ne 'server-default')
+            {
+                my $cd_win   = 60;
+                my $cd_limit = int($self->{config}{cross_domain_scan_threshold} || 4);
+                my $cd = $self->{_cross_domain}{$entry->{ip}} ||= { doms => {}, last_ts => $now };
+                $cd->{last_ts} = $now;
+                $cd->{doms}{$entry->{domain}} = $now;
+                my $cd_cut = $now - $cd_win;
+                for my $d (keys %{$cd->{doms}}) { delete $cd->{doms}{$d} if $cd->{doms}{$d} < $cd_cut; }
+                if (scalar(keys %{$cd->{doms}}) >= $cd_limit) {
+                    my $dcnt = scalar(keys %{$cd->{doms}});
+                    delete $self->{_cross_domain}{$entry->{ip}};
+                    $self->{cross_dom_scans}++;
+                    $is_burst = 1;
+                    $match = {
+                        rule => "cross-domain-scan:${dcnt}-domains/${cd_win}s",
+                        type => 'cross_domain_scan',
+                        path => $norm_path,
+                    };
+                }
+            }
+            if (!$match && TrapGuard::Config::to_bool($self->{config}{subnet_burst_enabled})
                    && $entry->{ip} =~ /\A(\d+\.\d+\.\d+)\.\d+\z/)
             {
                 my $sub_key = "$1.0/24";
@@ -479,6 +562,9 @@ sub _dispatch_block {
             if (defined $entry->{domain} && $entry->{domain} ne '') {
                 $self->{_domain_counts}{$entry->{domain}}++;
             }
+            if (defined $match->{rule} && $match->{rule} ne '') {
+                $self->{_rule_counts}{$match->{rule}}++;
+            }
             if (TrapGuard::Config::to_bool($self->{config}{webhook_on_critical})
                 && ($match->{rule} =~ /honeypot|^query:|eval-stdin|_ignition/i))
             {
@@ -571,6 +657,21 @@ sub _record_burst_error {
             my @by_age = sort { ($self->{_burst}{$a}{last_ts} // 0) <=> ($self->{_burst}{$b}{last_ts} // 0) } keys %{$self->{_burst}};
             delete $self->{_burst}{$_} for @by_age[0 .. (@by_age - 5001)];
         }
+        # Bounded GC for v4 behavioral maps (_login_brute, _auth_spray, _cross_domain, _subnet_burst)
+        for my $k (keys %{$self->{_login_brute} || {}}) {
+            my $a = $self->{_login_brute}{$k};
+            delete $self->{_login_brute}{$k} if !@{$a} || ($now - $a->[-1]) > 120;
+        }
+        for my $k (keys %{$self->{_auth_spray} || {}}) {
+            my $a = $self->{_auth_spray}{$k};
+            delete $self->{_auth_spray}{$k} if !@{$a} || ($now - $a->[-1]) > 120;
+        }
+        for my $k (keys %{$self->{_cross_domain} || {}}) {
+            delete $self->{_cross_domain}{$k} if ($now - ($self->{_cross_domain}{$k}{last_ts} || 0)) > 120;
+        }
+        for my $k (keys %{$self->{_subnet_burst} || {}}) {
+            delete $self->{_subnet_burst}{$k} if ($now - ($self->{_subnet_burst}{$k}{last_ts} || 0)) > 120;
+        }
         if (scalar(keys %{$self->{_hits}}) > 10000) {
             my @ks = keys %{$self->{_hits}};
             delete $self->{_hits}{$_} for @ks[0 .. (@ks - 5001)];
@@ -651,6 +752,11 @@ sub write_status {
     my %dc = %{$self->{_domain_counts} || {}};
     my @top_doms = map { { domain => $_, blocks => $dc{$_} } }
                    (sort { $dc{$b} <=> $dc{$a} } keys %dc)[0 .. (keys(%dc) > 10 ? 9 : keys(%dc) - 1)];
+    my %rc = %{$self->{_rule_counts} || {}};
+    my @top_rules = map { { rule => $_, blocks => $rc{$_} } }
+                    (sort { $rc{$b} <=> $rc{$a} } keys %rc)[0 .. (keys(%rc) > 15 ? 14 : keys(%rc) - 1)];
+    my $cats = $self->{rules} ? $self->{rules}->list_categories() : [];
+    my $active_cats = scalar(grep { $_->{enabled} } @{$cats});
 
     my $payload = {
         pid             => $$,
@@ -665,14 +771,21 @@ sub write_status {
         watched_files   => $self->{watcher} ? $self->{watcher}->watched_count() : 0,
         rule_count      => $self->{rules}   ? $self->{rules}->rule_count()      : 0,
         exclusion_count => $self->{rules}   ? $self->{rules}->exclusion_count() : 0,
+        active_categories      => $active_cats,
+        total_categories       => scalar(@{$cats}),
         processed_lines        => $self->{processed_lines},
         matched_lines          => $self->{matched_lines},
         blocked_count          => $self->{blocked_count},
         protected_skips        => $self->{protected_skips},
         cooldown_skips         => $self->{cooldown_skips} || 0,
         subnet_bursts          => $self->{subnet_bursts}  || 0,
+        login_brutes           => $self->{login_brutes}   || 0,
+        auth_sprays            => $self->{auth_sprays}    || 0,
+        cross_domain_scans     => $self->{cross_dom_scans}|| 0,
+        adaptive_sleep_ms      => int($self->{_last_sleep_ms} || ($cfg->{poll_interval_ms} || 200)),
         rate_limited           => $self->{rate_limited},
         top_domains            => \@top_doms,
+        top_rules              => \@top_rules,
         circuit_breaker_active => $self->{_cb_active} ? JSON::PP::true : JSON::PP::false,
         ip_protections         => $self->{ip_guard} ? $self->{ip_guard}->summary() : {},
     };
@@ -957,11 +1070,19 @@ sub run {
     local $SIG{HUP}  = sub { $self->{reload_flag} = 1; };
     local $SIG{PIPE} = 'IGNORE';
 
-    $self->log_msg('info', "TrapGuard daemon started (PID=$$)");
+    # Non-invasive CPU courtesy: lower scheduling priority slightly so TrapGuard
+    # never competes with Apache, LiteSpeed, NGINX, PHP-FPM, or MySQL under load.
+    my $nice_inc = defined $self->{config}{daemon_nice} ? int($self->{config}{daemon_nice}) : 5;
+    if ($nice_inc > 0 && $nice_inc <= 19) {
+        eval { POSIX::nice($nice_inc); };
+    }
+
+    $self->log_msg('info', "TrapGuard daemon started (PID=$$, nice=+$nice_inc)");
     $self->sd_notify("READY=1\nSTATUS=Protecting (" . ($self->{watcher} ? $self->{watcher}->watched_count() : 0) . " watched logs)");
 
     while ($self->{running}) {
-        eval { $self->step(); 1 };
+        my $lines = 0;
+        eval { $lines = $self->step() || 0; 1 };
         if ($@) {
             my $err = $@;
             $err =~ s/\s+\z//;
@@ -969,9 +1090,26 @@ sub run {
         }
         last unless $self->{running};
 
-        my $poll_sec = ($self->{config}{poll_interval_ms} || 200) / 1000.0;
-        $poll_sec = 0.05 if $poll_sec < 0.05;
-        sleep($poll_sec);
+        my $base_ms = int($self->{config}{poll_interval_ms} || 200);
+        $base_ms = 50 if $base_ms < 50;
+        my $sleep_ms = $base_ms;
+        if (TrapGuard::Config::to_bool($self->{config}{adaptive_polling})) {
+            my $max_ms = int($self->{config}{idle_poll_max_ms} || 1000);
+            $max_ms = $base_ms if $max_ms < $base_ms;
+            if ($lines > 0) {
+                $self->{_idle_streak} = 0;
+                $sleep_ms = $base_ms;
+            }
+            else {
+                $self->{_idle_streak}++;
+                # Gently step up sleep interval during quiet periods (cuts idle syscalls by ~75%)
+                my $extra = int($self->{_idle_streak} / 4) * 100;
+                $sleep_ms = $base_ms + $extra;
+                $sleep_ms = $max_ms if $sleep_ms > $max_ms;
+            }
+        }
+        $self->{_last_sleep_ms} = $sleep_ms;
+        sleep($sleep_ms / 1000.0);
     }
 
     $self->sd_notify("STOPPING=1\nSTATUS=Stopping cleanly");

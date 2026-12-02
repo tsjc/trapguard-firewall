@@ -1116,6 +1116,22 @@ final class Store
             }
             return [false, 'invalid_fake_crawler_evidence'];
         }
+        if (preg_match('/^(?:login|xmlrpc)-brute:(\d+)-posts\/(\d+)s$/i', $rule, $m)) {
+            $cnt = (int)$m[1]; $win = (int)$m[2];
+            if ($cnt < 6 || $win < 10 || $win > 600) return [false, 'invalid_brute_evidence'];
+            return strcasecmp($method, 'POST') === 0 ? [true, ''] : [false, 'invalid_brute_method'];
+        }
+        if (preg_match('/^auth-spray:(\d+)-401s\/(\d+)s$/i', $rule, $m)) {
+            $cnt = (int)$m[1]; $win = (int)$m[2];
+            if ($cnt < 10 || $win < 10 || $win > 600) return [false, 'invalid_auth_spray_evidence'];
+            return ($status === 0 || $status === 401) ? [true, ''] : [false, 'invalid_auth_spray_status'];
+        }
+        if (preg_match('/^cross-domain-scan:(\d+)-domains\/(\d+)s$/i', $rule, $m)) {
+            $cnt = (int)$m[1]; $win = (int)$m[2];
+            if ($cnt < 3 || $win < 10 || $win > 600) return [false, 'invalid_cross_domain_evidence'];
+            if ($status > 0 && !in_array($status, [400, 401, 403, 404, 405, 429], true)) return [false, 'invalid_cross_domain_status'];
+            return [true, ''];
+        }
 
         $targets = [$path];
         if ($parsedTarget !== '' && $parsedTarget !== $path) $targets[] = $parsedTarget;
@@ -1191,6 +1207,15 @@ final class Store
         }
         if (preg_match('/^fake-crawler-spoof:/i', $rule)) {
             return ['category' => 'Fake Search-Bot Spoofing', 'slug' => 'fake_crawler', 'severity' => 'high', 'desc' => 'Impersonated Googlebot or Bingbot User-Agent from an unauthorized non-search IP'];
+        }
+        if (preg_match('/^(?:login|xmlrpc)-brute:/i', $rule)) {
+            return ['category' => 'Credential / Login Brute-Force', 'slug' => 'login_brute', 'severity' => 'high', 'desc' => 'Flooded login or XML-RPC endpoints with automated POST credential stuffing'];
+        }
+        if (preg_match('/^auth-spray:/i', $rule)) {
+            return ['category' => 'HTTP 401 Auth Spray', 'slug' => 'auth_spray', 'severity' => 'high', 'desc' => 'Sprayed unauthorized Basic/Bearer credentials triggering rapid HTTP 401 errors'];
+        }
+        if (preg_match('/^cross-domain-scan:/i', $rule)) {
+            return ['category' => 'Cross-Domain Mass Scanner', 'slug' => 'cross_domain', 'severity' => 'high', 'desc' => 'Swept 404/403 exploit probes across multiple unrelated hosted domains simultaneously'];
         }
         if (preg_match('/^burst-scan:/i', $rule)) {
             return ['category' => 'Directory Burst Fuzzing', 'slug' => 'burst', 'severity' => 'high', 'desc' => 'Automated high-speed directory & file enumeration storm'];

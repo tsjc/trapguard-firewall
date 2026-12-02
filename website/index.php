@@ -329,6 +329,35 @@ if ($path === '/.well-known/security.txt') {
     exit;
 }
 
+if ($path === '/api/rules/categories') {
+    [$rulesTxt] = $store->getMasterRules();
+    $cats = [];
+    $cur  = null;
+    foreach (preg_split('/\r?\n/', $rulesTxt) ?: [] as $ln) {
+        $t = trim($ln);
+        if ($t === '') continue;
+        if (preg_match('/^#\s*@section\s+(.+)$/i', $t, $m)) {
+            $parts = array_map('trim', explode('|', $m[1], 4));
+            $slug  = strtolower($parts[0] ?? '');
+            if ($slug !== '' && preg_match('/^[a-z0-9_\-]{1,48}$/', $slug)) {
+                $cur = [
+                    'slug'            => $slug,
+                    'title'           => ($parts[1] ?? '') !== '' ? $parts[1] : ucfirst($slug),
+                    'default_enabled' => strtolower($parts[2] ?? 'on') !== 'off',
+                    'description'     => $parts[3] ?? '',
+                    'rule_count'      => 0,
+                ];
+                $cats[$slug] = $cur;
+            }
+            continue;
+        }
+        if (preg_match('/^#\s*@rule\s+(.+)$/i', $t) || !str_starts_with($t, '#')) {
+            if ($cur !== null) $cats[$cur['slug']]['rule_count']++;
+        }
+    }
+    sendJson(200, ['ok' => true, 'count' => count($cats), 'categories' => array_values($cats)], true);
+}
+
 if ($path === '/api/test-rule') {
     if ($method !== 'POST') sendJson(405, ['ok' => false, 'error' => 'method_not_allowed'], true);
     [$rlOk] = $store->checkPublicApiRateLimit($peerIp);

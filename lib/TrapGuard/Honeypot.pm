@@ -217,13 +217,14 @@ sub _discover_conf_docroots {
     my @vhosts;
     my %seen;
 
-    my @nginx_dirs = (
-        ($ENV{TRAPGUARD_NGINX_CONF_DIRS} ? split(/:/, $ENV{TRAPGUARD_NGINX_CONF_DIRS}) : ()),
-        '/etc/nginx/sites-enabled',
-        '/etc/nginx/conf.d',
-        '/usr/local/nginx/conf/conf.d',
-        '/etc/openresty/conf.d',
-    );
+    my @nginx_dirs = defined $ENV{TRAPGUARD_NGINX_CONF_DIRS}
+        ? grep { length } split(/:/, $ENV{TRAPGUARD_NGINX_CONF_DIRS})
+        : (
+            '/etc/nginx/sites-enabled',
+            '/etc/nginx/conf.d',
+            '/usr/local/nginx/conf/conf.d',
+            '/etc/openresty/conf.d',
+        );
     for my $dir (@nginx_dirs) {
         next unless defined $dir && -d $dir;
         opendir my $dh, $dir or next;
@@ -257,13 +258,14 @@ sub _discover_conf_docroots {
         }
     }
 
-    my @apache_dirs = (
-        ($ENV{TRAPGUARD_APACHE_CONF_DIRS} ? split(/:/, $ENV{TRAPGUARD_APACHE_CONF_DIRS}) : ()),
-        '/etc/apache2/sites-enabled',
-        '/etc/httpd/conf.d',
-        '/etc/httpd/sites-enabled',
-        '/etc/apache2/conf-enabled',
-    );
+    my @apache_dirs = defined $ENV{TRAPGUARD_APACHE_CONF_DIRS}
+        ? grep { length } split(/:/, $ENV{TRAPGUARD_APACHE_CONF_DIRS})
+        : (
+            '/etc/apache2/sites-enabled',
+            '/etc/httpd/conf.d',
+            '/etc/httpd/sites-enabled',
+            '/etc/apache2/conf-enabled',
+        );
     for my $dir (@apache_dirs) {
         next unless defined $dir && -d $dir;
         opendir my $dh, $dir or next;
@@ -294,10 +296,9 @@ sub _discover_conf_docroots {
     }
 
     # OpenLiteSpeed vhost configs (/usr/local/lsws/conf/vhosts/*/vhconf.conf)
-    my @ols_globs = (
-        ($ENV{TRAPGUARD_OLS_VHOST_DIRS} ? map { "$_/*/vhconf.conf" } split(/:/, $ENV{TRAPGUARD_OLS_VHOST_DIRS}) : ()),
-        '/usr/local/lsws/conf/vhosts/*/vhconf.conf',
-    );
+    my @ols_globs = defined $ENV{TRAPGUARD_OLS_VHOST_DIRS}
+        ? map { "$_/*/vhconf.conf" } grep { length } split(/:/, $ENV{TRAPGUARD_OLS_VHOST_DIRS})
+        : ('/usr/local/lsws/conf/vhosts/*/vhconf.conf');
     for my $g (@ols_globs) {
         for my $file (sort glob($g)) {
             next unless -f $file;

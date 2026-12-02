@@ -14,6 +14,12 @@ use TrapGuard::IP ();
 #   3) IPv6 client (bare or bracketed):
 #      2001:db8::5 - - [01/Dec/2026:12:00:00 +0000] "GET /backup.zip HTTP/2.0" 404 162 "-" "Agent"
 
+my $RE_COMBINED = qr{\A(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"((?:\\.|[^"\\])*)"\s+(\d{3}|-)(.*)\z};
+my $RE_VHOST    = qr{\A(\S+)\s+(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"((?:\\.|[^"\\])*)"\s+(\d{3}|-)(.*)\z};
+my $RE_REQ      = qr{\A([A-Z]+)\s+(.+?)(?:\s+(HTTP/[0-9.]+))?\z};
+my $RE_UA       = qr{"(?:\\.|[^"\\])*"\s+"((?:\\.|[^"\\])*)"};
+my %DOMAIN_PATH_CACHE;
+
 sub parse_line {
     my ($line, $source_path) = @_;
     return undef unless defined $line && $line ne '';
@@ -26,27 +32,13 @@ sub parse_line {
         return _parse_json_line($line, $source_path);
     }
 
-    my ($domain, $rest);
+    my ($domain, $ip_raw, $timestamp, $request, $status, $tail);
 
-    # Match optional vhost(:port) prefix followed by client IP, OR client IP directly
-    my ($ip_raw, $timestamp, $request, $status, $tail);
-
-    if ($line =~ m{\A(\S+)\s+(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"((?:\\.|[^"\\])*)"\s+(\d{3}|-)(.*)\z}) {
-        my ($tok1, $tok2, $ts, $req, $st, $t) = ($1, $2, $3, $4, $5, $6);
-        my $norm2 = TrapGuard::IP::normalize_ip($tok2);
-        if (defined $norm2) {
-            # Format 2: <vhost[:port]> <ip> ...
-            $domain    = _clean_vhost($tok1);
-            $ip_raw    = $norm2;
-            $timestamp = $ts;
-            $request   = $req;
-            $status    = $st;
-            $tail      = $t;
-        }
-    }
-
-    if (!defined $ip_raw) {
-        if ($line =~ m{\A(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"((?:\\.|[^"\\])*)"\s+(\d{3}|-)(.*)\z}) {
+    # Fast-path: 95%+ of Apache/NGINX/LiteSpeed logs begin directly with the client IP.
+    # Try standard Combined first when first char looks like IPv4/IPv6 to avoid backtracking!
+    my $c0 = substr($line, 0, 1);
+    if ($c0 =~ /[0-9\[]/ || $line =~ /\A[0-9a-fA-F:]+:/) {
+        if ($line =~ $RE_COMBINED) {
             my ($tok1, $ts, $req, $st, $t) = ($1, $2, $3, $4, $5);
             my $norm1 = TrapGuard::IP::normalize_ip($tok1);
             if (defined $norm1) {
@@ -59,13 +51,40 @@ sub parse_line {
         }
     }
 
+    # Format 2: <vhost[:port]> <ip> ... (Apache vhost_combined / non-piped ea-nginx)
+    if (!defined $ip_raw && $line =~ $RE_VHOST) {
+        my ($tok1, $tok2, $ts, $req, $st, $t) = ($1, $2, $3, $4, $5, $6);
+        my $norm2 = TrapGuard::IP::normalize_ip($tok2);
+        if (defined $norm2) {
+            $domain    = _clean_vhost($tok1);
+            $ip_raw    = $norm2;
+            $timestamp = $ts;
+            $request   = $req;
+            $status    = $st;
+            $tail      = $t;
+        }
+    }
+
+    # Fallback: try Combined even if first char wasn't numeric (e.g. uncommon IPv6 prefix)
+    if (!defined $ip_raw && $line =~ $RE_COMBINED) {
+        my ($tok1, $ts, $req, $st, $t) = ($1, $2, $3, $4, $5);
+        my $norm1 = TrapGuard::IP::normalize_ip($tok1);
+        if (defined $norm1) {
+            $ip_raw    = $norm1;
+            $timestamp = $ts;
+            $request   = $req;
+            $status    = $st;
+            $tail      = $t;
+        }
+    }
+
     return undef unless defined $ip_raw;
 
     # Parse HTTP request line: METHOD TARGET [HTTP/x.y]
     # Use lazy (.+?) so attack payloads containing literal unencoded spaces
     # (e.g. "GET /item?id=1 UNION SELECT 1 HTTP/1.1") are still parsed and caught!
     my ($method, $target, $protocol) = ('', '', '');
-    if ($request =~ m{\A([A-Z]+)\s+(.+?)(?:\s+(HTTP/[0-9.]+))?\z}) {
+    if ($request =~ $RE_REQ) {
         ($method, $target, $protocol) = ($1, $2, defined $3 ? $3 : '');
     }
     else {
@@ -75,12 +94,25 @@ sub parse_line {
 
     # Extract User-Agent if combined log format is present
     my $user_agent = '';
-    if (defined $tail && $tail =~ m{"(?:\\.|[^"\\])*"\s+"((?:\\.|[^"\\])*)"}) {
+    if (defined $tail && index($tail, '"') >= 0 && $tail =~ $RE_UA) {
         $user_agent = $1;
-        $user_agent =~ s/\\"/"/g;
+        $user_agent =~ s/\\"/"/g if index($user_agent, '\\"') >= 0;
     }
 
-    $domain = infer_domain_from_path($source_path) if !defined $domain || $domain eq '';
+    if (!defined $domain || $domain eq '') {
+        if (defined $source_path && $source_path ne '') {
+            if (exists $DOMAIN_PATH_CACHE{$source_path}) {
+                $domain = $DOMAIN_PATH_CACHE{$source_path};
+            }
+            else {
+                %DOMAIN_PATH_CACHE = () if scalar(keys %DOMAIN_PATH_CACHE) > 2048;
+                $domain = $DOMAIN_PATH_CACHE{$source_path} = infer_domain_from_path($source_path);
+            }
+        }
+        else {
+            $domain = 'unknown';
+        }
+    }
 
     return {
         ip         => $ip_raw,
@@ -89,7 +121,7 @@ sub parse_line {
         method     => $method,
         target     => $target,
         protocol   => $protocol,
-        status     => ($status =~ /\A\d{3}\z/) ? int($status) : 0,
+        status     => ($status ne '-' && length($status) == 3) ? int($status) : 0,
         user_agent => $user_agent,
         source     => defined $source_path ? $source_path : '',
     };

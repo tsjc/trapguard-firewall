@@ -6,21 +6,29 @@ use warnings;
 sub new {
     my ($class, %opts) = @_;
     my $self = bless {
-        case_insensitive  => defined $opts{case_insensitive} ? $opts{case_insensitive} : 1,
-        rules_text        => defined $opts{rules_text}       ? $opts{rules_text}       : '',
-        exclusions_text   => defined $opts{exclusions_text}  ? $opts{exclusions_text}  : '',
-        rules_file        => $opts{rules_file},
-        master_rules_file => $opts{master_rules_file},
-        exclusions_file   => $opts{exclusions_file},
-        _basename_map    => {},
-        _exact_map       => {},
-        _rules           => [],
-        _ua_rules        => [],
-        _query_rules     => [],
-        _exclusions      => [],
-        _rule_count      => 0,
-        _exclusion_count => 0,
-        _errors          => [],
+        case_insensitive    => defined $opts{case_insensitive} ? $opts{case_insensitive} : 1,
+        rules_text          => defined $opts{rules_text}       ? $opts{rules_text}       : '',
+        exclusions_text     => defined $opts{exclusions_text}  ? $opts{exclusions_text}  : '',
+        rules_file          => $opts{rules_file},
+        master_rules_file   => $opts{master_rules_file},
+        exclusions_file     => $opts{exclusions_file},
+        disabled_categories => ref($opts{disabled_categories}) eq 'ARRAY' ? [ @{$opts{disabled_categories}} ] : [],
+        enabled_categories  => ref($opts{enabled_categories})  eq 'ARRAY' ? [ @{$opts{enabled_categories}} ]  : [],
+        _basename_map       => {},
+        _exact_map          => {},
+        _prefix_map         => {},
+        _rules              => [],
+        _path_prefilters    => [],
+        _base_prefilters    => [],
+        _ua_rules           => [],
+        _ua_prefilters      => [],
+        _query_rules        => [],
+        _query_prefilters   => [],
+        _categories         => [],
+        _exclusions         => [],
+        _rule_count         => 0,
+        _exclusion_count    => 0,
+        _errors             => [],
     }, $class;
 
     $self->reload();
@@ -38,7 +46,9 @@ sub reload {
             local $/;
             my $mtxt = <$mfh>;
             close $mfh;
-            push @rule_chunks, $mtxt if defined $mtxt && $mtxt ne '';
+            if (defined $mtxt && $mtxt ne '') {
+                push @rule_chunks, "# \@source master\n" . $mtxt;
+            }
         }
     }
 
@@ -50,7 +60,9 @@ sub reload {
         close $fh;
         $local_text = '' unless defined $local_text;
     }
-    push @rule_chunks, $local_text if defined $local_text && $local_text ne '';
+    if (defined $local_text && $local_text ne '') {
+        push @rule_chunks, "# \@source local\n" . $local_text;
+    }
 
     my $rules_text = join("\n", @rule_chunks);
 
@@ -63,24 +75,39 @@ sub reload {
         $excl_text = '' unless defined $excl_text;
     }
 
-    my ($compiled_rules, $r_errors) = compile_rules($rules_text, $self->{case_insensitive});
+    my ($compiled_rules, $r_errors) = compile_rules(
+        $rules_text,
+        $self->{case_insensitive},
+        disabled_categories => $self->{disabled_categories},
+        enabled_categories  => $self->{enabled_categories},
+    );
     my ($compiled_excl,  $e_errors) = compile_exclusions($excl_text, $self->{case_insensitive});
 
-    $self->{_basename_map}    = $compiled_rules->{basename_map};
-    $self->{_exact_map}       = $compiled_rules->{exact_map};
-    $self->{_rules}           = $compiled_rules->{pattern_rules};
-    $self->{_ua_rules}        = $compiled_rules->{ua_rules};
-    $self->{_query_rules}     = $compiled_rules->{query_rules};
-    $self->{_rule_count}      = $compiled_rules->{count};
-    $self->{_exclusions}      = $compiled_excl;
-    $self->{_exclusion_count} = scalar(@{$compiled_excl});
-    $self->{_errors}          = [ @{$r_errors}, @{$e_errors} ];
+    $self->{_basename_map}     = $compiled_rules->{basename_map};
+    $self->{_exact_map}        = $compiled_rules->{exact_map};
+    $self->{_prefix_map}       = $compiled_rules->{prefix_map};
+    $self->{_rules}            = $compiled_rules->{pattern_rules};
+    $self->{_path_prefilters}  = $compiled_rules->{path_prefilters};
+    $self->{_base_prefilters}  = $compiled_rules->{base_prefilters};
+    $self->{_ua_rules}         = $compiled_rules->{ua_rules};
+    $self->{_ua_prefilters}    = $compiled_rules->{ua_prefilters};
+    $self->{_query_rules}      = $compiled_rules->{query_rules};
+    $self->{_query_prefilters} = $compiled_rules->{query_prefilters};
+    $self->{_categories}       = $compiled_rules->{categories};
+    $self->{_rule_count}       = $compiled_rules->{count};
+    $self->{_exclusions}       = $compiled_excl;
+    $self->{_exclusion_count}  = scalar(@{$compiled_excl});
+    $self->{_errors}           = [ @{$r_errors}, @{$e_errors} ];
     return 1;
 }
 
 sub rule_count      { return $_[0]->{_rule_count}; }
 sub exclusion_count { return $_[0]->{_exclusion_count}; }
 sub errors          { return [ @{$_[0]->{_errors}} ]; }
+sub list_categories {
+    my ($self) = @_;
+    return [ map { { %{$_} } } @{$self->{_categories} || []} ];
+}
 
 my $MAX_EVAL_PATH_LEN  = 2048;
 my $MAX_EVAL_QUERY_LEN = 2048;
@@ -121,6 +148,18 @@ sub normalize_url_path {
     my ($raw) = @_;
     return ('/', '') unless defined $raw && $raw ne '';
 
+    # Ultra-fast path for clean, already-normalized relative URLs (95%+ of web traffic):
+    # starts with '/', no whitespace, query/hash, encoding, backslash, double-slash, dot-seg, or semicolon
+    if (substr($raw, 0, 1) eq '/'
+        && $raw !~ /[?#%\\;\x00-\x20\x7f]/
+        && index($raw, '//') < 0
+        && index($raw, '/.') < 0)
+    {
+        my $sl = rindex($raw, '/');
+        my $base = ($sl >= 0 && $sl < length($raw) - 1) ? substr($raw, $sl + 1) : '';
+        return ($raw, $base);
+    }
+
     my $path = $raw;
     $path =~ s/\A\s+//;
     $path =~ s/\s+\z//;
@@ -135,11 +174,13 @@ sub normalize_url_path {
     $path =~ s/[?#].*\z//;
 
     # Percent-decode safely (catches single, double, and triple encoding)
-    $path = _percent_decode($path);
-    $path = _percent_decode($path);
+    if (index($path, '%') >= 0 || index($path, '\\x') >= 0) {
+        $path = _percent_decode($path);
+        $path = _percent_decode($path) if index($path, '%') >= 0 || index($path, '\\x') >= 0;
+    }
 
     # Strip NUL bytes (PHP/C null-byte truncation evasion)
-    $path =~ s/\x00//g;
+    $path =~ tr/\x00//d;
 
     # Normalize backslashes to forward slashes
     $path =~ tr{\\}{/};
@@ -367,34 +408,211 @@ sub _glob_to_regex_str {
     return $out;
 }
 
+sub _unwrap_re_str {
+    my ($re) = @_;
+    my $s = "$re";
+    # Strip Perl's outer (?^i:...) / (?^u:...) / (?^:...) wrapper so the combined
+    # alternation compiles into Perl 5's native C-level TRIE optimizer!
+    if ($s =~ /\A\(\?\^[a-z\-]*:(.*)\)\z/s) {
+        return $1;
+    }
+    return $s;
+}
+
+sub _build_prefilters {
+    my ($rules, $chunk_size, $ci) = @_;
+    $chunk_size ||= 64;
+    $ci = 1 unless defined $ci;
+    my @chunks;
+    my $n = scalar(@{$rules || []});
+    return \@chunks unless $n;
+
+    for (my $i = 0; $i < $n; $i += $chunk_size) {
+        my $end = $i + $chunk_size - 1;
+        $end = $n - 1 if $end >= $n;
+        my @slice = @{$rules}[$i .. $end];
+        my $combined = eval {
+            my $expr = join('|', map { _unwrap_re_str($_->{regex}) } @slice);
+            $ci ? qr/$expr/i : qr/$expr/;
+        };
+        push @chunks, {
+            combined => $combined,    # undef if ever failed -> falls back to direct loop
+            rules    => \@slice,
+        };
+    }
+    return \@chunks;
+}
+
 sub compile_rules {
-    my ($text, $ci) = @_;
+    my ($text, $ci, %opts) = @_;
     $ci = 1 unless defined $ci;
     $text = '' unless defined $text;
 
+    my %disabled = map { lc($_) => 1 } grep { defined && length } @{$opts{disabled_categories} || []};
+    my %enabled  = map { lc($_) => 1 } grep { defined && length } @{$opts{enabled_categories}  || []};
+
     my %basename_map;
     my %exact_map;
+    my %prefix_map;
     my @pattern_rules;
+    my @path_rules;
+    my @base_pattern_rules;
     my @ua_rules;
     my @query_rules;
     my @errors;
+    my %seen_raw;
     my $count = 0;
     my $line_num = 0;
+
+    my $cur_source = 'local';
+    my $cur_cat    = {
+        slug            => 'custom',
+        title           => 'Custom / Uncategorized Rules',
+        description     => 'User-defined custom rules added locally',
+        default_enabled => 1,
+        enabled         => $disabled{custom} ? 0 : 1,
+        source          => 'local',
+        total_rules     => 0,
+        active_rules    => 0,
+    };
+    my @cat_order;
+    my %cat_by_slug;
+    my $ensure_cat = sub {
+        my ($cat) = @_;
+        if (!exists $cat_by_slug{$cat->{slug}}) {
+            $cat_by_slug{$cat->{slug}} = $cat;
+            push @cat_order, $cat->{slug};
+        }
+        return $cat_by_slug{$cat->{slug}};
+    };
 
     for my $raw (split /\r?\n/, $text) {
         $line_num++;
         my $line = $raw;
         $line =~ s/\A\s+//;
         $line =~ s/\s+\z//;
-        next if $line eq '' || substr($line, 0, 1) eq '#';
+        next if $line eq '';
+
+        # Internal source marker injected by reload()
+        if ($line =~ /\A#\s*\@source\s+(master|local)\z/i) {
+            $cur_source = lc($1);
+            $cur_cat = {
+                slug            => 'custom',
+                title           => 'Custom / Local Rules',
+                description     => 'Your own local rules in rules.conf (never overwritten by Master updates)',
+                default_enabled => 1,
+                enabled         => $disabled{custom} ? 0 : 1,
+                source          => $cur_source,
+                total_rules     => 0,
+                active_rules    => 0,
+            };
+            next;
+        }
+
+        # Declarative section header:
+        #   # @section <slug> | <Human Title> | <on|off> | <Short description>
+        if ($line =~ /\A#\s*\@section\s+(.+)\z/i) {
+            my @parts = split /\s*\|\s*/, $1, 4;
+            my $slug  = lc($parts[0] // '');
+            $slug =~ s/\A\s+|\s+\z//g;
+            if ($slug =~ /\A[a-z0-9_\-]{1,48}\z/) {
+                my $title = (defined $parts[1] && $parts[1] =~ /\S/) ? $parts[1] : ucfirst($slug);
+                $title =~ s/\A\s+|\s+\z//g;
+                my $def_raw = lc($parts[2] // 'on');
+                $def_raw =~ s/\A\s+|\s+\z//g;
+                my $def_on = ($def_raw eq 'off') ? 0 : 1;
+                my $desc   = defined $parts[3] ? $parts[3] : '';
+                $desc =~ s/\A\s+|\s+\z//g;
+                my $is_on = $def_on ? ($disabled{$slug} ? 0 : 1) : ($enabled{$slug} ? 1 : 0);
+                if (exists $cat_by_slug{$slug}) {
+                    $cur_cat = $cat_by_slug{$slug};
+                    $cur_cat->{source} = 'both' if $cur_cat->{source} ne $cur_source;
+                }
+                else {
+                    $cur_cat = $ensure_cat->({
+                        slug            => $slug,
+                        title           => $title,
+                        description     => $desc,
+                        default_enabled => $def_on,
+                        enabled         => $is_on,
+                        source          => $cur_source,
+                        total_rules     => 0,
+                        active_rules    => 0,
+                    });
+                }
+            }
+            next;
+        }
+
+        # Explicit section close marker -> returns to default active custom section
+        if ($line =~ /\A#\s*\@end-section\b/i) {
+            $cur_cat = {
+                slug            => 'custom',
+                title           => 'Custom / Local Rules',
+                description     => 'Your own local rules in rules.conf (never overwritten by Master updates)',
+                default_enabled => 1,
+                enabled         => $disabled{custom} ? 0 : 1,
+                source          => $cur_source,
+                total_rules     => 0,
+                active_rules    => 0,
+            };
+            next;
+        }
+
+        # Opt-in section rule line: "# @rule <pattern>" (safe comment on legacy v3 agents)
+        my $is_opt_rule = 0;
+        if ($line =~ /\A#\s*\@rule\s+(.+)\z/i) {
+            $line = $1;
+            $line =~ s/\A\s+|\s+\z//g;
+            $is_opt_rule = 1;
+        }
+        elsif (substr($line, 0, 1) eq '#') {
+            next;
+        }
+        elsif (!$cur_cat->{default_enabled}) {
+            # A plain uncommented rule appended at the bottom of rules.conf after an
+            # opt-in (off) section MUST remain active in custom/master rules!
+            $cur_cat = {
+                slug            => 'custom',
+                title           => 'Custom / Additional Rules',
+                description     => 'Additional active rules appended outside opt-in sections',
+                default_enabled => 1,
+                enabled         => $disabled{custom} ? 0 : 1,
+                source          => $cur_source,
+                total_rules     => 0,
+                active_rules    => 0,
+            };
+        }
+
+        # Register the active category once it actually contains at least one rule
+        $cur_cat = $ensure_cat->($cur_cat);
+
+        my $dedup_key = $cur_cat->{slug} . "\0" . ($ci ? lc($line) : $line);
+        next if $seen_raw{$dedup_key}++;
+
+        $cur_cat->{total_rules}++;
+
+        # If this category is currently turned OFF, count it in metadata without compiling into active engine
+        next unless $cur_cat->{enabled};
 
         my ($rule, $err) = _compile_single_rule($line, $ci, $line_num);
         if ($err) {
             push @errors, $err;
             next;
         }
+        $rule->{category} = $cur_cat->{slug};
+
+        # Skip global duplicates across master + local files
+        my $glob_key = $ci ? lc($line) : $line;
+        if (exists $seen_raw{"G\0$glob_key"}) {
+            $cur_cat->{active_rules}++;
+            next;
+        }
+        $seen_raw{"G\0$glob_key"} = 1;
 
         $count++;
+        $cur_cat->{active_rules}++;
+
         if ($rule->{type} eq 'basename') {
             $basename_map{$rule->{key}} //= $rule;
         }
@@ -407,18 +625,38 @@ sub compile_rules {
         elsif ($rule->{type} eq 'query') {
             push @query_rules, $rule;
         }
+        elsif ($rule->{type} eq 'prefix' && $rule->{raw} =~ m{\A/([^/]+)/}) {
+            # Leading-slash prefix rule: O(1) first-segment hash dispatch!
+            my $seg1 = $ci ? lc($1) : $1;
+            push @{$prefix_map{$seg1}}, $rule;
+            push @pattern_rules, $rule;
+        }
         else {
             push @pattern_rules, $rule;
+            if ($rule->{target} eq 'basename') {
+                push @base_pattern_rules, $rule;
+            }
+            else {
+                push @path_rules, $rule;
+            }
         }
     }
 
+    my @categories = map { $cat_by_slug{$_} } @cat_order;
+
     return ({
-        basename_map  => \%basename_map,
-        exact_map     => \%exact_map,
-        pattern_rules => \@pattern_rules,
-        ua_rules      => \@ua_rules,
-        query_rules   => \@query_rules,
-        count         => $count,
+        basename_map     => \%basename_map,
+        exact_map        => \%exact_map,
+        prefix_map       => \%prefix_map,
+        pattern_rules    => \@pattern_rules,
+        path_prefilters  => _build_prefilters(\@path_rules, 80, $ci),
+        base_prefilters  => _build_prefilters(\@base_pattern_rules, 80, $ci),
+        ua_rules         => \@ua_rules,
+        ua_prefilters    => _build_prefilters(\@ua_rules, 128, 1),
+        query_rules      => \@query_rules,
+        query_prefilters => _build_prefilters(\@query_rules, 64, $ci),
+        categories       => \@categories,
+        count            => $count,
     }, \@errors);
 }
 
@@ -508,9 +746,11 @@ sub _check_exclusions {
 }
 
 sub explain {
-    my ($self, $raw_target, $domain, $user_agent) = @_;
-    my ($norm_path, $basename) = normalize_url_path($raw_target);
-    my $query_str = extract_query_string($raw_target);
+    my ($self, $raw_target, $domain, $user_agent, $pre_norm_path, $pre_basename) = @_;
+    my ($norm_path, $basename) = defined $pre_norm_path
+        ? ($pre_norm_path, defined $pre_basename ? $pre_basename : '')
+        : normalize_url_path($raw_target);
+    my $query_str = (defined $raw_target && index($raw_target, '?') >= 0) ? extract_query_string($raw_target) : '';
     my $ua        = defined $user_agent ? $user_agent : '';
 
     # Cap lengths evaluated against pattern regexes to prevent ReDoS CPU spikes
@@ -522,59 +762,16 @@ sub explain {
     my $cmp_path  = $ci ? lc($eval_path) : $eval_path;
     my $cmp_base  = $ci ? lc($basename)  : $basename;
 
-    my $excluded_by = $self->_check_exclusions($eval_path, $cmp_path, $basename, $cmp_base, $domain, $eval_ua, $eval_query);
-    if (defined $excluded_by) {
-        return {
-            matched         => 0,
-            excluded        => 1,
-            excluded_by     => $excluded_by,
-            matched_rule    => undef,
-            rule_type       => undef,
-            normalized_path => $norm_path,
-            basename        => $basename,
-            query           => $query_str,
-        };
-    }
-
-    # 1. Fast O(1) basename lookup
-    if ($cmp_base ne '' && exists $self->{_basename_map}{$cmp_base}) {
-        my $r = $self->{_basename_map}{$cmp_base};
-        return {
-            matched         => 1,
-            excluded        => 0,
-            excluded_by     => undef,
-            matched_rule    => $r->{raw},
-            rule_type       => $r->{type},
-            normalized_path => $norm_path,
-            basename        => $basename,
-            query           => $query_str,
-        };
-    }
-
-    # 2. Fast O(1) exact path lookup
-    if (exists $self->{_exact_map}{$cmp_path}) {
-        my $r = $self->{_exact_map}{$cmp_path};
-        return {
-            matched         => 1,
-            excluded        => 0,
-            excluded_by     => undef,
-            matched_rule    => $r->{raw},
-            rule_type       => $r->{type},
-            normalized_path => $norm_path,
-            basename        => $basename,
-            query           => $query_str,
-        };
-    }
-
-    # 3. Prefix, glob, and regex path rules
-    for my $r (@{$self->{_rules}}) {
-        if (_rule_matches($r, $eval_path, $cmp_path, $basename, $cmp_base, $eval_ua, $eval_query)) {
+    if (@{$self->{_exclusions}}) {
+        my $excluded_by = $self->_check_exclusions($eval_path, $cmp_path, $basename, $cmp_base, $domain, $eval_ua, $eval_query);
+        if (defined $excluded_by) {
             return {
-                matched         => 1,
-                excluded        => 0,
-                excluded_by     => undef,
-                matched_rule    => $r->{raw},
-                rule_type       => $r->{type},
+                matched         => 0,
+                excluded        => 1,
+                excluded_by     => $excluded_by,
+                matched_rule    => undef,
+                rule_type       => undef,
+                category        => undef,
                 normalized_path => $norm_path,
                 basename        => $basename,
                 query           => $query_str,
@@ -582,38 +779,75 @@ sub explain {
         }
     }
 
-    # 4. Query-string exploit rules (only evaluated when a query string is present)
-    if ($eval_query ne '' && @{$self->{_query_rules}}) {
-        for my $r (@{$self->{_query_rules}}) {
-            if ($eval_query =~ $r->{regex}) {
-                return {
-                    matched         => 1,
-                    excluded        => 0,
-                    excluded_by     => undef,
-                    matched_rule    => $r->{raw},
-                    rule_type       => $r->{type},
-                    normalized_path => $norm_path,
-                    basename        => $basename,
-                    query           => $query_str,
-                };
+    # 1. Fast O(1) basename lookup
+    if ($cmp_base ne '' && exists $self->{_basename_map}{$cmp_base}) {
+        my $r = $self->{_basename_map}{$cmp_base};
+        return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+    }
+
+    # 2. Fast O(1) exact path lookup
+    if (exists $self->{_exact_map}{$cmp_path}) {
+        my $r = $self->{_exact_map}{$cmp_path};
+        return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+    }
+
+    # 3. Fast O(1) first-segment leading-slash prefix lookup (e.g. /.git/, /vendor/)
+    if (%{$self->{_prefix_map}} && length($cmp_path) > 1) {
+        my $slash2 = index($cmp_path, '/', 1);
+        my $seg1 = $slash2 > 0 ? substr($cmp_path, 1, $slash2 - 1) : substr($cmp_path, 1);
+        if (exists $self->{_prefix_map}{$seg1}) {
+            for my $r (@{$self->{_prefix_map}{$seg1}}) {
+                if ($eval_path =~ $r->{regex}) {
+                    return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+                }
             }
         }
     }
 
-    # 5. User-Agent scanner/agent rules (ARTEX, Nuclei, SQLMap, Nikto, etc.)
-    if ($eval_ua ne '' && $eval_ua ne '-' && @{$self->{_ua_rules}}) {
-        for my $r (@{$self->{_ua_rules}}) {
-            if ($eval_ua =~ $r->{regex}) {
-                return {
-                    matched         => 1,
-                    excluded        => 0,
-                    excluded_by     => undef,
-                    matched_rule    => $r->{raw},
-                    rule_type       => $r->{type},
-                    normalized_path => $norm_path,
-                    basename        => $basename,
-                    query           => $query_str,
-                };
+    # 4. Combined prefilter scan for basename globs (1 regex per 80 rules!)
+    if ($basename ne '' && @{$self->{_base_prefilters}}) {
+        for my $ch (@{$self->{_base_prefilters}}) {
+            next if defined $ch->{combined} && $basename !~ $ch->{combined};
+            for my $r (@{$ch->{rules}}) {
+                if ($basename =~ $r->{regex}) {
+                    return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+                }
+            }
+        }
+    }
+
+    # 5. Combined prefilter scan for path globs, relative prefixes, and regexes
+    if (@{$self->{_path_prefilters}}) {
+        for my $ch (@{$self->{_path_prefilters}}) {
+            next if defined $ch->{combined} && $eval_path !~ $ch->{combined};
+            for my $r (@{$ch->{rules}}) {
+                if ($eval_path =~ $r->{regex}) {
+                    return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+                }
+            }
+        }
+    }
+
+    # 6. Query-string exploit rules (ONLY evaluated when a query string exists; combined prefilter)
+    if ($eval_query ne '' && @{$self->{_query_prefilters}}) {
+        for my $ch (@{$self->{_query_prefilters}}) {
+            next if defined $ch->{combined} && $eval_query !~ $ch->{combined};
+            for my $r (@{$ch->{rules}}) {
+                if ($eval_query =~ $r->{regex}) {
+                    return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+                }
+            }
+        }
+    }
+
+    # 7. User-Agent scanner/agent rules (combined prefilter skips 99.9% of browsers in 1 pass!)
+    if ($eval_ua ne '' && $eval_ua ne '-' && @{$self->{_ua_prefilters}}) {
+        for my $ch (@{$self->{_ua_prefilters}}) {
+            next if defined $ch->{combined} && $eval_ua !~ $ch->{combined};
+            for my $r (@{$ch->{rules}}) {
+                if ($eval_ua =~ $r->{regex}) {
+                    return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+                }
             }
         }
     }
@@ -624,6 +858,7 @@ sub explain {
         excluded_by     => undef,
         matched_rule    => undef,
         rule_type       => undef,
+        category        => undef,
         normalized_path => $norm_path,
         basename        => $basename,
         query           => $query_str,
@@ -637,6 +872,20 @@ sub match {
     return {
         rule     => $res->{matched_rule},
         type     => $res->{rule_type},
+        category => $res->{category},
+        path     => $res->{normalized_path},
+        basename => $res->{basename},
+    };
+}
+
+sub match_fast {
+    my ($self, $raw_target, $domain, $user_agent, $norm_path, $basename) = @_;
+    my $res = $self->explain($raw_target, $domain, $user_agent, $norm_path, $basename);
+    return undef unless $res->{matched};
+    return {
+        rule     => $res->{matched_rule},
+        type     => $res->{rule_type},
+        category => $res->{category},
         path     => $res->{normalized_path},
         basename => $res->{basename},
     };
@@ -737,6 +986,22 @@ sub audit_rules {
         ['/robots.txt',                            'Mozilla/5.0 (compatible; bingbot/2.0)'],
         ['/favicon.ico',                           'Mozilla/5.0'],
         ['/sitemap.xml',                           'Mozilla/5.0'],
+        ['/',                                      'DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)'],
+        ['/',                                      'GitHub-Hookshot/a1b2c3d'],
+        ['/',                                      'PayPal IPN ( https://www.paypal.com/ipn )'],
+        ['/',                                      'Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)'],
+        ['/',                                      'GPTBot/1.0 (+https://openai.com/gptbot)'],
+        ['/',                                      'ClaudeBot/1.0; +claudebot@anthropic.com'],
+        ['/_next/static/chunks/main-1234.js',      'Mozilla/5.0'],
+        ['/graphql?operationName=GetProducts',     'Mozilla/5.0'],
+        ['/checkout/order-received/4812/?key=wc',  'Mozilla/5.0'],
+        ['/wp-admin/admin-ajax.php?action=ping',   'Mozilla/5.0'],
+        ['/wp-json/wc/v3/orders?status=completed', 'Mozilla/5.0'],
+        ['/.well-known/acme-challenge/token123',   'Let\'s Encrypt validation server'],
+        ['/.well-known/security.txt',              'Mozilla/5.0'],
+        ['/metrics',                               'Prometheus/2.50.0'],
+        ['/healthz',                               'kube-probe/1.30'],
+        ['/feed/rss2/',                            'Feedly/1.0'],
     );
     for my $c (@benign_canaries) {
         my $m = $eng->match($c->[0], 'example.com', $c->[1]);

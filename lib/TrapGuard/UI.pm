@@ -372,11 +372,79 @@ sub handle_request {
                     push @alerts, { type => 'success', text => "Added $entry to allowlist. $rmsg" };
                 }
             }
+            elsif ($action eq 'save_categories') {
+                $tab = 'rules';
+                my $eng_cur = TrapGuard::RuleEngine->new(
+                    case_insensitive    => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+                    rules_file          => $paths->{rules_file},
+                    master_rules_file   => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+                    exclusions_file     => $paths->{exclusions_file},
+                    disabled_categories => $cfg->{disabled_categories},
+                    enabled_categories  => $cfg->{enabled_categories},
+                );
+                my (@dis, @ena);
+                for my $c (@{$eng_cur->list_categories()}) {
+                    my $slug = $c->{slug};
+                    my $checked = ($params->{"cat_$slug"} // '') eq '1' ? 1 : 0;
+                    if ($c->{default_enabled}) {
+                        push @dis, $slug unless $checked;
+                    }
+                    else {
+                        push @ena, $slug if $checked;
+                    }
+                }
+                $cfg->{disabled_categories} = \@dis;
+                $cfg->{enabled_categories}  = \@ena;
+                TrapGuard::Config::save_config($cfg, $paths->{config_file});
+                my ($rok, $rmsg) = reload_daemon($paths);
+                push @alerts, {
+                    type => 'success',
+                    text => sprintf(
+                        'Saved rule category toggles (%d disabled, %d opt-in enabled). %s',
+                        scalar(@dis), scalar(@ena), $rmsg,
+                    ),
+                };
+            }
+            elsif ($action eq 'add_custom_section') {
+                $tab = 'rules';
+                my $slug  = lc(_trim($params->{section_slug} // ''));
+                $slug =~ s/[^a-z0-9_\-]+/_/g;
+                $slug =~ s/\A_+|_+\z//g;
+                my $title = _trim($params->{section_title} // '');
+                my $desc  = _trim($params->{section_desc}  // '');
+                my $first = _trim($params->{section_rule}  // '');
+                if ($slug eq '' || length($slug) > 48) {
+                    push @alerts, { type => 'warning', text => 'Enter a valid section slug (e.g. my_app_traps).' };
+                }
+                elsif ($first eq '' || substr($first, 0, 1) eq '#') {
+                    push @alerts, { type => 'warning', text => 'Provide at least one starter trap rule for the new section.' };
+                }
+                else {
+                    my ($ok, $errs) = TrapGuard::RuleEngine::validate_rules_text($first, TrapGuard::Config::to_bool($cfg->{case_insensitive}));
+                    if (!$ok) {
+                        push @alerts, { type => 'danger', text => 'Invalid starter rule: ' . join('; ', @{$errs}) };
+                    }
+                    else {
+                        $title = ucfirst($slug) if $title eq '';
+                        $desc  = 'Custom rule section' if $desc eq '';
+                        $title =~ s/[|\r\n]//g;
+                        $desc  =~ s/[|\r\n]//g;
+                        my $existing = TrapGuard::Config::read_text_file($paths->{rules_file});
+                        $existing .= "\n" if $existing ne '' && substr($existing, -1) ne "\n";
+                        $existing .= "\n# \@section $slug | $title | on | $desc\n$first\n";
+                        TrapGuard::Config::write_file_atomic($paths->{rules_file}, $existing, 0640);
+                        my ($rok, $rmsg) = reload_daemon($paths);
+                        push @alerts, { type => 'success', text => "Created custom section '$title' ($slug) with starter rule '$first'. $rmsg" };
+                    }
+                }
+            }
             elsif ($action eq 'add_rule') {
                 $tab = 'rules';
                 my $new_rule = $params->{new_rule} // '';
                 $new_rule =~ s/\A\s+//;
                 $new_rule =~ s/\s+\z//;
+                my $sec = lc(_trim($params->{new_rule_section} // ''));
+                $sec =~ s/[^a-z0-9_\-]//g;
                 if ($new_rule eq '' || substr($new_rule, 0, 1) eq '#') {
                     push @alerts, { type => 'warning', text => 'Please enter a non-empty trap rule pattern.' };
                 }
@@ -388,7 +456,12 @@ sub handle_request {
                     else {
                         my $existing = TrapGuard::Config::read_text_file($paths->{rules_file});
                         $existing .= "\n" if $existing ne '' && substr($existing, -1) ne "\n";
-                        $existing .= "$new_rule\n";
+                        if ($sec ne '' && $sec ne 'custom') {
+                            $existing .= "\n# \@section $sec\n$new_rule\n";
+                        }
+                        else {
+                            $existing .= "$new_rule\n";
+                        }
                         TrapGuard::Config::write_file_atomic($paths->{rules_file}, $existing, 0640);
                         my ($rok, $rmsg) = reload_daemon($paths);
                         push @alerts, { type => 'success', text => "Added trap rule '$new_rule'. $rmsg" };
@@ -656,9 +729,12 @@ sub handle_request {
     my $events  = TrapGuard::CSF::read_history($paths->{history_file}, limit => 150, search => $search, action => $filter);
 
     my $engine = TrapGuard::RuleEngine->new(
-        case_insensitive => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
-        rules_file       => $paths->{rules_file},
-        exclusions_file  => $paths->{exclusions_file},
+        case_insensitive    => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file          => $paths->{rules_file},
+        master_rules_file   => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file     => $paths->{exclusions_file},
+        disabled_categories => $cfg->{disabled_categories},
+        enabled_categories  => $cfg->{enabled_categories},
     );
 
     my $ip_guard = TrapGuard::IP->new(
@@ -694,6 +770,7 @@ sub handle_request {
         search          => $search,
         filter_action   => $filter,
         rule_count      => $engine->rule_count(),
+        rule_categories => $engine->list_categories(),
         exclusion_count => $engine->exclusion_count(),
         rule_errors     => $engine->errors(),
         ip_summary      => $ip_guard->summary(),
@@ -740,9 +817,12 @@ sub _run_probe_test {
         if $input eq '';
 
     my $engine = TrapGuard::RuleEngine->new(
-        case_insensitive => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
-        rules_file       => $paths->{rules_file},
-        exclusions_file  => $paths->{exclusions_file},
+        case_insensitive    => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file          => $paths->{rules_file},
+        master_rules_file   => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file     => $paths->{exclusions_file},
+        disabled_categories => $cfg->{disabled_categories},
+        enabled_categories  => $cfg->{enabled_categories},
     );
 
     my $ip_guard = TrapGuard::IP->new(
@@ -1307,19 +1387,74 @@ sub _render_rules_tab {
     }
     $out .= '</div>';
 
-    # Quick Add Rule
+    # Rule Categories & Sections Toggle Panel
+    my $cats = $st->{rule_categories} || [];
+    if (@{$cats}) {
+        my $enabled_cnt = scalar(grep { $_->{enabled} } @{$cats});
+        $out .= '<div class="tg-card">';
+        $out .= '<div class="tg-card-head"><div><h3>Rule Categories &amp; Sections (' . $enabled_cnt . '/' . scalar(@{$cats}) . ' Active)</h3>'
+              . '<p class="tg-help">Turn any built-in Master category or custom section ON or OFF with one click. Toggles persist across daily Master rule updates and hot-reload instantly.</p></div></div>';
+        $out .= '<form method="post" action="' . $action_u . '">';
+        $out .= $hid_auth;
+        $out .= '<input type="hidden" name="csrf_token" value="' . $csrf . '">';
+        $out .= '<input type="hidden" name="tab" value="rules">';
+        $out .= '<input type="hidden" name="action" value="save_categories">';
+        $out .= '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px;margin-bottom:14px">';
+        for my $c (@{$cats}) {
+            my $chk   = $c->{enabled} ? ' checked' : '';
+            my $bd_c  = $c->{enabled} ? '#bbf7d0' : '#e2e8f0';
+            my $bg_c  = $c->{enabled} ? '#f0fdf4' : '#f8fafc';
+            my $tag   = !$c->{default_enabled} ? '<span class="tg-pill tg-pill-warn">Opt-In</span>'
+                      : $c->{source} eq 'local' ? '<span class="tg-pill tg-pill-info">Custom</span>'
+                      : '<span class="tg-pill tg-pill-ok">Master</span>';
+            $out .= '<label style="display:flex;gap:10px;align-items:flex-start;padding:11px 12px;border:1px solid ' . $bd_c . ';background:' . $bg_c . ';border-radius:8px;cursor:pointer">';
+            $out .= '<input type="checkbox" name="cat_' . html_escape($c->{slug}) . '" value="1"' . $chk . ' style="margin-top:3px;width:16px;height:16px">';
+            $out .= '<div style="min-width:0;flex:1"><div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">'
+                  . '<strong style="font-size:13px">' . html_escape($c->{title}) . '</strong> ' . $tag . '</div>';
+            if ($c->{description}) {
+                $out .= '<div style="font-size:12px;color:#475569;margin-top:3px">' . html_escape($c->{description}) . '</div>';
+            }
+            $out .= '<div style="font-size:11px;color:#64748b;margin-top:4px"><code>' . html_escape($c->{slug}) . '</code> &middot; '
+                  . int($c->{total_rules}) . ' rule(s)' . ($c->{enabled} ? ' &middot; <strong>ON</strong>' : ' &middot; OFF') . '</div>';
+            $out .= '</div></label>';
+        }
+        $out .= '</div>';
+        $out .= '<div class="tg-form-actions"><button type="submit" class="tg-btn tg-btn-primary">Save Category Toggles &amp; Hot-Reload</button></div>';
+        $out .= '</form></div>';
+    }
+
+    # Quick Add Rule + Create Custom Section
+    $out .= '<div class="tg-grid-2">';
     $out .= '<div class="tg-card">';
-    $out .= '<h3>Quick Add Trap Rule</h3>';
-    $out .= '<p class="tg-help">Supported forms: <code>passwords.txt</code> (any depth) &middot; <code>/exact/path</code> &middot; <code>/.git/</code> (prefix) &middot; <code>*.sql.gz</code> (glob) &middot; <code>regex:^/backup\d+\.zip$</code> &middot; <code>ua:artex</code> &middot; <code>query:regex:/etc/passwd</code></p>';
+    $out .= '<h3>Quick Add Custom Trap Rule</h3>';
+    $out .= '<p class="tg-help">Supported: <code>passwords.txt</code> &middot; <code>/exact/path</code> &middot; <code>/.git/</code> &middot; <code>*.sql.gz</code> &middot; <code>regex:...</code> &middot; <code>ua:mybot</code> &middot; <code>query:regex:...</code></p>';
     $out .= '<form method="post" action="' . $action_u . '" class="tg-row-form">';
     $out .= $hid_auth;
     $out .= '<input type="hidden" name="csrf_token" value="' . $csrf . '">';
     $out .= '<input type="hidden" name="tab" value="rules">';
     $out .= '<input type="hidden" name="action" value="add_rule">';
-    $out .= '<input type="text" name="new_rule" placeholder="e.g. secret.zip, /.env, *.sql.gz, ua:myscanner, query:regex:\\.\\./\\.\\./" class="tg-input tg-grow">';
+    $out .= '<input type="text" name="new_rule" placeholder="e.g. secret.zip, ua:myscraper, /private-backup/" class="tg-input tg-grow">';
+    $out .= '<select name="new_rule_section" class="tg-input" style="max-width:170px"><option value="custom">Section: Custom</option>';
+    for my $c (@{$cats}) {
+        $out .= '<option value="' . html_escape($c->{slug}) . '">' . html_escape($c->{title}) . '</option>';
+    }
+    $out .= '</select>';
     $out .= '<button type="submit" class="tg-btn tg-btn-primary">Add Rule</button>';
-    $out .= '</form>';
-    $out .= '</div>';
+    $out .= '</form></div>';
+
+    $out .= '<div class="tg-card">';
+    $out .= '<h3>Create Custom Rule Section</h3>';
+    $out .= '<p class="tg-help">Group your own app-specific traps into a named section you can toggle ON/OFF anytime (saved locally, never overwritten).</p>';
+    $out .= '<form method="post" action="' . $action_u . '" class="tg-row-form">';
+    $out .= $hid_auth;
+    $out .= '<input type="hidden" name="csrf_token" value="' . $csrf . '">';
+    $out .= '<input type="hidden" name="tab" value="rules">';
+    $out .= '<input type="hidden" name="action" value="add_custom_section">';
+    $out .= '<input type="text" name="section_slug" placeholder="Slug (e.g. my_shop_traps)" class="tg-input" style="max-width:175px">';
+    $out .= '<input type="text" name="section_title" placeholder="Title (e.g. My Shop Traps)" class="tg-input" style="max-width:190px">';
+    $out .= '<input type="text" name="section_rule" placeholder="Starter rule (e.g. /secret-export.csv)" class="tg-input tg-grow">';
+    $out .= '<button type="submit" class="tg-btn tg-btn-ok">Create Section</button>';
+    $out .= '</form></div></div>';
 
     # Full rules.conf editor
     $out .= '<div class="tg-card">';

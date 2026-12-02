@@ -682,6 +682,264 @@ if ($cmd eq 'benchmark') {
     exit 0;
 }
 
+if ($cmd eq 'categories') {
+    my $sub  = lc(shift @ARGV || 'list');
+    my $slug = lc(shift @ARGV || '');
+    $slug =~ s/[^a-z0-9_\-]//g;
+    my $cfg  = TrapGuard::Config::load_config($paths->{config_file});
+    my $eng  = TrapGuard::RuleEngine->new(
+        case_insensitive    => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file          => $paths->{rules_file},
+        master_rules_file   => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file     => $paths->{exclusions_file},
+        disabled_categories => $cfg->{disabled_categories},
+        enabled_categories  => $cfg->{enabled_categories},
+    );
+    my $cats = $eng->list_categories();
+
+    if ($sub eq 'list') {
+        printf "TrapGuard Rule Categories (%d active rules across %d categories):\n\n", $eng->rule_count(), scalar(@{$cats});
+        printf "  %-20s %-6s %-8s %-7s %s\n", 'SLUG', 'STATE', 'DEFAULT', 'RULES', 'TITLE & DESCRIPTION';
+        printf "  %-20s %-6s %-8s %-7s %s\n", ('-' x 20), ('-' x 6), ('-' x 8), ('-' x 7), ('-' x 36);
+        for my $c (@{$cats}) {
+            printf "  %-20s %-6s %-8s %-7d %s — %s\n",
+                $c->{slug},
+                ($c->{enabled} ? 'ON' : 'OFF'),
+                ($c->{default_enabled} ? 'on' : 'opt-in'),
+                int($c->{total_rules}),
+                $c->{title},
+                ($c->{description} || '');
+        }
+        print "\nToggle any category:\n  trapguard-ctl categories disable <slug>\n  trapguard-ctl categories enable  <slug>\n";
+        exit 0;
+    }
+
+    if ($sub eq 'enable' || $sub eq 'disable') {
+        die "Usage: trapguard-ctl categories $sub <slug>\n" if $slug eq '';
+        my ($found) = grep { $_->{slug} eq $slug } @{$cats};
+        die "Unknown category '$slug'. Run 'trapguard-ctl categories' to list available categories.\n" unless $found;
+        my %dis = map { lc($_) => 1 } @{$cfg->{disabled_categories} || []};
+        my %ena = map { lc($_) => 1 } @{$cfg->{enabled_categories}  || []};
+        if ($sub eq 'enable') {
+            delete $dis{$slug};
+            $ena{$slug} = 1 unless $found->{default_enabled};
+        }
+        else {
+            delete $ena{$slug};
+            $dis{$slug} = 1 if $found->{default_enabled};
+        }
+        $cfg->{disabled_categories} = [ sort keys %dis ];
+        $cfg->{enabled_categories}  = [ sort keys %ena ];
+        TrapGuard::Config::save_config($cfg, $paths->{config_file});
+        my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+        printf "Category '%s' (%s) is now %s. %s\n", $slug, $found->{title}, ($sub eq 'enable' ? 'ENABLED' : 'DISABLED'), $rmsg;
+        exit 0;
+    }
+
+    die "Usage: trapguard-ctl categories [list | enable <slug> | disable <slug>]\n";
+}
+
+if ($cmd eq 'rules') {
+    my $sub = lc(shift @ARGV || '');
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    if ($sub eq 'add') {
+        my $section = '';
+        GetOptionsFromArray(\@ARGV, 'section=s' => \$section);
+        my $rule = shift @ARGV or die "Usage: trapguard-ctl rules add <pattern> [--section <slug>]\n";
+        $rule =~ s/\A\s+|\s+\z//g;
+        my ($ok, $errs) = TrapGuard::RuleEngine::validate_rules_text($rule, TrapGuard::Config::to_bool($cfg->{case_insensitive}));
+        die "Invalid rule: " . join('; ', @{$errs}) . "\n" unless $ok;
+        my $existing = TrapGuard::Config::read_text_file($paths->{rules_file});
+        $existing .= "\n" if $existing ne '' && substr($existing, -1) ne "\n";
+        if ($section ne '') {
+            $section = lc($section);
+            $section =~ s/[^a-z0-9_\-]//g;
+            $existing .= "\n# \@section $section\n" if $section ne '';
+        }
+        $existing .= "$rule\n";
+        TrapGuard::Config::write_file_atomic($paths->{rules_file}, $existing, 0640);
+        my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+        print "Added custom rule '$rule'. $rmsg\n";
+        exit 0;
+    }
+    if ($sub eq 'remove') {
+        my $rule = shift @ARGV or die "Usage: trapguard-ctl rules remove <pattern>\n";
+        $rule =~ s/\A\s+|\s+\z//g;
+        my $existing = TrapGuard::Config::read_text_file($paths->{rules_file});
+        my $removed = 0;
+        my @kept;
+        for my $ln (split /\r?\n/, $existing) {
+            my $t = $ln; $t =~ s/\A\s+|\s+\z//g;
+            if (lc($t) eq lc($rule)) { $removed++; next; }
+            push @kept, $ln;
+        }
+        if (!$removed) {
+            print "Rule '$rule' not found in local $paths->{rules_file}.\n";
+            exit 1;
+        }
+        TrapGuard::Config::write_file_atomic($paths->{rules_file}, join("\n", @kept) . "\n", 0640);
+        my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+        print "Removed $removed matching rule(s) from local rules.conf. $rmsg\n";
+        exit 0;
+    }
+    die "Usage: trapguard-ctl rules <add|remove> <pattern> [--section <slug>]\n";
+}
+
+if ($cmd eq 'replay') {
+    require Time::HiRes;
+    my $limit = 0;
+    GetOptionsFromArray(\@ARGV, 'limit=i' => \$limit);
+    my $file = shift @ARGV or die "Usage: trapguard-ctl replay <access.log> [--limit N]\n";
+    die "Cannot read log file: $file\n" unless -f $file && -r $file;
+
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $eng = TrapGuard::RuleEngine->new(
+        case_insensitive    => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file          => $paths->{rules_file},
+        master_rules_file   => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file     => $paths->{exclusions_file},
+        disabled_categories => $cfg->{disabled_categories},
+        enabled_categories  => $cfg->{enabled_categories},
+    );
+    my $guard = TrapGuard::IP->new(
+        ignore_private_ips      => TrapGuard::Config::to_bool($cfg->{ignore_private_ips}),
+        respect_csf_lists       => TrapGuard::Config::to_bool($cfg->{respect_csf_lists}),
+        protect_cloudflare_ips  => TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips}),
+        protect_search_crawlers => defined $cfg->{protect_search_crawlers} ? TrapGuard::Config::to_bool($cfg->{protect_search_crawlers}) : 1,
+        cloudflare_file         => $paths->{cloudflare_file},
+        crawler_file            => File::Spec->catfile($paths->{data_dir}, 'crawler_ips.conf'),
+        csf_list_files          => $cfg->{csf_list_files},
+        allowlist_file          => $paths->{allowlist_file},
+    );
+
+    open my $fh, '<', $file or die "Cannot open $file: $!\n";
+    my ($t0, $total, $parsed, $matches, $prot_skips) = (Time::HiRes::time(), 0, 0, 0, 0);
+    my (%would_ban, %by_rule, %by_cat);
+    while (my $line = <$fh>) {
+        $total++;
+        last if $limit > 0 && $total > $limit;
+        my $e = TrapGuard::LogParser::parse_line($line, $file) or next;
+        $parsed++;
+        my $m = $eng->match($e->{target}, $e->{domain}, $e->{user_agent});
+        next unless $m;
+        $matches++;
+        my ($prot) = $guard->is_protected($e->{ip});
+        if ($prot) {
+            $prot_skips++;
+            next;
+        }
+        $would_ban{$e->{ip}}++;
+        $by_rule{$m->{rule}}++;
+        $by_cat{$m->{category} // 'custom'}++;
+    }
+    close $fh;
+    my $dt  = Time::HiRes::time() - $t0;
+    $dt = 0.0001 if $dt <= 0;
+
+    print "=== TrapGuard Read-Only Log Replay Simulation ===\n";
+    printf "  File:              %s\n", $file;
+    printf "  Lines scanned:     %d (parsed HTTP: %d) in %.3fs -> %d lines/sec\n", $total, $parsed, $dt, int($total / $dt);
+    printf "  Active rules:      %d\n", $eng->rule_count();
+    printf "  Total rule hits:   %d (protected IPs safely skipped: %d)\n", $matches, $prot_skips;
+    printf "  Unique IPs banned: %d (100%% dry-run — ZERO firewall changes made)\n", scalar(keys %would_ban);
+    if (%by_cat) {
+        print "\n  Matches by Category:\n";
+        for my $k (sort { $by_cat{$b} <=> $by_cat{$a} } keys %by_cat) {
+            printf "    %-24s %d\n", $k, $by_cat{$k};
+        }
+    }
+    if (%by_rule) {
+        print "\n  Top Rules Triggered:\n";
+        my @tr = sort { $by_rule{$b} <=> $by_rule{$a} } keys %by_rule;
+        for my $k (@tr[0 .. ($#tr > 9 ? 9 : $#tr)]) {
+            printf "    %-36s %d\n", $k, $by_rule{$k};
+        }
+    }
+    exit 0;
+}
+
+if ($cmd eq 'top') {
+    my $st = TrapGuard::UI::daemon_status($paths);
+    print "=== TrapGuard Live Telemetry & Efficiency ===\n";
+    printf "  Daemon:            %s\n", ($st->{running} ? "RUNNING (PID $st->{pid})" : 'STOPPED');
+    printf "  Uptime:            %ds   |   Memory RSS: %.1f MiB\n", ($st->{uptime_sec} || 0), ($st->{rss_mib} || 0);
+    printf "  Watched Logs:      %d   |   Adaptive Poll: %dms\n", ($st->{watched_files} || 0), ($st->{adaptive_sleep_ms} || 200);
+    printf "  Active Rules:      %d (%d/%d categories active)\n", ($st->{rule_count} || 0), ($st->{active_categories} || 0), ($st->{total_categories} || 0);
+    printf "  Processed Lines:   %d   |   Matched: %d   |   Blocked: %d\n", ($st->{processed_lines} || 0), ($st->{matched_lines} || 0), ($st->{blocked_count} || 0);
+    printf "  Fast-Path Skips:   %d   |   Protected Skips: %d\n", ($st->{cooldown_skips} || 0), ($st->{protected_skips} || 0);
+    printf "  Behavioral Bans:   subnet=%d  login_brute=%d  auth_spray=%d  cross_domain=%d\n",
+        ($st->{subnet_bursts} || 0), ($st->{login_brutes} || 0), ($st->{auth_sprays} || 0), ($st->{cross_domain_scans} || 0);
+    if (ref($st->{top_rules}) eq 'ARRAY' && @{$st->{top_rules}}) {
+        print "\n  Top Rules (This Session):\n";
+        for my $r (@{$st->{top_rules}}) {
+            printf "    %-36s %d\n", $r->{rule}, $r->{blocks};
+        }
+    }
+    if (ref($st->{top_domains}) eq 'ARRAY' && @{$st->{top_domains}}) {
+        print "\n  Top Targeted Domains (This Session):\n";
+        for my $d (@{$st->{top_domains}}) {
+            printf "    %-36s %d\n", $d->{domain}, $d->{blocks};
+        }
+    }
+    exit 0;
+}
+
+if ($cmd eq 'sync-blocklist') {
+    my $dry      = 0;
+    my $min_risk = 85;
+    my $max_ips  = 250;
+    GetOptionsFromArray(\@ARGV, 'dry-run!' => \$dry, 'min-risk=i' => \$min_risk, 'max=i' => \$max_ips);
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $base = $cfg->{master_url} || 'https://trapguardfirewall.com';
+    $base =~ s{/+\z}{};
+    require HTTP::Tiny;
+    my $http = HTTP::Tiny->new(timeout => 15, verify_SSL => 1);
+    my $resp = $http->get("$base/feeds/blacklist.json?min_risk=$min_risk&limit=$max_ips");
+    die "Failed to fetch Master threat feed ($resp->{status} $resp->{reason})\n" unless $resp->{success};
+    my $j = eval { JSON::PP->new->utf8->decode($resp->{content}) };
+    die "Invalid JSON from Master threat feed\n" if $@ || ref($j) ne 'HASH';
+
+    my $guard = TrapGuard::IP->new(
+        ignore_private_ips      => TrapGuard::Config::to_bool($cfg->{ignore_private_ips}),
+        respect_csf_lists       => TrapGuard::Config::to_bool($cfg->{respect_csf_lists}),
+        protect_cloudflare_ips  => TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips}),
+        protect_search_crawlers => defined $cfg->{protect_search_crawlers} ? TrapGuard::Config::to_bool($cfg->{protect_search_crawlers}) : 1,
+        cloudflare_file         => $paths->{cloudflare_file},
+        crawler_file            => File::Spec->catfile($paths->{data_dir}, 'crawler_ips.conf'),
+        csf_list_files          => $cfg->{csf_list_files},
+        allowlist_file          => $paths->{allowlist_file},
+    );
+    my $fw = TrapGuard::Firewall->new(
+        config       => { %{$cfg}, dry_run => ($dry ? JSON::PP::true : $cfg->{dry_run}) },
+        data_dir     => $paths->{data_dir},
+        history_file => $paths->{history_file},
+    );
+
+    my ($applied, $skipped_prot, $skipped_dup) = (0, 0, 0);
+    for my $row (@{$j->{ips} || []}) {
+        my $ip = TrapGuard::IP::normalize_ip(ref($row) eq 'HASH' ? $row->{ip} : $row) or next;
+        my ($prot) = $guard->is_protected($ip);
+        if ($prot) { $skipped_prot++; next; }
+        my $r = $fw->ban_ip(
+            ip     => $ip,
+            domain => 'master-feed',
+            path   => '/feeds/blacklist.json',
+            rule   => 'master-consensus-feed',
+            method => 'SYNC',
+            status => 0,
+        );
+        if (($r->{status} // '') eq 'blocked' || ($r->{status} // '') eq 'dry_run') {
+            $applied++;
+        }
+        else {
+            $skipped_dup++;
+        }
+    }
+    printf "Master Blocklist Sync (%s, min_risk=%d): %d %s, %d protected skipped, %d already blocked/cooldown.\n",
+        ($dry ? 'DRY-RUN' : uc($fw->driver())), $min_risk, $applied, ($dry ? 'would apply' : 'applied'), $skipped_prot, $skipped_dup;
+    exit 0;
+}
+
 if ($cmd eq 'report') {
     my $cfg   = TrapGuard::Config::load_config($paths->{config_file});
     my $st    = TrapGuard::UI::daemon_status($paths);
@@ -913,6 +1171,14 @@ Usage:
   trapguard-ctl checkin                             Register / check in this server with Master Admin Panel
   trapguard-ctl cloudflare-realip <status|install|remove>
                                                     Check/install Apache & NGINX Cloudflare Real-IP config
+  trapguard-ctl categories [list|enable <slug>|disable <slug>]
+                                                    List or toggle rule categories / sections ON or OFF
+  trapguard-ctl rules <add|remove> <pattern> [--section <slug>]
+                                                    Add or remove a custom local trap rule
+  trapguard-ctl replay <access.log> [--limit N]     100% read-only dry-run simulation on an existing log file
+  trapguard-ctl top                                 Live efficiency, memory, fast-path & top-rule telemetry
+  trapguard-ctl sync-blocklist [--dry-run] [--min-risk 85]
+                                                    Opt-in sync of high-confidence Master threat IPs
   trapguard-ctl report                              Executive security report (top attackers, rules, domains)
   trapguard-ctl lookup <ip>                         Query TrapGuard global threat database for an IP
   trapguard-ctl export-blocks [--format txt|csv|json|nginx|apache|nftables]
