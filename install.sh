@@ -308,7 +308,8 @@ echo "    Log dirs: ${#WATCH_DIRS[@]} directory/glob source(s), ${#WATCH_FILES[@
     echo "    WARNING: no access-log locations found; run 'trapguard-ctl discover-logs --apply' or edit $CONFIG_DIR/config.json." >&2
 
 # ----------------------------------------------------------------------------
-# STEP 3 - FIREWALL DETECTION (CSF -> Imunify360 -> fail2ban -> nftables -> ufw -> firewalld -> iptables)
+# STEP 3 - FIREWALL DETECTION (Simple, Works Even With Zero Firewall Installed!)
+#          Priority: CSF -> Imunify360 -> fail2ban -> nftables -> ufw -> firewalld -> iptables
 # ----------------------------------------------------------------------------
 banner "Detecting firewall & security stack"
 FW_FOUND=""
@@ -318,7 +319,7 @@ elif command -v imunify360-agent >/dev/null 2>&1 || [[ -x /usr/bin/imunify360-ag
     FW_FOUND="imunify360"
 elif command -v fail2ban-client >/dev/null 2>&1; then
     FW_FOUND="fail2ban"
-elif command -v nft >/dev/null 2>&1; then
+elif command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1; then
     FW_FOUND="nftables"
 elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
     FW_FOUND="ufw"
@@ -328,21 +329,41 @@ elif command -v iptables >/dev/null 2>&1; then
     FW_FOUND="iptables"
 fi
 
+# Bare server with NO firewall installed at all? Auto-install iptables so TrapGuard works out of the box!
+if [[ -z "$FW_FOUND" && ( "$FORCE_DRIVER" == "auto" || -z "$FORCE_DRIVER" ) ]]; then
+    echo "    No firewall detected — installing iptables automatically so TrapGuard works immediately..."
+    if command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q iptables 2>/dev/null || true
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q iptables 2>/dev/null || true
+    elif command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iptables 2>/dev/null || true
+    elif command -v zypper >/dev/null 2>&1; then
+        zypper --non-interactive install -y iptables 2>/dev/null || true
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache iptables 2>/dev/null || true
+    fi
+    command -v iptables >/dev/null 2>&1 && FW_FOUND="iptables"
+fi
+
 if [[ "$FORCE_DRIVER" == "auto" || -z "$FORCE_DRIVER" ]]; then
     DRIVER="${FW_FOUND:-iptables}"
 else
     DRIVER="$FORCE_DRIVER"
 fi
 
-echo "    Found:    ${FW_FOUND:-(nothing)}"
-echo "    Choosing: $DRIVER"
+echo "    Found:    ${FW_FOUND:-(none — falling back to iptables)}"
+echo "    Active:   $DRIVER"
+if [[ "$IS_CPANEL" -eq 1 && "$DRIVER" != "csf" ]]; then
+    echo "    TIP (cPanel/WHM): CSF (ConfigServer Security & Firewall) is not installed."
+    echo "                      TrapGuard is working immediately via '$DRIVER' without it,"
+    echo "                      and we recommend installing CSF for full WHM firewall management"
+    echo "                      (once CSF is installed, TrapGuard switches to it automatically)."
+fi
 if [[ "$DRIVER" == "nftables" ]]; then
-    echo "    NOTE: native nftables mode: uses an isolated 'inet trapguard' O(1) hash set"
-    echo "          with kernel-native timeouts (zero conflict with ufw/firewalld/docker)."
+    echo "    NOTE: native nftables mode uses an isolated 'inet trapguard' O(1) set (zero conflicts)."
 elif [[ "$DRIVER" == "iptables" ]]; then
-    echo "    NOTE: raw-iptables mode: the daemon inserts/removes INPUT DROP rules"
-    echo "          itself and reaps temporary bans. For persistence across reboots,"
-    echo "          consider installing iptables-persistent / netfilter-persistent."
+    echo "    NOTE: built-in iptables mode works out of the box with zero extra firewall software."
 fi
 
 # ----------------------------------------------------------------------------
@@ -409,7 +430,8 @@ if ($ENV{FRESH_CONFIG}) {
     my @files = grep { length } split /\n/, ($ENV{WATCH_FILES_STR} // '');
     $cfg->{watch_dirs}  = [@dirs]  if @dirs;
     $cfg->{watch_files} = [@files] if @files;
-    $cfg->{driver}      = $ENV{DRIVER} if $ENV{DRIVER};
+    # Keep driver='auto' unless explicitly forced so installing CSF later switches automatically!
+    $cfg->{driver}      = $ENV{FORCE_DRIVER} ? $ENV{FORCE_DRIVER} : 'auto';
 }
 else {
     # Non-destructive upgrade backfill: add newly introduced default keys ONLY if absent
@@ -748,31 +770,74 @@ if [[ "$UPGRADE_MODE" -eq 1 ]]; then
 else
     banner "Installation summary"
 fi
+SRV_HOST="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo 'your-server')"
+SRV_IP=""
+if [[ -f /var/cpanel/mainip ]]; then
+    SRV_IP="$(tr -d '[:space:]' < /var/cpanel/mainip 2>/dev/null || true)"
+fi
+if [[ -z "$SRV_IP" ]] && command -v hostname >/dev/null 2>&1; then
+    SRV_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+fi
+ACCESS_HOST="${SRV_IP:-$SRV_HOST}"
+
 echo "    Edition:        $EDITION ($PANEL_NAME)"
 echo "    Web servers:    ${WEBSERVERS[*]:-unknown}"
-echo "    Ban backend:    $DRIVER"
+echo "    Ban backend:    $DRIVER (auto-switches if CSF is installed later)"
 echo "    Config:         $CONFIG_DIR/config.json"
 SRV_TOK_ID="$("$PERL_BIN" -MJSON::PP -e 'local $/; open my $f,"<","'"$CONFIG_DIR/config.json"'"; my $c=JSON::PP->new->utf8->decode(<$f>); print(($c->{master_token_id}//"")." (".uc($c->{master_trust_tier}||"pending").")") if $c->{master_token_id}' 2>/dev/null || true)"
 if [[ -n "$SRV_TOK_ID" ]]; then
     echo "    Server Token:   $SRV_TOK_ID"
 fi
-echo "    Rules:          $CONFIG_DIR/rules.conf   (edit + trapguard-ctl reload)"
-echo "    CLI:            trapguard-ctl status | detect | doctor | blocks | unban | allow"
-if [[ "$IS_CPANEL" -eq 1 && "$EDITION" == "cpanel" ]]; then
-    echo "    WHM UI:         WHM -> Plugins -> TrapGuard CSF Blocker"
-    echo "    WHM Monitor:    WHM -> Service Status -> trapguard (chkservd + systemd watchdog)"
-elif [[ "$IS_DIRECTADMIN" -eq 1 && "$EDITION" == "directadmin" ]]; then
-    echo "    DirectAdmin UI: DirectAdmin -> Admin Level -> Extra Features -> TrapGuard Firewall Blocker"
-fi
-if [[ "$WITH_UI" -eq 1 ]]; then
-    UI_PORT="$("$PERL_BIN" -MJSON::PP -e 'local $/; open my $f,"<","'"$CONFIG_DIR/config.json"'"; my $c=JSON::PP->new->utf8->decode(<$f>); print $c->{ui_port}//8282' 2>/dev/null || echo 8282)"
-    TOKEN="(shown by: journalctl -u trapguard-web | grep 'Login URL')"
-    [[ -f "$DATA_DIR/ui_token" ]] && TOKEN="$(cat "$DATA_DIR/ui_token")"
-    echo "    Dashboard:      http://127.0.0.1:$UI_PORT/?token=$TOKEN"
-fi
+echo "    Rules:          $CONFIG_DIR/rules.conf   (toggle categories: trapguard-ctl categories)"
+echo "    CLI:            trapguard-ctl status | categories | top | doctor | blocks | unban | allow"
 if [[ "$WITH_HONEYPOT" != "0" ]]; then
     echo "    Honeypot:       trapguard-honeypot status"
 fi
+
+echo ""
+echo "============================================================================"
+echo "  ADMIN PANEL — LOGIN & LOCATION"
+echo "============================================================================"
+if [[ "$IS_CPANEL" -eq 1 && "$EDITION" == "cpanel" ]]; then
+    echo "  Panel:      WHM -> Plugins -> TrapGuard CSF Blocker"
+    echo "  WHM URL:    https://${ACCESS_HOST}:2087/"
+    echo "  Login:      Your normal WHM 'root' username & password"
+    echo "  Monitor:    WHM -> Service Status -> trapguard (chkservd + systemd)"
+    if [[ "$DRIVER" != "csf" ]]; then
+        echo ""
+        echo "  RECOMMENDATION: CSF is not installed on this cPanel server."
+        echo "                  TrapGuard is already protecting via '$DRIVER', and we"
+        echo "                  recommend installing CSF — TrapGuard will use it automatically."
+    fi
+elif [[ "$IS_DIRECTADMIN" -eq 1 && "$EDITION" == "directadmin" ]]; then
+    echo "  Panel:      DirectAdmin -> Admin Level -> Extra Features -> TrapGuard Firewall Blocker"
+    echo "  DA URL:     https://${ACCESS_HOST}:2222/"
+    echo "  Login:      Your normal DirectAdmin 'admin' username & password"
+fi
+if [[ "$WITH_UI" -eq 1 ]]; then
+    # Wait briefly for trapguard-web to finish creating ui_token on first boot
+    for _w in 1 2 3 4 5 6 7 8; do
+        [[ -s "$DATA_DIR/ui_token" ]] && break
+        sleep 0.5
+    done
+    UI_HOST="$("$PERL_BIN" -MJSON::PP -e 'local $/; open my $f,"<","'"$CONFIG_DIR/config.json"'"; my $c=JSON::PP->new->utf8->decode(<$f>); print $c->{ui_host}//"127.0.0.1"' 2>/dev/null || echo 127.0.0.1)"
+    UI_PORT="$("$PERL_BIN" -MJSON::PP -e 'local $/; open my $f,"<","'"$CONFIG_DIR/config.json"'"; my $c=JSON::PP->new->utf8->decode(<$f>); print $c->{ui_port}//8282' 2>/dev/null || echo 8282)"
+    TOKEN=""
+    [[ -s "$DATA_DIR/ui_token" ]] && TOKEN="$(tr -d '[:space:]' < "$DATA_DIR/ui_token")"
+    if [[ -n "$TOKEN" ]]; then
+        echo "  Admin URL:  http://${UI_HOST}:${UI_PORT}/?token=${TOKEN}"
+        echo "  Admin Token: ${TOKEN}"
+        echo "  Token File: ${DATA_DIR}/ui_token"
+    else
+        echo "  Admin URL:  http://${UI_HOST}:${UI_PORT}/"
+        echo "  Get Token:  cat ${DATA_DIR}/ui_token   (or: journalctl -u trapguard-web | grep 'Login URL')"
+    fi
+    if [[ "$UI_HOST" == "127.0.0.1" || "$UI_HOST" == "localhost" ]]; then
+        echo "  SSH Tunnel: ssh -L ${UI_PORT}:127.0.0.1:${UI_PORT} root@${ACCESS_HOST}"
+        echo "              (run on your laptop, then open the Admin URL above in your browser)"
+    fi
+fi
+echo "============================================================================"
 echo ""
 if [[ "$UPGRADE_MODE" -eq 1 ]]; then
     echo "TrapGuard has been upgraded in place and restarted cleanly. Re-run install.sh anytime to update."

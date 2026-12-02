@@ -227,7 +227,25 @@ ok($found_custom && $found_custom->{enabled}, 'UI add_custom_section created & e
 }
 
 # ---------------------------------------------------------------------------
-# 6. Verify ROADMAP_1500_IMPROVEMENTS.md contains all 1,500 concrete items
+# 6. Verify YandexBot, Bingbot, Googlebot & Applebot Protection
+# ---------------------------------------------------------------------------
+ok(TrapGuard::IP::is_search_crawler_ip('5.255.250.10'),       'YandexBot IPv4 (5.255.192.0/18) protected');
+ok(TrapGuard::IP::is_search_crawler_ip('77.88.5.100'),        'YandexBot IPv4 (77.88.0.0/18) protected');
+ok(TrapGuard::IP::is_search_crawler_ip('2a02:6b8::10'),       'YandexBot IPv6 (2a02:6b8::/29) protected');
+ok(TrapGuard::IP::is_search_crawler_ip('40.77.167.20'),       'Bingbot IPv4 protected');
+ok(TrapGuard::IP::is_search_crawler_ip('66.249.79.150'),      'Googlebot IPv4 protected');
+ok(TrapGuard::IP::is_search_crawler_ip('17.58.101.10'),       'Applebot IPv4 protected');
+is(scalar(@{ TrapGuard::IP::builtin_yandexbot_cidrs() }), 16, '16 official YandexBot CIDRs built-in');
+
+my $real_yb = '77.88.5.100 - - [02/Dec/2026:12:05:00 +0000] "GET / HTTP/1.1" 200 120 "-" "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)"';
+ok(!defined $d->process_line($real_yb, 'shop.example.com'), 'real YandexBot IP is never flagged as spoofed');
+my $fake_yb = '185.220.101.210 - - [02/Dec/2026:12:05:01 +0000] "GET / HTTP/1.1" 200 120 "-" "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)"';
+my $rfy = $d->process_line($fake_yb, 'shop.example.com');
+like($rfy->{status}, qr/\A(?:blocked|dry_run)\z/, 'fake YandexBot spoofer caught immediately');
+is($rfy->{record}{rule}, 'fake-crawler-spoof:YandexBot', 'rule recorded as fake-crawler-spoof:YandexBot');
+
+# ---------------------------------------------------------------------------
+# 7. Verify ROADMAP_1500_IMPROVEMENTS.md contains all 1,500 concrete items
 # ---------------------------------------------------------------------------
 my $rm1500 = File::Spec->catfile($RealBin, '..', 'ROADMAP_1500_IMPROVEMENTS.md');
 ok(-f $rm1500, 'ROADMAP_1500_IMPROVEMENTS.md exists');

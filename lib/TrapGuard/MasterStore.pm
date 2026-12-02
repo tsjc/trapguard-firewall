@@ -43,8 +43,8 @@ my @MASTER_PROTECTED_CIDRS = (
     '9.9.9.9/32', '149.112.112.112/32', '208.67.222.222/32', '208.67.220.220/32',
     '2606:4700:4700::1111/128', '2606:4700:4700::1001/128',
     '2001:4860:4860::8888/128', '2001:4860:4860::8844/128',
-    # Verified major search engine crawlers (Googlebot / Bingbot)
-    '66.249.64.0/19', '157.55.39.0/24', '40.77.167.0/24', '207.46.13.0/24',
+    # Verified major search engine crawlers (Googlebot, Bingbot, YandexBot, Applebot)
+    @{ TrapGuard::IP::builtin_crawler_cidrs() },
 );
 my @_COMPILED_MASTER_PROTECTED;
 
@@ -1072,8 +1072,8 @@ sub verify_event_evidence {
         return (1, '') if uc($method) eq uc($1);
         return (0, 'invalid_method_anomaly_evidence');
     }
-    # Case B3: Fake Search Crawler Spoofing (UA claims Googlebot/Bingbot from non-official IP)
-    if ($rule =~ /\Afake-crawler-spoof:(Googlebot|Bingbot)\z/i) {
+    # Case B3: Fake Search Crawler Spoofing (UA claims Googlebot/Bingbot/YandexBot from non-official IP)
+    if ($rule =~ /\Afake-crawler-spoof:(Googlebot|Bingbot|YandexBot)\z/i) {
         my $want = $1;
         if ($ua =~ /\b\Q$want\E\b/i && !TrapGuard::IP::is_search_crawler_ip($ip)) {
             return (1, '');

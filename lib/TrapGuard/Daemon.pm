@@ -299,15 +299,16 @@ sub process_line {
         );
     }
 
-    # 0b. Fake-Googlebot / Fake-Bingbot Spoofing Detector:
-    #     If a client claims Googlebot or bingbot in its User-Agent, verify its IP
-    #     against our official 59 Googlebot / 29 Bingbot CIDRs. Impostors get banned!
+    # 0b. Fake-Googlebot / Fake-Bingbot / Fake-YandexBot Spoofing Detector:
+    #     If a client claims Googlebot, bingbot, or YandexBot in its User-Agent, verify its IP
+    #     against our official Googlebot (59), Bingbot (29), and YandexBot (16) CIDRs. Impostors get banned!
     if (TrapGuard::Config::to_bool($self->{config}{detect_fake_crawler_spoofing})
         && defined $entry->{user_agent} && $entry->{user_agent} ne '')
     {
         my $claimed = '';
         $claimed = 'Googlebot' if $entry->{user_agent} =~ /\bGooglebot\b/i && $entry->{user_agent} !~ /Googlebot-Image|AdsBot/i;
         $claimed = 'Bingbot'   if !$claimed && $entry->{user_agent} =~ /\bbingbot\b/i;
+        $claimed = 'YandexBot' if !$claimed && $entry->{user_agent} =~ /\bYandexBot\b/i;
         if ($claimed ne '' && !TrapGuard::IP::is_search_crawler_ip($entry->{ip}, $self->{ip_guard}{crawler_file})) {
             $self->{matched_lines}++;
             return $self->_dispatch_block(

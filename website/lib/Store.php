@@ -72,6 +72,13 @@ final class Store
         '52.130.224.112/28', '52.167.144.0/24', '52.231.148.0/28', '65.55.210.0/24',
         '139.217.52.0/28', '157.55.39.0/24', '191.233.204.224/28', '199.30.24.0/23',
         '207.46.13.0/24',
+        // Verified official Yandex / YandexBot IPv4 & IPv6 (all 16 ranges from https://yandex.com/ips)
+        '5.45.192.0/18', '5.255.192.0/18', '37.9.64.0/18', '37.140.128.0/18',
+        '77.88.0.0/18', '84.252.160.0/19', '87.250.224.0/19', '90.156.176.0/20',
+        '92.255.112.0/20', '93.158.128.0/18', '95.108.128.0/17', '141.8.128.0/18',
+        '178.154.128.0/18', '185.32.187.0/24', '213.180.192.0/19', '2a02:6b8::/29',
+        // Verified official Applebot
+        '17.0.0.0/8',
     ];
 
     private const BENIGN_PATHS = [
@@ -1109,7 +1116,7 @@ final class Store
         if (preg_match('/^method-anomaly:(TRACE|TRACK|CONNECT)$/i', $rule, $m)) {
             return strcasecmp($method, $m[1]) === 0 ? [true, ''] : [false, 'invalid_method_anomaly_evidence'];
         }
-        if (preg_match('/^fake-crawler-spoof:(Googlebot|Bingbot)$/i', $rule, $m)) {
+        if (preg_match('/^fake-crawler-spoof:(Googlebot|Bingbot|YandexBot)$/i', $rule, $m)) {
             if (preg_match('/\b' . preg_quote($m[1], '/') . '\b/i', $ua)) {
                 [$isProt] = $this->isProtectedIp($ip, '', null, true);
                 if (!$isProt) return [true, ''];

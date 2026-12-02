@@ -64,10 +64,23 @@ my @BINGBOT_CIDRS = (
     '207.46.13.0/24',
 );
 
-# Core public DNS resolvers + official Googlebot, Bingbot & Applebot ranges
+# Official Yandex / YandexBot IPv4 & IPv6 ranges (all 16 ranges from
+# https://yandex.com/ips)
+my @YANDEXBOT_CIDRS = (
+    # IPv4 (15 official Yandex ranges)
+    '5.45.192.0/18',       '5.255.192.0/18',      '37.9.64.0/18',        '37.140.128.0/18',
+    '77.88.0.0/18',        '84.252.160.0/19',     '87.250.224.0/19',     '90.156.176.0/20',
+    '92.255.112.0/20',     '93.158.128.0/18',     '95.108.128.0/17',     '141.8.128.0/18',
+    '178.154.128.0/18',    '185.32.187.0/24',     '213.180.192.0/19',
+    # IPv6 (1 official Yandex range)
+    '2a02:6b8::/29',
+);
+
+# Core public DNS resolvers + official Googlebot, Bingbot, YandexBot & Applebot ranges
 my @SEARCH_CRAWLER_AND_DNS_CIDRS = (
     @GOOGLEBOT_CIDRS,
     @BINGBOT_CIDRS,
+    @YANDEXBOT_CIDRS,
     '17.0.0.0/8',           # Official Applebot / Apple Search & Link Previews
     '1.1.1.1/32',           # Cloudflare DNS
     '1.0.0.1/32',
@@ -83,7 +96,8 @@ my @SEARCH_CRAWLER_AND_DNS_CIDRS = (
 
 sub builtin_googlebot_cidrs { return [@GOOGLEBOT_CIDRS]; }
 sub builtin_bingbot_cidrs   { return [@BINGBOT_CIDRS]; }
-sub builtin_crawler_cidrs   { return [@GOOGLEBOT_CIDRS, @BINGBOT_CIDRS, '17.0.0.0/8']; }
+sub builtin_yandexbot_cidrs { return [@YANDEXBOT_CIDRS]; }
+sub builtin_crawler_cidrs   { return [@GOOGLEBOT_CIDRS, @BINGBOT_CIDRS, @YANDEXBOT_CIDRS, '17.0.0.0/8']; }
 
 my @_COMPILED_BUILTIN_CRAWLERS;
 
@@ -93,7 +107,7 @@ sub is_search_crawler_ip {
     return 0 unless defined $family;
 
     if (!@_COMPILED_BUILTIN_CRAWLERS) {
-        @_COMPILED_BUILTIN_CRAWLERS = grep { defined } map { parse_cidr($_) } (@GOOGLEBOT_CIDRS, @BINGBOT_CIDRS, '17.0.0.0/8');
+        @_COMPILED_BUILTIN_CRAWLERS = grep { defined } map { parse_cidr($_) } (@GOOGLEBOT_CIDRS, @BINGBOT_CIDRS, @YANDEXBOT_CIDRS, '17.0.0.0/8');
     }
     for my $cidr (@_COMPILED_BUILTIN_CRAWLERS) {
         next if $cidr->{family} != $family;
@@ -287,15 +301,38 @@ sub sync_crawler_ips {
         }
     }
 
+    # Optional DuckDuckBot live JSON feed (best-effort; never fails sync if unreachable)
+    eval {
+        my ($dok, $dbody) = $fetcher->('https://duckduckgo.com/duckduckbot.json');
+        if ($dok && defined $dbody && $dbody ne '') {
+            my $dj = eval { JSON::PP->new->utf8->decode($dbody) };
+            if (ref($dj) eq 'HASH' && ref($dj->{prefixes}) eq 'ARRAY') {
+                for my $p (@{$dj->{prefixes}}) {
+                    next unless ref($p) eq 'HASH';
+                    for my $k (qw(ipv4Prefix ipv6Prefix)) {
+                        my $c = $p->{$k};
+                        next unless defined $c && parse_cidr($c);
+                        push @cidrs, $c unless $seen{lc($c)}++;
+                    }
+                }
+            }
+        }
+    };
+
+    # Always include built-in YandexBot & Applebot ranges in synced cache too
+    for my $c (@YANDEXBOT_CIDRS, '17.0.0.0/8') {
+        push @cidrs, $c unless $seen{lc($c)}++;
+    }
+
     if (@cidrs < 40) {
-        return (0, 'Unexpected Googlebot/Bingbot IP list size (' . scalar(@cidrs) . '); kept existing cache', 0);
+        return (0, 'Unexpected Googlebot/Bingbot/YandexBot IP list size (' . scalar(@cidrs) . '); kept existing cache', 0);
     }
     require POSIX;
     my $ts = POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime());
-    my $content = "# Official Googlebot + Bingbot IP ranges synced by TrapGuard on $ts\n"
+    my $content = "# Official Googlebot + Bingbot + YandexBot + DuckDuckBot + Applebot IP ranges synced on $ts\n"
                 . join("\n", @cidrs) . "\n";
     TrapGuard::Config::write_file_atomic($cache_file, $content, 0644);
-    return (1, 'Synced ' . scalar(@cidrs) . " official Googlebot + Bingbot CIDR ranges to $cache_file", scalar(@cidrs));
+    return (1, 'Synced ' . scalar(@cidrs) . " official search-bot CIDR ranges (Googlebot, Bingbot, YandexBot, DuckDuckBot, Applebot) to $cache_file", scalar(@cidrs));
 }
 
 sub new {

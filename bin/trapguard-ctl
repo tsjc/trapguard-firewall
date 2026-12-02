@@ -216,6 +216,9 @@ if ($cmd eq 'doctor') {
     }
     else {
         $say->('OK', 'Firewall Backend', "Active driver: $eff_drv");
+        if (-d '/var/cpanel' && $eff_drv ne 'csf') {
+            $say->('INFO', 'cPanel CSF Tip', "Working via $eff_drv without CSF. Installing CSF is recommended on cPanel/WHM — TrapGuard will use it automatically.");
+        }
     }
 
     # 6. CSF LFD pignore check (prevents false process alerts on cPanel)
