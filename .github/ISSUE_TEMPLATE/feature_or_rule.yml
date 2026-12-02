@@ -1,0 +1,16 @@
+name: New Rule or Feature Request
+description: Propose a new zero-false-positive exploit signature or platform integration
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Describe the exploit signature, category pack, or platform feature you'd like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Sample Attack Log Line / CVE Reference (if proposing a rule)
+      render: shell

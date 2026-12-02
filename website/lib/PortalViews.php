@@ -5,9 +5,18 @@ namespace TrapGuard;
 
 final class PortalViews
 {
+    public const GITHUB_URL = 'https://github.com/tsjc/trapguard-firewall';
+
     public static function esc(?string $s): string
     {
         return htmlspecialchars((string)($s ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    public static function githubSvg(int $size = 16): string
+    {
+        return '<svg width="' . $size . '" height="' . $size . '" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">'
+             . '<path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.08 11.08 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/>'
+             . '</svg>';
     }
 
     public static function shieldSvg(int $size = 30): string
@@ -48,25 +57,28 @@ final class PortalViews
         $shield   = self::shieldSvg(30);
         $brand    = self::esc($siteName);
         $t        = self::esc($title);
-        $rawDesc  = $description !== '' ? $description : 'Real-time cross-platform web exploit blocklist, IP threat intelligence lookup, one-line Linux firewall installer, and 662+ daily synced TrapGuard Master Rules.';
+        $rawDesc  = $description !== '' ? $description : 'Simple, effective protection against attackers. Multi-platform open-source Linux firewall, 662+ toggleable rules, and live cross-platform IP threat intelligence.';
         $desc     = self::esc($rawDesc);
         $pubUrl   = rtrim((string)($seo['pub_url'] ?? 'https://trapguardfirewall.com'), '/');
+        $ghUrl    = self::GITHUB_URL;
+        $ghSvg    = self::githubSvg(15);
         $canon    = self::esc((string)($seo['canonical'] ?? ($pubUrl . '/')));
         $robots   = self::esc((string)($seo['robots'] ?? 'index, follow, max-image-preview:large, max-snippet:-1'));
         $ogType   = self::esc((string)($seo['og_type'] ?? 'website'));
         $ogImg    = self::esc((string)($seo['og_image'] ?? ($pubUrl . '/assets/og-image.png')));
         $twImg    = self::esc((string)($seo['twitter_image'] ?? ($pubUrl . '/assets/twitter-card.png')));
-        $ogAlt    = self::esc((string)($seo['og_alt'] ?? 'TrapGuard Firewall — Instant Exploit Blocking & Live Cross-Platform Blocklist'));
-        $keywords = self::esc((string)($seo['keywords'] ?? 'TrapGuard Firewall, IP blocklist, threat intelligence, Linux firewall, cPanel CSF blocker, DirectAdmin firewall, Imunify360, fail2ban, nftables, NGINX deny list, Apache blocklist, LiteSpeed, OpenLiteSpeed, exploit scanner protection, ARTEX AI scanner'));
+        $ogAlt    = self::esc((string)($seo['og_alt'] ?? 'TrapGuard Firewall — Simple, effective protection against attackers. Multi-platform support.'));
+        $keywords = self::esc((string)($seo['keywords'] ?? 'TrapGuard Firewall, IP blocklist, threat intelligence, Linux firewall, cPanel CSF blocker, DirectAdmin firewall, Imunify360, fail2ban, nftables, UFW, firewalld, NGINX deny list, Apache blocklist, LiteSpeed, OpenLiteSpeed, exploit scanner protection, ARTEX AI scanner'));
 
         // Structured Data (JSON-LD): Organization + WebSite (SearchAction) + optional page graph
         $graph = [
             [
-                '@type' => 'Organization',
-                '@id'   => $pubUrl . '/#organization',
-                'name'  => $siteName,
-                'url'   => $pubUrl . '/',
-                'logo'  => [
+                '@type'  => 'Organization',
+                '@id'    => $pubUrl . '/#organization',
+                'name'   => $siteName,
+                'url'    => $pubUrl . '/',
+                'sameAs' => [$ghUrl],
+                'logo'   => [
                     '@type'  => 'ImageObject',
                     'url'    => $pubUrl . '/assets/logo.svg',
                     'width'  => 320,
@@ -154,6 +166,9 @@ final class PortalViews
       {$nav('admin', '/admin', 'Admin')}
     </nav>
     <div style="display:flex;align-items:center;gap:8px">
+      <a href="{$ghUrl}" target="_blank" rel="noopener noreferrer" class="tp-gh-btn" title="View TrapGuard Firewall on GitHub">
+        {$ghSvg}<span>GitHub</span>
+      </a>
       <button type="button" id="tg-theme-btn" class="tp-theme-btn" onclick="tgToggleTheme()" title="Toggle dark/light theme" aria-label="Toggle dark/light theme">&#9790;</button>
       <a href="/install" class="tp-install-cta" onclick="tgOpenInstall(event)">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -189,10 +204,11 @@ final class PortalViews
     <div class="tp-modal-detect">
       <div><span>Panels:</span> cPanel/WHM · DirectAdmin · Plesk · CyberPanel · Virtualmin · HestiaCP · Standalone</div>
       <div><span>Web Servers:</span> Apache · NGINX · ea-nginx · LiteSpeed · OpenLiteSpeed · Caddy</div>
-      <div><span>Firewalls:</span> CSF &rarr; Imunify360 &rarr; fail2ban &rarr; nftables &rarr; iptables</div>
+      <div><span>Firewalls:</span> CSF &rarr; Imunify360 &rarr; fail2ban &rarr; nftables &rarr; UFW &rarr; firewalld &rarr; iptables</div>
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;margin-top:16px">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <a class="tp-btn tp-btn-sm tp-btn-outline" href="{$ghUrl}" target="_blank" rel="noopener noreferrer">{$ghSvg}&nbsp;GitHub Source</a>
         <a class="tp-btn tp-btn-sm tp-btn-outline" href="/install.sh" download="trapguard-install.sh">Download install.sh</a>
         <a class="tp-btn tp-btn-sm tp-btn-outline" href="/downloads/trapguard-latest.tar.gz">Download .tar.gz</a>
       </div>
@@ -202,13 +218,14 @@ final class PortalViews
 </div>
 <footer class="tp-footer">
   <div class="tp-container tp-footer-inner">
-    <div><strong>{$brand}</strong> &middot; Automated exploit-scanner intelligence across cPanel/WHM, DirectAdmin, Plesk, NGINX, Apache, LiteSpeed, Imunify360, CSF, fail2ban, nftables &amp; iptables.</div>
+    <div><strong>{$brand}</strong> &middot; Simple, effective protection against attackers. Multi-platform support across cPanel/WHM, DirectAdmin, Plesk, NGINX, Apache, LiteSpeed, Imunify360, CSF, fail2ban, nftables, UFW, firewalld &amp; iptables.</div>
     <div class="tp-footer-links">
+      <a href="{$ghUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="/install">Install</a>
       <a href="/cpanel">cPanel Addon</a>
+      <a href="/countries">Countries</a>
       <a href="/feeds/rules.txt">Master Rules</a>
-      <a href="/feeds/blocklist.txt">Plaintext</a>
-      <a href="/feeds/recent.xml">RSS</a>
+      <a href="/docs/api">API Docs</a>
       <a href="/appeal">Delist Appeal</a>
       <a href="/support">Support</a>
       <a href="/privacy">Privacy</a>
@@ -261,14 +278,16 @@ HTML;
             ['NGINX',           '#009639', '<polygon points="12 2 21 7 21 17 12 22 3 17 3 7"/><path d="M9 16V8l6 8V8"/>'],
             ['Apache',          '#d22128', '<path d="M20 4c-6 1-11 6-14 14l4-1c3-4 6-7 10-13z"/><path d="M6 18l-2 3"/>'],
             ['LiteSpeed / OLS', '#6366f1', '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>'],
+            ['Caddy',           '#14b8a6', '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'],
             ['Cloudflare',      '#f38020', '<path d="M6.5 18h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.7 8.5 4.2 4.2 0 0 0 6.5 18z"/>'],
             ['CSF Firewall',    '#ef4444', '<path d="M12 2l8 3v6c0 5-3.4 9.5-8 11-4.6-1.5-8-6-8-11V5l8-3z"/>'],
             ['Imunify360',      '#10b981', '<circle cx="12" cy="12" r="9"/><path d="M9 12l2 2 4-4"/>'],
             ['fail2ban',        '#f59e0b', '<circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/>'],
+            ['UFW / firewalld', '#3b82f6', '<path d="M12 3l7 4v5c0 4.5-3 8.2-7 9.5-4-1.3-7-5-7-9.5V7l7-4z"/>'],
             ['nftables / ipt',  '#94a3b8', '<rect x="3" y="5" width="18" height="4" rx="1"/><rect x="3" y="10" width="18" height="4" rx="1"/><rect x="3" y="15" width="18" height="4" rx="1"/>'],
         ];
         $out = '<section class="tp-eco-bar" aria-label="Supported server environments"><div class="tp-container">'
-             . '<div class="tp-eco-label">AUTO-DETECTS &amp; PROTECTS EVERY MAJOR LINUX STACK</div>'
+             . '<div class="tp-eco-label">MULTI-PLATFORM SUPPORT · AUTO-DETECTS EVERY MAJOR LINUX STACK</div>'
              . '<div class="tp-eco-grid">';
         foreach ($items as [$name, $color, $paths]) {
             $out .= '<div class="tp-eco-pill"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="' . $color . '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' . $paths . '</svg><span>' . self::esc($name) . '</span></div>';
@@ -299,9 +318,9 @@ HTML;
         $sampleIps = array_slice(array_map(fn($r) => $r['ip'], $rows), 0, 4);
 
         $h = '<section class="tp-hero"><div class="tp-container"><div class="tp-hero-inner">';
-        $h .= '<div class="tp-hero-eyebrow">CROSS-PLATFORM WEB EXPLOIT INTELLIGENCE</div>';
-        $h .= '<h1>Live Exploit Blocklist &amp; IP Threat Lookup</h1>';
-        $h .= '<p class="tp-hero-sub">Real-time database of hostile IPs caught probing <code>.env</code> secrets, site backups, SQL injection, ARTEX AI scanners, and hidden admin login traps across cPanel/WHM, DirectAdmin, NGINX, Apache, and LiteSpeed servers.</p>';
+        $h .= '<div class="tp-hero-eyebrow">OPEN-SOURCE LINUX FIREWALL &middot; ZERO DEPENDENCIES</div>';
+        $h .= '<h1>Simple, effective protection against attackers.</h1>';
+        $h .= '<p class="tp-hero-sub"><strong>Multi-platform support</strong> across cPanel/WHM, DirectAdmin, Plesk, CyberPanel, NGINX, Apache, LiteSpeed, OpenLiteSpeed &amp; Caddy &mdash; blocking exploit scanners, credential stuffers, AI attack agents, and decoy login hits at <strong>33,000+ lines/sec</strong> with ~18 MiB RAM and zero web server restarts.</p>';
         $h .= '<form class="tp-hero-search" method="get" action="/lookup"><input type="text" name="ip" placeholder="Lookup any IPv4 or IPv6 address (e.g. 185.220.101.44)..." required><button type="submit">Lookup IP History</button></form>';
 
         $h .= '<div class="tp-hero-actions">'
@@ -309,7 +328,15 @@ HTML;
             . '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
             . 'Install on Any Server (Auto-Detect)'
             . '</button>'
-            . '<a class="tp-hero-sec-btn" href="/install">How Auto-Detection Works &rarr;</a>'
+            . '<a class="tp-hero-gh-btn" href="' . self::GITHUB_URL . '" target="_blank" rel="noopener noreferrer">' . self::githubSvg(17) . 'View on GitHub</a>'
+            . '<a class="tp-hero-sec-btn" href="/rules">Rule Categories &amp; Playground &rarr;</a>'
+            . '</div>';
+
+        $h .= '<div class="tp-hero-pills">'
+            . '<span>&#9889; 33,000+ lines/sec</span>'
+            . '<span>&#128737; 13 Toggleable Rule Categories</span>'
+            . '<span>&#129504; ~18 MiB RAM · Non-Invasive</span>'
+            . '<span>&#127760; 7 Firewall Drivers</span>'
             . '</div>';
 
         if ($sampleIps) {
@@ -334,9 +361,9 @@ HTML;
 
         // 3-Step Visual Architecture Strip
         $h .= '<div class="tp-steps tp-mb">'
-            . '<div class="tp-step"><div class="tp-step-num">01</div><h3>One-Line Auto-Detect Install</h3><p>Detects cPanel/WHM, DirectAdmin, Plesk, NGINX, Apache, LiteSpeed, OpenLiteSpeed, CSF, Imunify360, fail2ban, nftables &amp; iptables automatically.</p></div>'
-            . '<div class="tp-step"><div class="tp-step-num">02</div><h3>Instant Zero-FP Blocking</h3><p>Blocks <code>.env</code> harvesters, AI attack agents, SQLi/JNDI probes, and single-file <code>/login.php</code> decoy hits while protecting Cloudflare &amp; SEO crawlers.</p></div>'
-            . '<div class="tp-step"><div class="tp-step-num">03</div><h3>Daily ' . (int)($rmeta['rule_count'] ?? 0) . '-Rule Sync</h3><p>Pulls validated Master Rules daily at midnight UTC without overwriting local rules, backed by HMAC-signed anti-fraud telemetry.</p></div>'
+            . '<div class="tp-step"><div class="tp-step-num">01</div><h3>Simple, Non-Invasive Install</h3><p>One command auto-detects cPanel/WHM, DirectAdmin, Plesk, NGINX, Apache, LiteSpeed, CSF, Imunify360, fail2ban, nftables, UFW, firewalld &amp; iptables. Zero web server restarts or proxy latency.</p></div>'
+            . '<div class="tp-step"><div class="tp-step-num">02</div><h3>Effective Multi-Layer Blocking</h3><p>Stops <code>.env</code> harvesters, SQLi/JNDI exploits, login &amp; XML-RPC brute-force, 401 auth-spray, cross-domain scanners, fake Googlebot spoofers, and <code>/login.php</code> decoy hits while whitelisting Cloudflare &amp; SEO bots.</p></div>'
+            . '<div class="tp-step"><div class="tp-step-num">03</div><h3>Modular Categories &amp; Custom Rules</h3><p>Toggle any of <strong>13 rule categories</strong> ON or OFF (including opt-in AI dataset scrapers), create custom sections, preview safely via <code>trapguard-ctl replay</code>, and sync ' . (int)($rmeta['rule_count'] ?? 0) . ' Master Rules daily.</p></div>'
             . '</div>';
 
         // One-Line Universal Installer Banner
@@ -472,11 +499,11 @@ HTML;
         $h .= '</div></div>';
 
         return self::shell(
-            "$siteName — Live Exploit Blocklist, IP Threat Lookup & Linux Firewall",
+            "$siteName — Simple, Effective Protection Against Attackers · Multi-Platform Linux Firewall",
             'home',
             $h,
             $siteName,
-            'Real-time cross-platform web exploit blocklist & zero-dependency Linux firewall for cPanel/WHM, DirectAdmin, Plesk, NGINX, Apache, LiteSpeed, OpenLiteSpeed, CSF, Imunify360, fail2ban, and nftables.',
+            'Simple, effective protection against attackers. Multi-platform support across cPanel/WHM, DirectAdmin, Plesk, NGINX, Apache, LiteSpeed, OpenLiteSpeed, CSF, Imunify360, fail2ban, nftables, UFW, and firewalld.',
             [
                 'pub_url'   => $pubUrl,
                 'canonical' => rtrim($pubUrl, '/') . '/',
@@ -485,6 +512,8 @@ HTML;
                     'name'                => $siteName,
                     'applicationCategory' => 'SecurityApplication',
                     'operatingSystem'     => 'Linux',
+                    'softwareVersion'     => '4.0',
+                    'codeRepository'      => self::GITHUB_URL,
                     'url'                 => rtrim($pubUrl, '/') . '/install',
                     'offers'              => ['@type' => 'Offer', 'price' => '0', 'priceCurrency' => 'USD'],
                 ]],
@@ -660,15 +689,60 @@ HTML;
         $sha = substr((string)($meta['sha256'] ?? '-'), 0, 16);
         $upd = (string)($meta['updated_at'] ?? '-');
 
-        $h = '<div class="tp-container tp-main"><div class="tp-card">'
+        // Parse declarative @section categories directly from published rules.txt
+        $cats = [];
+        $cur  = null;
+        foreach (preg_split('/\r?\n/', $txt) ?: [] as $ln) {
+            $t = trim($ln);
+            if ($t === '') continue;
+            if (preg_match('/^#\s*@section\s+(.+)$/i', $t, $m)) {
+                $parts = array_map('trim', explode('|', $m[1], 4));
+                $slug  = strtolower($parts[0] ?? '');
+                if ($slug !== '' && preg_match('/^[a-z0-9_\-]{1,48}$/', $slug)) {
+                    $cur = [
+                        'slug'  => $slug,
+                        'title' => ($parts[1] ?? '') !== '' ? $parts[1] : ucfirst($slug),
+                        'on'    => strtolower($parts[2] ?? 'on') !== 'off',
+                        'desc'  => $parts[3] ?? '',
+                        'count' => 0,
+                    ];
+                    $cats[$slug] = $cur;
+                }
+                continue;
+            }
+            if (preg_match('/^#\s*@rule\s+(.+)$/i', $t) || !str_starts_with($t, '#')) {
+                if ($cur !== null) $cats[$cur['slug']]['count']++;
+            }
+        }
+
+        $h = '<div class="tp-container tp-main">';
+        if ($cats) {
+            $h .= '<div class="tp-card tp-mb"><div class="tp-card-head"><div>'
+                . '<h2>Modular Rule Categories (' . count($cats) . ' Toggleable Packs)</h2>'
+                . '<p class="tp-muted" style="margin-bottom:0">Turn any category ON or OFF in WHM, DirectAdmin, Standalone UI, or via <code>trapguard-ctl categories disable|enable &lt;slug&gt;</code> &mdash; or define your own custom sections locally.</p>'
+                . '</div><a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/rules/categories">Categories JSON</a></div>'
+                . '<div class="tp-cat-grid">';
+            foreach ($cats as $c) {
+                $badge = $c['on']
+                    ? '<span class="tp-status-ok">ON BY DEFAULT</span>'
+                    : '<span class="tp-cat tp-cat-high">OPT-IN · OFF</span>';
+                $h .= '<div class="tp-cat-card"><div class="tp-cat-card-top"><strong>' . self::esc($c['title']) . '</strong>' . $badge . '</div>'
+                    . '<div class="tp-sub" style="margin:5px 0 8px">' . self::esc($c['desc']) . '</div>'
+                    . '<div class="tp-sub"><code>' . self::esc($c['slug']) . '</code> &middot; <strong>' . (int)$c['count'] . ' rules</strong></div></div>';
+            }
+            $h .= '</div></div>';
+        }
+
+        $h .= '<div class="tp-card">'
            . '<div class="tp-card-head"><div><h2>Published Master Exploit Detection Rules</h2>'
-           . '<p class="tp-muted" style="margin-bottom:10px">TrapGuard servers check this published list daily (midnight UTC) and auto-apply validated updates while keeping local custom rules untouched.</p>'
+           . '<p class="tp-muted" style="margin-bottom:10px">TrapGuard servers check this published list daily (midnight UTC) and auto-apply validated updates while keeping local custom rules and category toggles untouched.</p>'
            . '<div class="tp-chips"><span class="tp-chip">' . $cnt . ' Active Rules</span>'
            . '<span class="tp-chip tp-mono">SHA-256: ' . self::esc($sha) . '</span>'
            . '<span class="tp-chip tp-mono">Updated: ' . self::esc($upd) . '</span></div></div>'
            . '<div class="tp-chips"><a class="tp-btn tp-btn-primary" href="/feeds/rules.txt">Download rules.txt</a>'
-           . '<a class="tp-btn tp-btn-outline" href="/feeds/rules.json">JSON Feed</a></div></div>'
-           . '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px 16px;margin-bottom:16px">'
+           . '<a class="tp-btn tp-btn-outline" href="/feeds/rules.json">JSON Feed</a>'
+           . '<a class="tp-btn tp-btn-outline" href="' . self::GITHUB_URL . '/blob/main/config/rules.conf" target="_blank" rel="noopener noreferrer">View on GitHub</a></div></div>'
+           . '<div class="tp-play-box">'
            . '<div class="tp-kicker">INTERACTIVE RULE PLAYGROUND (TEST AGAINST ALL ' . $cnt . ' LIVE RULES)</div>'
            . '<div class="tp-filter-row" style="margin:0">'
            . '<input type="text" id="tg-play-path" placeholder="URL path (e.g. /.env.production or /?id=1 UNION SELECT 1)" class="tp-input tp-grow tp-mono">'
@@ -679,7 +753,7 @@ HTML;
            . '<script>function tgTestRule(){var p=document.getElementById("tg-play-path").value||"/";var u=document.getElementById("tg-play-ua").value||"";var o=document.getElementById("tg-play-out");o.textContent="Testing...";fetch("/api/test-rule",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p,user_agent:u})}).then(function(r){return r.json();}).then(function(d){o.innerHTML=d.matched?"<span class=\\"tp-status-bl\\">BLOCKED</span> Matched rule: <code>"+d.rule+"</code> (normalized: <code>"+d.normalized_path+"</code>)":"<span class=\\"tp-status-ok\\">ALLOWED · CLEAN</span> Zero rules matched (normalized: <code>"+d.normalized_path+"</code>)";}).catch(function(){o.textContent="Error testing rule.";});}</script>'
            . '</div></div>';
 
-        return self::shell("Master Rules ($cnt Rules) — $siteName", 'rules', $h, $siteName);
+        return self::shell("Master Rules ($cnt Rules · 13 Categories) — $siteName", 'rules', $h, $siteName);
     }
 
     public static function renderCountriesPage(Store $store, string $pubUrl, string $siteName, string $filterCc = ''): string
@@ -740,7 +814,8 @@ HTML;
            . '<h2>Public Blocklist Feeds, Master Rules &amp; API</h2>'
            . '<p class="tp-muted">Consume our live blocklist (<strong>' . (int)$stats['active_blacklisted'] . '</strong> active IPs) and daily Master Rules in CSF, NGINX, Apache, DirectAdmin, cPanel, or any security pipeline.</p>'
            . '<div class="tp-feed-grid tp-mb">'
-           . '<a class="tp-feed-btn" href="/feeds/rules.txt"><strong>/feeds/rules.txt</strong><small>260+ Master exploit rules (daily sync)</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/rules.txt"><strong>/feeds/rules.txt</strong><small>662+ Master rules (13 categories)</small></a>'
+           . '<a class="tp-feed-btn" href="/api/rules/categories"><strong>/api/rules/categories</strong><small>Modular categories JSON</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.txt"><strong>/feeds/blocklist.txt</strong><small>Plaintext IPs (CSF ready)</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.json"><strong>/feeds/blocklist.json</strong><small>JSON feed with risk scores</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.csv"><strong>/feeds/blocklist.csv</strong><small>CSV export (SIEM / Excel)</small></a>'
@@ -933,6 +1008,7 @@ HTML;
            . '<pre class="tp-code">' . self::esc("trapguard-ctl doctor          # 9-point health & coexistence check\ntrapguard-ctl status          # Daemon PID, firewall backend & block counts\ntrapguard-ctl audit-rules     # Audit rules for syntax & false positives\ntrapguard-ctl sync-rules      # Force daily Master Rules sync\ntrapguard-ctl sync-crawlers   # Refresh official Googlebot + Bingbot IP ranges\ntrapguard-ctl sync-cloudflare # Refresh official Cloudflare IP ranges") . '</pre>'
            . '<h2>Resources</h2>'
            . '<div class="tp-feed-grid">'
+           . '<a class="tp-feed-btn" href="' . self::GITHUB_URL . '" target="_blank" rel="noopener noreferrer"><strong>GitHub Repository</strong><small>Source code, issues &amp; PRs</small></a>'
            . '<a class="tp-feed-btn" href="/install"><strong>Universal Installer</strong><small>One-line install &amp; flags</small></a>'
            . '<a class="tp-feed-btn" href="/cpanel"><strong>cPanel &amp; WHM Guide</strong><small>AppConfig, CSF &amp; Imunify360</small></a>'
            . '<a class="tp-feed-btn" href="/appeal"><strong>Delist an IP</strong><small>False-positive review portal</small></a>'
@@ -989,16 +1065,17 @@ HTML;
             . '<code style="flex:1;background:transparent;border:none;color:#38bdf8;font-size:13.5px;padding:0">' . self::esc($cmd) . '</code>'
             . '<button type="button" class="tp-btn tp-btn-sm tp-btn-primary" onclick="tgCopy(this,\'' . self::esc($cmd) . '\')">Copy Command</button>'
             . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/install.sh">View install.sh</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="' . self::GITHUB_URL . '" target="_blank" rel="noopener noreferrer">' . self::githubSvg(14) . '&nbsp;GitHub</a>'
             . '</div></div>';
 
         $h .= '<div class="tp-grid-2 tp-mb">';
-        $h .= '<div class="tp-card"><h2>Auto-Detected Environments</h2>'
+        $h .= '<div class="tp-card"><h2>Multi-Platform Auto-Detection</h2>'
             . '<div class="tp-kv-row"><span>Control Panels</span><strong>cPanel/WHM, DirectAdmin, Plesk, CyberPanel, Virtualmin, HestiaCP, aaPanel, CloudPanel, Standalone</strong></div>'
             . '<div class="tp-kv-row"><span>Web Servers</span><strong>Apache EA4, Apache (deb/rpm), ea-nginx, NGINX, LiteSpeed Enterprise, OpenLiteSpeed, Caddy</strong></div>'
-            . '<div class="tp-kv-row"><span>Firewall Priority</span><strong>CSF &rarr; Imunify360 &rarr; fail2ban &rarr; nftables &rarr; iptables</strong></div>'
-            . '<div class="tp-kv-row"><span>Daily Rules Sync</span><strong>Midnight UTC (daemon) + /etc/cron.d/trapguard-rules-sync</strong></div>'
+            . '<div class="tp-kv-row"><span>Firewall Priority</span><strong>CSF &rarr; Imunify360 &rarr; fail2ban &rarr; nftables &rarr; UFW &rarr; firewalld &rarr; iptables</strong></div>'
+            . '<div class="tp-kv-row"><span>Daily Rules Sync</span><strong>Midnight UTC (daemon) + /etc/cron.d/trapguard-rules-sync (13 toggleable categories)</strong></div>'
             . '<div class="tp-kv-row"><span>Decoy Trap</span><strong>Single flat-file <code>/login.php</code> (skips WordPress &amp; real logins)</strong></div>'
-            . '<div class="tp-kv-row"><span>Safety Protections</span><strong>22 Cloudflare CIDRs, Googlebot/Bingbot, Public DNS, CSF/Imunify whitelists, LAN/Server IPs</strong></div>'
+            . '<div class="tp-kv-row"><span>Safety Protections</span><strong>22 Cloudflare CIDRs, 59 Googlebot, 29 Bingbot, Applebot, Public DNS, CSF/Imunify whitelists, LAN/Server IPs</strong></div>'
             . '</div>';
 
         $h .= '<div class="tp-card"><h2>Common Install Options &amp; Direct Downloads</h2>'
@@ -1012,8 +1089,8 @@ HTML;
             . '<a class="tp-feed-btn" href="/feeds/rules.txt"><strong>rules.txt (' . $rulesN . ')</strong><small>Live daily Master Rules</small></a>'
             . '</div></div></div>';
 
-        $h .= '<div class="tp-card"><h2>Post-Install Commands</h2><pre class="tp-code">'
-            . self::esc("trapguard-ctl status          # Verify daemon, firewall backend, and block counts\ntrapguard-ctl doctor          # Run 9-point health & coexistence check\ntrapguard-ctl sync-rules      # Pull latest Master Rules immediately\ntrapguard-ctl report          # Executive terminal security report\ntrapguard-ctl mode active     # Switch from dry-run to active blocking")
+        $h .= '<div class="tp-card"><h2>Post-Install &amp; Zero-Risk Evaluation Commands</h2><pre class="tp-code">'
+            . self::esc("trapguard-ctl replay /var/log/nginx/access.log  # 100% read-only simulation before active blocking\ntrapguard-ctl categories                        # List all 13 rule categories (turn ON/OFF anytime)\ntrapguard-ctl categories enable ai_scrapers     # Opt-in: block AI training dataset scrapers\ntrapguard-ctl rules add /my-custom-trap.zip     # Add your own custom trap rule\ntrapguard-ctl top                               # Live efficiency, RAM, fast-path & top rules\ntrapguard-ctl doctor                            # Run 9-point health & coexistence check\ntrapguard-ctl upgrade                           # Pull latest verified release from trapguardfirewall.com")
             . '</pre></div></div>';
 
         return self::shell(
@@ -1242,12 +1319,22 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monos
 .tp-step h3 { margin: 0 0 6px; font-size: 16px; font-weight: 700; color: #0f172a; }
 .tp-step p { margin: 0; font-size: 13.5px; color: #475569; }
 .tp-table-wrap { content-visibility: auto; contain-intrinsic-size: 0 500px; }
+.tp-gh-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px; background: rgba(255,255,255,.08); color: #f8fafc !important; border: 1px solid rgba(148,163,184,.28); font-size: 13px; font-weight: 700; text-decoration: none; transition: background .15s, border-color .15s; }
+.tp-gh-btn:hover { background: rgba(255,255,255,.18); border-color: rgba(255,255,255,.45); }
+.tp-hero-gh-btn { display: inline-flex; align-items: center; gap: 8px; padding: 11px 20px; border-radius: 10px; background: #1e293b; color: #ffffff !important; border: 1px solid #475569; font-size: 14.5px; font-weight: 700; text-decoration: none; transition: background .15s, border-color .15s, transform .12s; }
+.tp-hero-gh-btn:hover { background: #334155; border-color: #94a3b8; transform: translateY(-1px); }
+.tp-hero-pills { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 0 auto 18px; }
+.tp-hero-pills span { font-size: 12px; font-weight: 600; color: #cbd5e1; background: rgba(255,255,255,.06); border: 1px solid rgba(148,163,184,.2); padding: 4px 11px; border-radius: 999px; }
+.tp-cat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)); gap: 11px; }
+.tp-cat-card { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 13px 15px; }
+.tp-cat-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; font-size: 13.5px; }
+.tp-play-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; }
 .tp-theme-btn { background: rgba(255,255,255,.08); color: #e2e8f0; border: 1px solid rgba(148,163,184,.28); border-radius: 8px; width: 34px; height: 34px; font-size: 15px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
 .tp-theme-btn:hover { background: rgba(255,255,255,.16); color: #ffffff; }
 body.tp-dark { background: #020617; color: #e2e8f0; }
 body.tp-dark .tp-card, body.tp-dark .tp-step, body.tp-dark .tp-dossier-card, body.tp-dark .tp-dossier-clean, body.tp-dark .tp-tabs, body.tp-dark .tp-footer, body.tp-dark .tp-eco-bar { background: #0f172a; border-color: #1e293b; color: #e2e8f0; }
-body.tp-dark .tp-card h2, body.tp-dark .tp-step h3, body.tp-dark .tp-dossier-ip, body.tp-dark .tp-ip-link, body.tp-dark .tp-meta-tile strong, body.tp-dark .tp-bar-head { color: #f8fafc; }
-body.tp-dark .tp-table th, body.tp-dark .tp-meta-tile, body.tp-dark .tp-event, body.tp-dark .tp-score-box, body.tp-dark .tp-eco-pill, body.tp-dark .tp-day-row, body.tp-dark .tp-chip, body.tp-dark .tp-plat-chip, body.tp-dark code { background: #1e293b; border-color: #334155; color: #e2e8f0; }
+body.tp-dark .tp-card h2, body.tp-dark .tp-step h3, body.tp-dark .tp-dossier-ip, body.tp-dark .tp-ip-link, body.tp-dark .tp-meta-tile strong, body.tp-dark .tp-bar-head, body.tp-dark .tp-cat-card-top strong { color: #f8fafc; }
+body.tp-dark .tp-table th, body.tp-dark .tp-meta-tile, body.tp-dark .tp-event, body.tp-dark .tp-score-box, body.tp-dark .tp-eco-pill, body.tp-dark .tp-day-row, body.tp-dark .tp-chip, body.tp-dark .tp-plat-chip, body.tp-dark .tp-cat-card, body.tp-dark .tp-play-box, body.tp-dark code { background: #1e293b; border-color: #334155; color: #e2e8f0; }
 body.tp-dark .tp-table td { border-color: #1e293b; }
 body.tp-dark .tp-table tbody tr:hover { background: #1e293b; }
 body.tp-dark .tp-input, body.tp-dark .tp-select, body.tp-dark .tp-btn-outline { background: #020617; border-color: #334155; color: #f8fafc; }

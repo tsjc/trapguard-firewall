@@ -1,0 +1,23 @@
+name: Bug Report
+description: Report a bug, crash, or compatibility issue in TrapGuard Firewall
+labels: ["bug"]
+body:
+  - type: input
+    id: platform
+    attributes:
+      label: OS, Control Panel, Web Server & Firewall
+      placeholder: "e.g. AlmaLinux 9, cPanel/WHM 124, Apache EA4 + ea-nginx, CSF"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the issue and steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Output of `trapguard-ctl doctor` (secrets automatically redacted)
+      render: shell

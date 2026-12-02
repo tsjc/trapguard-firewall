@@ -1,20 +1,63 @@
-# TrapGuard Firewall — Ultra-Fast, Zero-Dependency Web Threat Blocker for Linux, cPanel/WHM & DirectAdmin
+<div align="center">
+
+<img src="website/assets/og-image.png" alt="TrapGuard Firewall — Simple, effective protection against attackers. Multi-platform support." width="100%" />
+
+# TrapGuard Firewall
+
+### **Simple, effective protection against attackers. Multi-platform support.**
 
 [![TrapGuard CI](https://github.com/tsjc/trapguard-firewall/actions/workflows/ci.yml/badge.svg)](https://github.com/tsjc/trapguard-firewall/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/Perl%205-Zero%20CPAN%20Dependencies-blue.svg)](#one-installer-for-everything)
 [![Rules](https://img.shields.io/badge/Curated%20Rules-662%20Active%20%2B%2018%20Opt--In-rose.svg)](config/rules.conf)
 [![Throughput](https://img.shields.io/badge/Throughput-33%2C000%2B%20lines%2Fsec-orange.svg)](#zero-risk-evaluation--cli)
+[![Website](https://img.shields.io/badge/Live%20Threat%20Portal-trapguardfirewall.com-0f172a.svg)](https://trapguardfirewall.com/)
 
-**TrapGuard Firewall** is a **non-invasive, zero-dependency Perl 5 security daemon** and control-panel plugin that passively tails web server access logs (zero proxy latency, zero web server restarts) and blocks exploit scanners, offensive AI agents, credential stuffers, fake search bots, and directory fuzzers at the firewall level in milliseconds — using ~18 MiB RAM and <1% CPU.
+[**Live Website & Blocklist**](https://trapguardfirewall.com/) · [**One-Line Install**](https://trapguardfirewall.com/install) · [**Master Rules & Playground**](https://trapguardfirewall.com/rules) · [**API & Feeds**](https://trapguardfirewall.com/feeds) · [**1,500-Item Roadmap**](ROADMAP_1500_IMPROVEMENTS.md)
+
+</div>
+
+---
+
+**TrapGuard Firewall** is a **non-invasive, zero-dependency Perl 5 security daemon** and control-panel plugin that passively tails web server access logs (zero proxy latency, zero web server restarts) and blocks exploit scanners, offensive AI agents, credential stuffers, fake search bots, and directory fuzzers at the firewall level in milliseconds — using **~18 MiB RAM** and **<1% CPU**.
+
+### Multi-Platform Support
+
+| Layer | Auto-Detected & Supported |
+|---|---|
+| **Control Panels** | **cPanel / WHM** (native AppConfig + `chkservd`), **DirectAdmin** (native plugin), **Plesk**, **CyberPanel**, **Virtualmin**, **HestiaCP**, **aaPanel**, **CloudPanel**, **Standalone Linux** |
+| **Web Servers** | **Apache EA4**, **Apache (deb/rpm)**, **cPanel `ea-nginx`**, **NGINX**, **LiteSpeed Enterprise**, **OpenLiteSpeed**, **Caddy** (incl. JSON logs & Traefik JSON) |
+| **Firewalls** | **CSF** → **Imunify360** → **fail2ban** → **nftables** (O(1) sets) → **UFW** → **firewalld** → **iptables** |
+| **Operating Systems** | **AlmaLinux 8/9**, **Rocky Linux 8/9**, **CloudLinux 8/9**, **Ubuntu 20.04/22.04/24.04**, **Debian 11/12**, **RHEL / CentOS Stream** |
+| **Always Protected** | Loopback/RFC1918/Server IPs · CSF & Imunify whitelists · AutoSSL/ACME · **22 Cloudflare CIDRs** · **59 Googlebot CIDRs** (317 prefixes) · **29 Bingbot CIDRs** · **Applebot** (`17.0.0.0/8`) |
+
+### Highlights
 
 - **Blazingly Fast & Non-Invasive:** Compiled C-level TRIE prefilters + O(1) basename/exact/prefix maps (**33,000+ log lines/sec** in pure Perl), O(1) cooldown fast-path, adaptive idle-aware polling (`adaptive_polling`), hot/cold log-file activity tiering (80% fewer idle `stat()` syscalls on 500-site servers), and gentle `nice +5` CPU courtesy.
 - **Modular Rule Categories & Custom Sections:** 12 built-in Master categories (**662 zero-FP rules**) + opt-in **AI Dataset Scrapers** pack (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `Bytespider`, `CCBot`, etc.) + unlimited custom user sections & rules — toggle any category ON/OFF in 1 click via WHM, DirectAdmin, Standalone UI, or `trapguard-ctl categories`.
 - **Multi-Layer Zero-FP Behavioral Detection:** Stateful `/wp-login.php` & `/xmlrpc.php` POST credential-stuffing detector, HTTP 401 auth-spray detector, shared-hosting cross-domain 404/403 scanner correlation, distributed `/24` subnet burst detector, HTTP `TRACE`/`TRACK`/`CONNECT` anomaly blocker, fake Googlebot/Bingbot spoofing blocker, and a single flat-file `/login.php` decoy honeypot (automatically skips WordPress & real logins).
-- **Ironclad Zero-Lockout Safety:** Built-in veto protecting loopback, RFC1918/LAN, server's own IPs, CSF `csf.allow`/`csf.ignore`, Imunify360 whitelists, AutoSSL/Let's Encrypt paths, all **22 official Cloudflare** IPv4/IPv6 ranges, all **59 Googlebot** CIDRs (317 prefixes), all **29 Bingbot** CIDRs, and **Applebot** (`17.0.0.0/8`).
-- **7 Pluggable Firewall Drivers:** Auto-detects **CSF → Imunify360 → fail2ban → nftables → UFW → firewalld → iptables** (with self-healing kernel sets and dry-run fallback).
-- **Live Global Threat Intelligence (`trapguardfirewall.com`):** Anti-fraud Master API with unique per-install HMAC tokens, LogWatcher proof verification, daily rule sync, 15+ machine-readable feeds (CSF, NGINX, Apache, nftables, ipset, MikroTik, pf, Cloudflare, STIX 2.1, Prometheus), and interactive rule playground.
+- **Live Global Threat Intelligence ([`trapguardfirewall.com`](https://trapguardfirewall.com/)):** Anti-fraud Master API with unique per-install HMAC tokens, LogWatcher proof verification, daily rule sync, 15+ machine-readable feeds (CSF, NGINX, Apache, nftables, ipset, MikroTik, pf, Cloudflare, STIX 2.1, Prometheus), and interactive rule playground.
 - **Full Documentation & Roadmap:** [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`ROADMAP_1500_IMPROVEMENTS.md`](ROADMAP_1500_IMPROVEMENTS.md) (1,500 concrete engineering items).
+
+### Modular Rule Categories (Turn Any Section ON or OFF)
+
+| Category Slug | Default | Rules | Protects Against |
+|---|:---:|---:|---|
+| `env_secrets` | **ON** | 65 | `.env*`, `secrets.yaml`, `credentials.txt` & config secret probes |
+| `ssh_keys` | **ON** | 42 | `id_rsa`, private keys, `.ovpn` profiles & TLS keystores |
+| `wordlists` | **ON** | 28 | `rockyou.txt`, `htpasswd`, `shadow` & credential dump probes |
+| `cms_backups` | **ON** | 65 | `wp-config.php.bak`, `configuration.php~`, Laravel & Django config leaks |
+| `db_dumps` | **ON** | 59 | `*.sql`, `*.sql.gz`, `dump.sql`, SQLite & raw database archive probes |
+| `site_archives` | **ON** | 51 | `backup.zip`, `public_html.tar.gz`, `www.zip` & cPanel archive probes |
+| `vcs_dev` | **ON** | 56 | `/.git/`, `/.svn/`, `/.hg/`, `/.DS_Store` & repo exposure probes |
+| `java_containers` | **ON** | 7 | `/WEB-INF/` & `/META-INF/` servlet container exposure probes |
+| `cve_webshells` | **ON** | 135 | PHPUnit RCE, Laravel Ignition, Log4j, C2 & PHP webshell droppers |
+| `editor_swap` | **ON** | 22 | `.swp`, `.swo`, `.orig`, `.bak` & leftover editor temp files |
+| `query_exploits` | **ON** | 29 | SQLi `UNION`/`SLEEP`, JNDI/Log4Shell, LFI traversal & RCE queries |
+| `offensive_scanners` | **ON** | 103 | Nuclei, SQLMap, Nikto, ARTEX, HexStrike, Masscan & Hydra User-Agents |
+| `ai_scrapers` | *Opt-In (OFF)* | 18 | Optional: `GPTBot`, `ClaudeBot`, `PerplexityBot`, `Bytespider`, `CCBot` & AI dataset harvesters |
+
+> Plus add your own custom sections (`# @section my_app | My App Traps | on | ...`) in `/etc/trapguard/rules.conf` or the WHM/DirectAdmin/Standalone UI — local custom rules and category toggles are never overwritten by daily Master updates.
 
 ## Zero-Risk Evaluation & CLI
 

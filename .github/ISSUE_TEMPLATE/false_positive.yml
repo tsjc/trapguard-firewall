@@ -1,0 +1,25 @@
+name: False-Positive Report
+description: Report a legitimate visitor, crawler, or webhook unexpectedly matched by a rule
+labels: ["false-positive"]
+body:
+  - type: input
+    id: url_path
+    attributes:
+      label: URL Path / User-Agent that matched
+      placeholder: "e.g. /my-legit-path or User-Agent string"
+    validations:
+      required: true
+  - type: input
+    id: rule
+    attributes:
+      label: Matched Rule (from `trapguard-ctl test-url` or blocks log)
+      placeholder: "e.g. regex:... or ua:..."
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context (CMS / Framework / Crawler / Service)
+      description: Tell us what legitimate software generated this request so we can add it to our benign canary suite.
+    validations:
+      required: true
