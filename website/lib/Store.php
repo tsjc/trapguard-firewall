@@ -872,7 +872,21 @@ final class Store
                 $t['trust_tier']     = 'trusted';
                 $t['status']         = 'active';
                 $t['suspend_reason'] = '';
-                $msg = "Promoted {$t['node']} ($tokenId) to TRUSTED tier.";
+                // Retroactively publish existing pending verified IPs from this newly trusted server!
+                $bl = $this->readJsonHash($this->blacklistFile);
+                $promotedIps = 0;
+                foreach ($bl as $ip => &$r) {
+                    if (($r['status'] ?? '') !== 'pending') continue;
+                    if (in_array($tokenId, (array)($r['reporter_tokens'] ?? []), true)) {
+                        $r['status']          = 'blocked';
+                        $r['trusted_reports'] = (int)($r['trusted_reports'] ?? 0) + 1;
+                        $r['risk_score']      = self::computeRiskScore($r);
+                        $promotedIps++;
+                    }
+                }
+                unset($r);
+                if ($promotedIps > 0) $this->writeJsonHash($this->blacklistFile, $bl);
+                $msg = "Promoted {$t['node']} ($tokenId) to TRUSTED tier" . ($promotedIps > 0 ? " and published $promotedIps pending IP(s)." : '.');
             } elseif ($op === 'probation') {
                 $t['trust_tier'] = 'probation';
                 $msg = "Moved {$t['node']} ($tokenId) to PROBATION tier.";
@@ -1086,6 +1100,22 @@ final class Store
             if ($status > 0 && !in_array($status, [400, 401, 403, 404, 405, 429], true)) return [false, 'invalid_burst_status'];
             return [true, ''];
         }
+        if (preg_match('/^burst-scan:subnet-(\d+)-ips\/(\d+)s$/i', $rule, $m)) {
+            $cnt = (int)$m[1]; $win = (int)$m[2];
+            if ($cnt < 4 || $win < 10 || $win > 600) return [false, 'invalid_burst_evidence'];
+            if ($status > 0 && !in_array($status, [400, 401, 403, 404, 405, 429], true)) return [false, 'invalid_burst_status'];
+            return [true, ''];
+        }
+        if (preg_match('/^method-anomaly:(TRACE|TRACK|CONNECT)$/i', $rule, $m)) {
+            return strcasecmp($method, $m[1]) === 0 ? [true, ''] : [false, 'invalid_method_anomaly_evidence'];
+        }
+        if (preg_match('/^fake-crawler-spoof:(Googlebot|Bingbot)$/i', $rule, $m)) {
+            if (preg_match('/\b' . preg_quote($m[1], '/') . '\b/i', $ua)) {
+                [$isProt] = $this->isProtectedIp($ip, '', null, true);
+                if (!$isProt) return [true, ''];
+            }
+            return [false, 'invalid_fake_crawler_evidence'];
+        }
 
         $targets = [$path];
         if ($parsedTarget !== '' && $parsedTarget !== $path) $targets[] = $parsedTarget;
@@ -1155,6 +1185,12 @@ final class Store
         }
         if (preg_match('/honeypot/i', $rule) || preg_match('/tgdecoy|decoy-login-trap/i', $path)) {
             return ['category' => 'Decoy Admin Login Trap', 'slug' => 'honeypot', 'severity' => 'critical', 'desc' => 'Submitted credentials to a hidden fictional admin login page'];
+        }
+        if (preg_match('/^method-anomaly:/i', $rule)) {
+            return ['category' => 'HTTP Method / Proxy Abuse', 'slug' => 'method_abuse', 'severity' => 'high', 'desc' => 'Sent unsolicited TRACE, TRACK, or CONNECT proxy/method abuse requests'];
+        }
+        if (preg_match('/^fake-crawler-spoof:/i', $rule)) {
+            return ['category' => 'Fake Search-Bot Spoofing', 'slug' => 'fake_crawler', 'severity' => 'high', 'desc' => 'Impersonated Googlebot or Bingbot User-Agent from an unauthorized non-search IP'];
         }
         if (preg_match('/^burst-scan:/i', $rule)) {
             return ['category' => 'Directory Burst Fuzzing', 'slug' => 'burst', 'severity' => 'high', 'desc' => 'Automated high-speed directory & file enumeration storm'];

@@ -50,6 +50,7 @@
   "subnet_burst_threshold": 6,
   "subnet_burst_window_sec": 60,
   "method_anomaly_enabled": true,
+  "detect_fake_crawler_spoofing": true,
   "honeypot_enabled": true,
   "honeypot_marker": "",
   "ignore_status_codes": [],

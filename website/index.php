@@ -319,6 +319,39 @@ if ($path === '/badge.svg') {
     exit;
 }
 
+if ($path === '/.well-known/security.txt') {
+    header('Content-Type: text/plain; charset=utf-8');
+    echo "Contact: $pubUrl/support\n";
+    echo "Canonical: $pubUrl/.well-known/security.txt\n";
+    echo "Policy: $pubUrl/privacy\n";
+    echo "Expires: " . gmdate('Y-m-d\TH:i:s\Z', time() + 180 * 86400) . "\n";
+    echo "Preferred-Languages: en\n";
+    exit;
+}
+
+if ($path === '/api/test-rule') {
+    if ($method !== 'POST') sendJson(405, ['ok' => false, 'error' => 'method_not_allowed'], true);
+    [$rlOk] = $store->checkPublicApiRateLimit($peerIp);
+    if (!$rlOk) sendJson(429, ['ok' => false, 'error' => 'rate_limit_exceeded'], true, ['Retry-After: 60']);
+    $p = json_decode((string)file_get_contents('php://input'), true);
+    if (!is_array($p)) sendJson(400, ['ok' => false, 'error' => 'invalid_json'], true);
+    $testPath = trim((string)($p['path'] ?? '/'));
+    $testUa   = trim((string)($p['user_agent'] ?? ''));
+    [$rulesTxt] = $store->getMasterRules();
+    $matched = null;
+    foreach (preg_split('/\r?\n/', $rulesTxt) ?: [] as $rl) {
+        $rl = trim($rl);
+        if ($rl === '' || str_starts_with($rl, '#')) continue;
+        if (Store::ruleMatchesEvent($rl, $testPath, $testUa)) { $matched = $rl; break; }
+    }
+    sendJson(200, [
+        'ok'              => true,
+        'matched'         => $matched !== null,
+        'rule'            => $matched,
+        'normalized_path' => Store::normalizeUrlPath($testPath),
+    ], true);
+}
+
 if ($path === '/robots.txt') {
     header('Content-Type: text/plain; charset=utf-8');
     echo "User-agent: *\nAllow: /\nAllow: /assets/\nDisallow: /admin\nDisallow: /lib/\nDisallow: /data/\nDisallow: /storage/\nSitemap: $pubUrl/sitemap.xml\n";
@@ -737,7 +770,17 @@ if ($path === '/docs/api') {
 }
 
 if ($path === '/lookup') {
-    echo PortalViews::renderIpPage($store, (string)($_GET['ip'] ?? ''), $siteName);
+    echo PortalViews::renderIpPage($store, (string)($_GET['ip'] ?? ''), $siteName, $peerIp);
+    exit;
+}
+
+if ($path === '/countries') {
+    echo PortalViews::renderCountriesPage($store, $pubUrl, $siteName);
+    exit;
+}
+
+if (preg_match('#^/country/([A-Za-z]{2})$#', $path, $m)) {
+    echo PortalViews::renderCountriesPage($store, $pubUrl, $siteName, strtoupper($m[1]));
     exit;
 }
 

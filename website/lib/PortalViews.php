@@ -492,14 +492,17 @@ HTML;
         );
     }
 
-    public static function renderIpPage(Store $store, string $rawIp, string $siteName): string
+    public static function renderIpPage(Store $store, string $rawIp, string $siteName, string $viewerIp = ''): string
     {
         $rawIp = trim($rawIp);
         $h = '<div class="tp-container tp-main">';
+        $myIpBtn = ($viewerIp !== '' && $viewerIp !== 'unknown')
+            ? '<a class="tp-btn tp-btn-outline" href="/ip/' . rawurlencode($viewerIp) . '">Check My IP (' . self::esc($viewerIp) . ')</a>'
+            : '';
         $h .= '<div class="tp-card tp-mb"><div class="tp-kicker">IP THREAT INTELLIGENCE LOOKUP</div>'
             . '<form method="get" action="/lookup" class="tp-filter-row" style="margin:0">'
             . '<input type="text" name="ip" value="' . self::esc($rawIp) . '" placeholder="Enter any IPv4 or IPv6 address..." class="tp-input tp-grow tp-mono" autofocus>'
-            . '<button type="submit" class="tp-btn tp-btn-primary">Inspect IP</button></form></div>';
+            . '<button type="submit" class="tp-btn tp-btn-primary">Inspect IP</button>' . $myIpBtn . '</form></div>';
 
         if ($rawIp === '') {
             $h .= '<div class="tp-empty"><div class="tp-empty-title">Lookup any IPv4 or IPv6 address</div><div class="tp-empty-sub">Inspect blacklist status, targeted platforms, and chronological history of every probe or exploit attempt.</div></div></div>';
@@ -665,10 +668,68 @@ HTML;
            . '<span class="tp-chip tp-mono">Updated: ' . self::esc($upd) . '</span></div></div>'
            . '<div class="tp-chips"><a class="tp-btn tp-btn-primary" href="/feeds/rules.txt">Download rules.txt</a>'
            . '<a class="tp-btn tp-btn-outline" href="/feeds/rules.json">JSON Feed</a></div></div>'
+           . '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px 16px;margin-bottom:16px">'
+           . '<div class="tp-kicker">INTERACTIVE RULE PLAYGROUND (TEST AGAINST ALL ' . $cnt . ' LIVE RULES)</div>'
+           . '<div class="tp-filter-row" style="margin:0">'
+           . '<input type="text" id="tg-play-path" placeholder="URL path (e.g. /.env.production or /?id=1 UNION SELECT 1)" class="tp-input tp-grow tp-mono">'
+           . '<input type="text" id="tg-play-ua" placeholder="Optional User-Agent (e.g. nuclei/3.3)" class="tp-input tp-mono" style="max-width:250px">'
+           . '<button type="button" class="tp-btn tp-btn-emerald" onclick="tgTestRule()">Test Safely</button></div>'
+           . '<div id="tg-play-out" style="margin-top:8px;font-size:13px"></div></div>'
            . '<pre class="tp-code" style="max-height:660px;overflow:auto;white-space:pre">' . self::esc($txt) . '</pre>'
+           . '<script>function tgTestRule(){var p=document.getElementById("tg-play-path").value||"/";var u=document.getElementById("tg-play-ua").value||"";var o=document.getElementById("tg-play-out");o.textContent="Testing...";fetch("/api/test-rule",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p,user_agent:u})}).then(function(r){return r.json();}).then(function(d){o.innerHTML=d.matched?"<span class=\\"tp-status-bl\\">BLOCKED</span> Matched rule: <code>"+d.rule+"</code> (normalized: <code>"+d.normalized_path+"</code>)":"<span class=\\"tp-status-ok\\">ALLOWED · CLEAN</span> Zero rules matched (normalized: <code>"+d.normalized_path+"</code>)";}).catch(function(){o.textContent="Error testing rule.";});}</script>'
            . '</div></div>';
 
         return self::shell("Master Rules ($cnt Rules) — $siteName", 'rules', $h, $siteName);
+    }
+
+    public static function renderCountriesPage(Store $store, string $pubUrl, string $siteName, string $filterCc = ''): string
+    {
+        $pubUrl = rtrim($pubUrl, '/');
+        // Ensure top active IPs have cached countries
+        $active = $store->queryBlacklist(['status' => 'blocked', 'limit' => 250]);
+        $store->resolveCountries(array_map(fn($r) => (string)$r['ip'], $active), 12);
+        $list = $store->countryBreakdown();
+
+        $h = '<div class="tp-container tp-main"><div class="tp-card tp-mb">'
+           . '<h1>Top Attacking Countries &amp; Regions</h1>'
+           . '<p class="tp-muted">Live geographic breakdown of actively blocked exploit scanners across all reporting TrapGuard servers.</p>';
+        if (!$list) {
+            $h .= '<div class="tp-empty-sm">Country statistics populate automatically as fleet servers report confirmed attacks.</div>';
+        } else {
+            $h .= '<div class="tp-chips">';
+            foreach ($list as $c) {
+                $act = ($filterCc === $c['cc']) ? ' style="border-color:#e11d48;background:#fff1f2"' : '';
+                $h .= '<a class="tp-plat-chip" href="/country/' . rawurlencode($c['cc']) . '"' . $act . '>'
+                    . Store::countryFlagHtml($c['cc']) . ' ' . self::esc($c['cc'] . ' · ' . $c['country'])
+                    . ' <span>' . (int)$c['count'] . '</span></a>';
+            }
+            $h .= '</div>';
+        }
+        $h .= '</div>';
+
+        if ($filterCc !== '') {
+            $rows = array_map(fn($r) => Store::publicIpRecord($r, false), $store->queryBlacklist(['status' => 'blocked', 'country' => $filterCc, 'limit' => 200]));
+            $h .= '<div class="tp-card"><h2>Blocked IPs from ' . Store::countryFlagHtml($filterCc) . ' ' . self::esc($filterCc) . ' (' . count($rows) . ')</h2>';
+            if (!$rows) {
+                $h .= '<div class="tp-empty-sm">No active blocked IPs from ' . self::esc($filterCc) . '.</div>';
+            } else {
+                $h .= '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>IP Address</th><th>Risk &amp; Hits</th><th>Rule &amp; Path</th><th>Last Seen (UTC)</th></tr></thead><tbody>';
+                foreach ($rows as $r) {
+                    $h .= '<tr><td><a class="tp-ip-link" href="/ip/' . rawurlencode($r['ip']) . '">' . self::esc($r['ip']) . '</a></td>'
+                        . '<td>' . self::riskBadge((int)$r['risk_score']) . ' <span class="tp-sub">' . (int)$r['hit_count'] . ' hits</span></td>'
+                        . '<td><span class="tp-rule">' . self::esc($r['last_reason']) . '</span> <code>' . self::esc($r['last_path']) . '</code></td>'
+                        . '<td class="tp-mono tp-dim tp-nowrap">' . self::esc(self::shortTs($r['last_seen'])) . '</td></tr>';
+                }
+                $h .= '</tbody></table></div>';
+            }
+            $h .= '</div>';
+        }
+        $h .= '</div>';
+        $canon = $filterCc !== '' ? "$pubUrl/country/$filterCc" : "$pubUrl/countries";
+        return self::shell(($filterCc !== '' ? "Blocked IPs from $filterCc — " : "Top Attacking Countries — ") . $siteName, 'home', $h, $siteName,
+            'Geographic breakdown of actively blocked exploit scanners and botnets across TrapGuard servers.',
+            ['pub_url' => $pubUrl, 'canonical' => $canon]
+        );
     }
 
     public static function renderFeedsPage(Store $store, string $pubUrl, string $siteName): string

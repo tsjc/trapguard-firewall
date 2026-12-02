@@ -789,6 +789,44 @@ if ($cmd eq 'lookup') {
     exit 0;
 }
 
+if ($cmd eq 'why-allowed') {
+    my $raw_ip = shift @ARGV or die "Usage: trapguard-ctl why-allowed <ip>\n";
+    my $ip = TrapGuard::IP::normalize_ip($raw_ip) or die "Invalid IP address: $raw_ip\n";
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $guard = TrapGuard::IP->new(
+        ignore_private_ips      => TrapGuard::Config::to_bool($cfg->{ignore_private_ips}),
+        respect_csf_lists       => TrapGuard::Config::to_bool($cfg->{respect_csf_lists}),
+        protect_cloudflare_ips  => TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips}),
+        protect_search_crawlers => defined $cfg->{protect_search_crawlers} ? TrapGuard::Config::to_bool($cfg->{protect_search_crawlers}) : 1,
+        cloudflare_file         => $paths->{cloudflare_file},
+        crawler_file            => File::Spec->catfile($paths->{data_dir}, 'crawler_ips.conf'),
+        csf_list_files          => $cfg->{csf_list_files},
+        allowlist_file          => $paths->{allowlist_file},
+    );
+    my ($prot, $reason) = $guard->is_protected($ip);
+    if ($prot) {
+        print "PROTECTED: $ip cannot be banned (matched: $reason)\n";
+    }
+    else {
+        print "NOT PROTECTED: $ip is eligible for blocking if it triggers a rule\n";
+    }
+    exit 0;
+}
+
+if ($cmd eq 'history') {
+    my $raw_ip = shift @ARGV or die "Usage: trapguard-ctl history <ip>\n";
+    my $ip = TrapGuard::IP::normalize_ip($raw_ip) or die "Invalid IP address: $raw_ip\n";
+    my $rows = TrapGuard::CSF::read_history($paths->{history_file}, limit => 5000, search => $ip);
+    my @hits = grep { ($_->{ip} // '') eq $ip } @{$rows};
+    print "Local TrapGuard history for $ip (" . scalar(@hits) . " event(s)):\n";
+    for my $r (@hits) {
+        printf "  %s  %-10s %-10s %-26s %s (%s)\n",
+            ($r->{iso_time} // '-'), uc($r->{action} // '-'), uc($r->{driver} // '-'),
+            ($r->{rule} // '-'), ($r->{path} // '/'), ($r->{domain} // '-');
+    }
+    exit 0;
+}
+
 if ($cmd eq 'metrics') {
     my $st    = TrapGuard::UI::daemon_status($paths);
     my $stats = TrapGuard::CSF::compute_stats($paths->{history_file});
@@ -881,6 +919,8 @@ Usage:
                                                     Export local blocked IPs in firewall/SIEM format
   trapguard-ctl audit-rules                         Audit rules for duplicates & benign URL false positives
   trapguard-ctl benchmark [--lines N]               Benchmark local LogParser + RuleEngine throughput
+  trapguard-ctl why-allowed <ip>                    Explain why an IP is protected/whitelisted
+  trapguard-ctl history <ip>                        Show complete local block history for an IP
   trapguard-ctl metrics                             Export Prometheus telemetry metrics
   trapguard-ctl bundle                              Generate redacted JSON diagnostic support bundle
   trapguard-ctl upgrade                             Safely upgrade TrapGuard from trapguardfirewall.com

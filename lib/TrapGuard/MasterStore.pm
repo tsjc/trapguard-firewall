@@ -890,10 +890,24 @@ sub update_token_state {
         my $msg = '';
 
         if ($op eq 'trust') {
-            $t->{trust_tier} = 'trusted';
-            $t->{status}     = 'active';
+            $t->{trust_tier}     = 'trusted';
+            $t->{status}         = 'active';
             $t->{suspend_reason} = '';
-            $msg = "Promoted $t->{node} ($token_id) to TRUSTED tier.";
+            # Retroactively publish existing pending verified IPs from this newly trusted server!
+            my $bl = _read_json_hash($self->{blacklist_file});
+            my $promoted_ips = 0;
+            for my $ip (keys %{$bl}) {
+                my $r = $bl->{$ip};
+                next unless ($r->{status} // '') eq 'pending';
+                if (grep { $_ eq $token_id } @{$r->{reporter_tokens} || []}) {
+                    $r->{status} = 'blocked';
+                    $r->{trusted_reports} = int($r->{trusted_reports} || 0) + 1;
+                    $r->{risk_score} = compute_risk_score($r);
+                    $promoted_ips++;
+                }
+            }
+            _write_json_hash($self->{blacklist_file}, $bl) if $promoted_ips > 0;
+            $msg = "Promoted $t->{node} ($token_id) to TRUSTED tier" . ($promoted_ips ? " and published $promoted_ips pending IP(s)." : '.');
         }
         elsif ($op eq 'probation') {
             $t->{trust_tier} = 'probation';
@@ -1036,7 +1050,7 @@ sub verify_event_evidence {
         return (0, 'invalid_honeypot_evidence');
     }
 
-    # Case B: Burst scan (require >= 15 errors in 5..600s + error HTTP status if supplied)
+    # Case B: Burst scan (per-IP >= 15 errors OR distributed /24 subnet >= 4 distinct IPs)
     if ($rule =~ /\Aburst-scan:(\d+)-errors\/(\d+)s\z/i) {
         my ($cnt, $win) = (int($1), int($2));
         return (0, 'invalid_burst_evidence') if $cnt < 15 || $win < 5 || $win > 600;
@@ -1044,6 +1058,27 @@ sub verify_event_evidence {
             return (0, 'invalid_burst_status');
         }
         return (1, '');
+    }
+    if ($rule =~ /\Aburst-scan:subnet-(\d+)-ips\/(\d+)s\z/i) {
+        my ($cnt, $win) = (int($1), int($2));
+        return (0, 'invalid_burst_evidence') if $cnt < 4 || $win < 10 || $win > 600;
+        if ($status > 0 && $status !~ /\A(?:400|401|403|404|405|429)\z/) {
+            return (0, 'invalid_burst_status');
+        }
+        return (1, '');
+    }
+    # Case B2: HTTP Method Anomaly (method in verified log_excerpt MUST match TRACE/TRACK/CONNECT)
+    if ($rule =~ /\Amethod-anomaly:(TRACE|TRACK|CONNECT)\z/i) {
+        return (1, '') if uc($method) eq uc($1);
+        return (0, 'invalid_method_anomaly_evidence');
+    }
+    # Case B3: Fake Search Crawler Spoofing (UA claims Googlebot/Bingbot from non-official IP)
+    if ($rule =~ /\Afake-crawler-spoof:(Googlebot|Bingbot)\z/i) {
+        my $want = $1;
+        if ($ua =~ /\b\Q$want\E\b/i && !TrapGuard::IP::is_search_crawler_ip($ip)) {
+            return (1, '');
+        }
+        return (0, 'invalid_fake_crawler_evidence');
     }
 
     # Case C: Path / Query / User-Agent rule verification
@@ -1227,6 +1262,12 @@ sub classify_attack {
     }
     if ($rule =~ /honeypot/i || $path =~ /tgdecoy|decoy-login-trap/i) {
         return { category => 'Decoy Admin Login Trap',     slug => 'honeypot',    severity => 'critical', desc => 'Submitted credentials to a hidden fictional admin login page' };
+    }
+    if ($rule =~ /\Amethod-anomaly:/i) {
+        return { category => 'HTTP Method / Proxy Abuse',   slug => 'method_abuse', severity => 'high',     desc => 'Sent unsolicited TRACE, TRACK, or CONNECT proxy/method abuse requests' };
+    }
+    if ($rule =~ /\Afake-crawler-spoof:/i) {
+        return { category => 'Fake Search-Bot Spoofing',    slug => 'fake_crawler', severity => 'high',     desc => 'Impersonated Googlebot or Bingbot User-Agent from an unauthorized non-search IP' };
     }
     if ($rule =~ /\Aburst-scan:/i) {
         return { category => 'Directory Burst Fuzzing',    slug => 'burst',       severity => 'high',     desc => 'Automated high-speed directory & file enumeration storm' };

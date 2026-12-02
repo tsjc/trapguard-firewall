@@ -288,6 +288,27 @@ sub process_line {
         );
     }
 
+    # 0b. Fake-Googlebot / Fake-Bingbot Spoofing Detector:
+    #     If a client claims Googlebot or bingbot in its User-Agent, verify its IP
+    #     against our official 59 Googlebot / 29 Bingbot CIDRs. Impostors get banned!
+    if (TrapGuard::Config::to_bool($self->{config}{detect_fake_crawler_spoofing})
+        && defined $entry->{user_agent} && $entry->{user_agent} ne '')
+    {
+        my $claimed = '';
+        $claimed = 'Googlebot' if $entry->{user_agent} =~ /\bGooglebot\b/i && $entry->{user_agent} !~ /Googlebot-Image|AdsBot/i;
+        $claimed = 'Bingbot'   if !$claimed && $entry->{user_agent} =~ /\bbingbot\b/i;
+        if ($claimed ne '' && !TrapGuard::IP::is_search_crawler_ip($entry->{ip}, $self->{ip_guard}{crawler_file})) {
+            $self->{matched_lines}++;
+            return $self->_dispatch_block(
+                $entry,
+                { rule => "fake-crawler-spoof:$claimed", type => 'fake_crawler', path => $norm_path_pre },
+                bypass_threshold => 1,
+                raw_line         => $line,
+                source_path      => $source_path,
+            );
+        }
+    }
+
     # 1. DECOY LOGIN HONEYPOT: any request touching the hidden decoy marker
     #    endpoint is a bot interacting with a login page no genuine visitor
     #    knows about -> immediate ban (immune to hit-threshold and burst rules)

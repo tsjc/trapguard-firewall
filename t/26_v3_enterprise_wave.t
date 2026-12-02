@@ -175,7 +175,52 @@ ok($stj->{cooldown_skips} == 5 && $stj->{subnet_bursts} >= 1 && ref($stj->{top_d
 }
 
 # ---------------------------------------------------------------------------
-# 5. Verify ROADMAP_1000_IMPROVEMENTS.md contains exactly 1,000 numbered items
+# 5. Fake-Googlebot Spoofing Detector + Master Verification + Retroactive Promote
+# ---------------------------------------------------------------------------
+my $fake_gb = '185.220.101.99 - - [02/Dec/2026:12:00:05 +0000] "GET / HTTP/1.1" 200 120 "-" "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"';
+my $rfg = $d->process_line($fake_gb, 'shop.example.com');
+is($rfg->{status}, 'blocked', 'fake Googlebot from unauthorized IP banned immediately');
+is($rfg->{record}{rule}, 'fake-crawler-spoof:Googlebot', 'rule recorded as fake-crawler-spoof:Googlebot');
+
+my $real_gb = '66.249.79.150 - - [02/Dec/2026:12:00:06 +0000] "GET / HTTP/1.1" 200 120 "-" "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"';
+my $rrg = $d->process_line($real_gb, 'shop.example.com');
+ok(!defined $rrg, 'REAL Googlebot IP 66.249.79.150 is NOT falsely flagged as spoofed');
+
+# MasterStore accepts all 3 v3 detections & retroactively publishes pending IPs when server promoted!
+require TrapGuard::MasterStore;
+require Digest::SHA;
+my $ms  = TrapGuard::MasterStore->new(data_dir => File::Spec->catdir($tmp, 'ms_v3'));
+my $reg = $ms->register_server_token({ node => 'srv-v3' }, remote_addr => '198.18.9.10');
+my $au  = $ms->authenticate_agent($reg->{token}, remote_addr => '198.18.9.10');
+my $sh  = Digest::SHA::sha256_hex('/var/log/nginx/access.log');
+
+my $ing = $ms->ingest_events([
+    { ip => '185.220.101.96', action => 'permanent', driver => 'ufw', path => '/', method => 'TRACE', status => 405, rule => 'method-anomaly:TRACE', source => 'logwatcher', log_source_hash => $sh, log_excerpt => '185.220.101.96 - - [02/Dec/2026:12:00:01 +0000] "TRACE / HTTP/1.1" 405 120 "-" "Mozilla/5.0"' },
+    { ip => '91.240.119.5',   action => 'permanent', driver => 'ufw', path => '/probe-5', method => 'GET', status => 404, rule => 'burst-scan:subnet-5-ips/60s', source => 'logwatcher', log_source_hash => $sh, log_excerpt => '91.240.119.5 - - [02/Dec/2026:12:00:02 +0000] "GET /probe-5 HTTP/1.1" 404 120 "-" "Mozilla/5.0"' },
+    { ip => '185.220.101.99', action => 'permanent', driver => 'ufw', path => '/', method => 'GET', status => 200, rule => 'fake-crawler-spoof:Googlebot', user_agent => 'Mozilla/5.0 (compatible; Googlebot/2.1)', source => 'logwatcher', log_source_hash => $sh, log_excerpt => '185.220.101.99 - - [02/Dec/2026:12:00:05 +0000] "GET / HTTP/1.1" 200 120 "-" "Mozilla/5.0 (compatible; Googlebot/2.1)"' },
+], auth => $au, remote_addr => '198.18.9.10');
+is($ing->{accepted}, 3, 'MasterStore verified & accepted method-anomaly, subnet-burst, and fake-crawler-spoof events!');
+is($ing->{rejected}, 0, 'zero v3 detections falsely rejected by Master anti-fraud');
+
+my ($pok, $pmsg) = $ms->update_token_state($reg->{token_id}, 'trust');
+ok($pok, 'promoted server to trusted') or diag($pmsg);
+like($pmsg, qr/published 3 pending IP/, 'promoting server retroactively published all 3 pending IPs');
+is(scalar(@{$ms->export_active_ips()}), 3, 'all 3 IPs now immediately live in active public blocklist!');
+
+# CLI why-allowed & history
+{
+    local $ENV{TRAPGUARD_CONFIG_DIR} = $etc;
+    local $ENV{TRAPGUARD_DATA_DIR}   = $data;
+    local $ENV{TRAPGUARD_LOG_DIR}    = $log;
+    my $ctl = File::Spec->catfile($RealBin, '..', 'bin', 'trapguard-ctl');
+    my $wa  = `$^X "$ctl" why-allowed 66.249.79.150`;
+    like($wa, qr/PROTECTED:.*search_crawler_dns/, 'why-allowed explains Googlebot protection');
+    my $hi  = `$^X "$ctl" history 185.220.101.95`;
+    like($hi, qr/185\.220\.101\.95.*1 event/, 'trapguard-ctl history shows local IP history');
+}
+
+# ---------------------------------------------------------------------------
+# 6. Verify ROADMAP_1000_IMPROVEMENTS.md contains exactly 1,000 numbered items
 # ---------------------------------------------------------------------------
 my $r1000 = TrapGuard::Config::read_text_file(File::Spec->catfile($RealBin, '..', 'ROADMAP_1000_IMPROVEMENTS.md'));
 my @items = ($r1000 =~ /^\d+\.\s+\[[ x]\]/mg);

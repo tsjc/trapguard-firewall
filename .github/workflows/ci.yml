@@ -1,0 +1,53 @@
+name: TrapGuard CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  perl-and-security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Shell syntax verification (bash -n)
+        run: |
+          bash -n install.sh install-standalone.sh install-master.sh uninstall.sh directadmin/admin/index.html
+
+      - name: Perl syntax verification (perl -c)
+        run: |
+          for f in lib/TrapGuard/*.pm bin/* whm/cgi/trapguard/index.cgi; do
+            perl -Ilib -c "$f"
+          done
+
+      - name: Daemon pre-flight config & zero-FP rules audit
+        run: |
+          TRAPGUARD_CONFIG_DIR="$PWD/config" perl bin/trapguardd --check
+          TRAPGUARD_CONFIG_DIR="$PWD/config" perl bin/trapguard-ctl audit-rules
+
+      - name: Run full 26-suite Perl TAP test harness
+        run: |
+          prove -lv t/
+
+      - name: Verify zero hardcoded secrets in repository
+        run: |
+          ! grep -rnE "gh[p]_[A-Za-z0-9]{20,}|tg[s]_[0-9a-f]{64}" --exclude-dir=.git --exclude="*.t" --exclude="*.tar.gz" .
+
+  php-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.3
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+
+      - name: PHP syntax lint (php -l)
+        run: |
+          php -l website/index.php
+          for f in website/lib/*.php; do php -l "$f"; done
