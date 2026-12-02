@@ -77,7 +77,13 @@ final class PortalViews
                 '@id'    => $pubUrl . '/#organization',
                 'name'   => $siteName,
                 'url'    => $pubUrl . '/',
-                'sameAs' => [$ghUrl],
+                'sameAs' => [$ghUrl, 'https://trentchallis.com'],
+                'founder' => [
+                    '@type'  => 'Person',
+                    'name'   => 'Trent Challis',
+                    'url'    => 'https://trentchallis.com',
+                    'sameAs' => ['https://github.com/trentchallis', 'https://x.com/trentchallis'],
+                ],
                 'logo'   => [
                     '@type'  => 'ImageObject',
                     'url'    => $pubUrl . '/assets/logo.svg',
@@ -188,7 +194,7 @@ final class PortalViews
       </div>
       <button type="button" class="tp-modal-close" onclick="tgCloseInstall()" aria-label="Close">&times;</button>
     </div>
-    <p style="margin:0 0 14px;font-size:13.5px;color:#cbd5e1">Run this single command as <code>root</code>. It automatically detects your control panel, web server, and firewall, deploys the daemon, and syncs Master Rules daily.</p>
+    <p style="margin:0 0 14px;font-size:13.5px;color:#cbd5e1">Run this single command as <code>root</code> to <strong>install or safely update</strong> TrapGuard. Re-running it on an existing server upgrades in place while preserving your config, Master token, allowlist, custom rules &amp; category toggles.</p>
     <div class="tp-modal-cmdbox">
       <code id="tg-modal-cmd">curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash</code>
       <button type="button" id="tg-modal-copy" class="tp-btn tp-btn-sm tp-btn-emerald" onclick="tgCopy(this,document.getElementById('tg-modal-cmd').textContent)">Copy Command</button>
@@ -218,7 +224,10 @@ final class PortalViews
 </div>
 <footer class="tp-footer">
   <div class="tp-container tp-footer-inner">
-    <div><strong>{$brand}</strong> &middot; Simple, effective protection against attackers. Multi-platform support across cPanel/WHM, DirectAdmin, Plesk, NGINX, Apache, LiteSpeed, Imunify360, CSF, fail2ban, nftables, UFW, firewalld &amp; iptables.</div>
+    <div>
+      <strong>{$brand}</strong> &middot; Simple, effective protection against attackers. Multi-platform support across cPanel/WHM, DirectAdmin, Plesk, NGINX, Apache, LiteSpeed, Imunify360, CSF, fail2ban, nftables, UFW, firewalld &amp; iptables.
+      <div style="margin-top:4px;font-size:12px">Created by <a href="https://trentchallis.com" target="_blank" rel="noopener noreferrer" style="font-weight:700;text-decoration:none">Trent Challis</a> (<a href="https://github.com/trentchallis" target="_blank" rel="noopener noreferrer" style="text-decoration:none">@trentchallis</a>) &middot; <a href="https://trentchallis.com" target="_blank" rel="noopener noreferrer" style="text-decoration:none">trentchallis.com</a></div>
+    </div>
     <div class="tp-footer-links">
       <a href="{$ghUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="/install">Install</a>
@@ -1059,8 +1068,8 @@ HTML;
         $h = '<div class="tp-container tp-main">';
         $h .= '<div class="tp-card tp-mb" style="background:linear-gradient(135deg,#0f172a,#1e293b);color:#f8fafc;border-color:#334155">'
             . '<div class="tp-kicker" style="color:#fda4af">ONE-COMMAND UNIVERSAL DEPLOYMENT</div>'
-            . '<h1 style="margin:0 0 8px;font-size:28px;color:#fff">Install ' . self::esc($siteName) . '</h1>'
-            . '<p style="margin:0 0 16px;color:#cbd5e1;max-width:760px">One installer automatically detects your control panel, web server, and firewall backend, deploys the zero-dependency Perl daemon, plants the safe single-file <code>/login.php</code> decoy, mints a unique per-server HMAC token, and keeps all <strong>' . $rulesN . ' Master Rules</strong> updated daily from <code>' . self::esc($pubUrl) . '/feeds/rules.txt</code>.</p>'
+            . '<h1 style="margin:0 0 8px;font-size:28px;color:#fff">Install or Update ' . self::esc($siteName) . '</h1>'
+            . '<p style="margin:0 0 16px;color:#cbd5e1;max-width:760px">One command installs TrapGuard on a fresh server <strong>or safely upgrades an existing install in place</strong> (preserving your <code>config.json</code>, Master token, allowlist, exclusions, custom rules &amp; category toggles, while backfilling new defaults and restarting the daemon).</p>'
             . '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#020617;border:1px solid #334155;border-radius:9px;padding:12px 14px">'
             . '<code style="flex:1;background:transparent;border:none;color:#38bdf8;font-size:13.5px;padding:0">' . self::esc($cmd) . '</code>'
             . '<button type="button" class="tp-btn tp-btn-sm tp-btn-primary" onclick="tgCopy(this,\'' . self::esc($cmd) . '\')">Copy Command</button>'

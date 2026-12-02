@@ -6,8 +6,11 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH
 umask 022
 
 # ============================================================================
-#  TrapGuard Universal Installer (cPanel/WHM, DirectAdmin, Imunify360 & Standalone)
-#  One-line remote install:
+#  TrapGuard Universal Installer & Updater (cPanel/WHM, DirectAdmin, Plesk & Linux)
+#  Created by Trent Challis (@trentchallis) — https://trentchallis.com
+#  Website: https://trapguardfirewall.com | GitHub: https://github.com/tsjc/trapguard-firewall
+#
+#  One-line remote install OR safe in-place update (re-run anytime!):
 #    curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash
 #
 #  Adapts automatically to your OS, control panel (cPanel/WHM, DirectAdmin,
@@ -15,11 +18,18 @@ umask 022
 #  web server stack (Apache EA4, ea-nginx, NGINX, Apache deb/rpm, LiteSpeed
 #  Enterprise, OpenLiteSpeed, Caddy), init system (systemd watchdog + cPanel
 #  chkservd), SELinux, and firewall backend:
-#    CSF -> Imunify360 -> fail2ban -> nftables -> iptables
+#    CSF -> Imunify360 -> fail2ban -> nftables -> ufw -> firewalld -> iptables
+#
+#  Safe to re-run on an existing server to upgrade TrapGuard in place:
+#    * Preserves config.json (non-destructively backfills new v4+ defaults)
+#    * Preserves your registered Master token, allowlist, exclusions & custom rules
+#    * Updates all binaries, Perl libraries, WHM/DirectAdmin plugins & systemd units
+#    * Syncs latest Master Rules and cleanly restarts trapguardd
 #
 #  Options:
+#    --upgrade / --update               Explicitly confirm in-place upgrade (auto-detected)
 #    --edition auto|cpanel|directadmin|standalone  Force platform (default: auto-detect)
-#    --driver auto|csf|imunify360|fail2ban|nftables|iptables|noop
+#    --driver auto|csf|imunify360|fail2ban|nftables|ufw|firewalld|iptables|noop
 #                                       Force ban backend (default: auto)
 #    --with-ui                          Install web dashboard (default on standalone)
 #    --no-ui                            Skip web dashboard
@@ -61,14 +71,15 @@ DOWNLOAD_BASE="${TRAPGUARD_DOWNLOAD_BASE:-https://trapguardfirewall.com}"
 
 usage_short() {
     cat <<'USAGE'
-TrapGuard Universal Installer (cPanel/WHM, DirectAdmin, Imunify360 & Standalone)
+TrapGuard Universal Installer & Updater — by Trent Challis (@trentchallis · trentchallis.com)
 
-One-line install:
+One-line install OR safe in-place upgrade (re-run anytime):
   curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash
 
 Options:
+  --upgrade | --update           (auto-detected when TrapGuard is already installed)
   --edition auto|cpanel|directadmin|standalone
-  --driver auto|csf|imunify360|fail2ban|nftables|iptables|noop
+  --driver auto|csf|imunify360|fail2ban|nftables|ufw|firewalld|iptables|noop
   --with-ui | --no-ui
   --with-honeypot | --no-honeypot
   --install-cloudflare-realip | --skip-cloudflare-realip
@@ -82,6 +93,7 @@ USAGE
 }
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --upgrade|--update)          shift ;;
         --edition)                   EDITION="$2"; shift 2 ;;
         --driver)                    FORCE_DRIVER="$2"; shift 2 ;;
         --with-ui)                   WITH_UI=1; shift ;;
@@ -171,10 +183,21 @@ selinux_label_unit() {
     fi
 }
 
+# Detect existing installation for safe, zero-loss in-place upgrades
+UPGRADE_MODE=0
+if [[ -f "$CONFIG_DIR/config.json" || -x "$INSTALL_PREFIX/bin/trapguardd" ]]; then
+    UPGRADE_MODE=1
+fi
+
 # ----------------------------------------------------------------------------
 # STEP 1 - OS, CONTROL PANEL & PERL DETECTION
 # ----------------------------------------------------------------------------
-banner "Detecting system environment"
+if [[ "$UPGRADE_MODE" -eq 1 ]]; then
+    banner "Existing TrapGuard installation detected — running safe in-place upgrade"
+    echo "    Preserving config.json, Master token, allowlist, exclusions & custom rules."
+else
+    banner "Detecting system environment"
+fi
 OS_NAME="Linux"
 if [[ -r /etc/os-release ]]; then
     # shellcheck disable=SC1091
@@ -285,7 +308,7 @@ echo "    Log dirs: ${#WATCH_DIRS[@]} directory/glob source(s), ${#WATCH_FILES[@
     echo "    WARNING: no access-log locations found; run 'trapguard-ctl discover-logs --apply' or edit $CONFIG_DIR/config.json." >&2
 
 # ----------------------------------------------------------------------------
-# STEP 3 - FIREWALL DETECTION (CSF -> Imunify360 -> fail2ban -> nftables -> iptables)
+# STEP 3 - FIREWALL DETECTION (CSF -> Imunify360 -> fail2ban -> nftables -> ufw -> firewalld -> iptables)
 # ----------------------------------------------------------------------------
 banner "Detecting firewall & security stack"
 FW_FOUND=""
@@ -297,6 +320,10 @@ elif command -v fail2ban-client >/dev/null 2>&1; then
     FW_FOUND="fail2ban"
 elif command -v nft >/dev/null 2>&1; then
     FW_FOUND="nftables"
+elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
+    FW_FOUND="ufw"
+elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    FW_FOUND="firewalld"
 elif command -v iptables >/dev/null 2>&1; then
     FW_FOUND="iptables"
 fi
@@ -335,7 +362,7 @@ install -m 0644 "$SCRIPT_DIR/README.md"              "$INSTALL_PREFIX/README.md"
 install -m 0644 "$SCRIPT_DIR/HOW_IT_WORKS.md"        "$INSTALL_PREFIX/HOW_IT_WORKS.md"
 
 if [[ -z "$WITH_UI" ]]; then
-    if [[ "$EDITION" == "standalone" ]]; then WITH_UI=1; else WITH_UI=0; fi
+    if [[ "$EDITION" == "standalone" || -f "$SYSTEMD_DIR/trapguard-web.service" ]]; then WITH_UI=1; else WITH_UI=0; fi
 fi
 if [[ "$WITH_UI" -eq 1 ]]; then
     install -m 0755 "$SCRIPT_DIR/bin/trapguard-web" "$INSTALL_PREFIX/bin/trapguard-web"
@@ -361,15 +388,18 @@ for cfg_file in config.json rules.conf allowlist.conf exclusions.conf; do
     fi
 done
 
-if [[ "$FRESH_CONFIG" -eq 1 || -n "$FORCE_DRIVER" ]]; then
+if [[ "$FRESH_CONFIG" -eq 1 || "$UPGRADE_MODE" -eq 1 || -n "$FORCE_DRIVER" ]]; then
+    # Keep a pre-upgrade safety backup of config.json
+    [[ "$UPGRADE_MODE" -eq 1 && -f "$CONFIG_DIR/config.json" ]] && cp -f "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.bak" 2>/dev/null || true
     CONFIG_JSON="$CONFIG_DIR/config.json" \
     FRESH_CONFIG="$FRESH_CONFIG" \
+    UPGRADE_MODE="$UPGRADE_MODE" \
     WATCH_DIRS_STR="$(IFS=$'\n'; echo "${WATCH_DIRS[*]-}" | sed '/^$/d' | head -12)" \
     WATCH_FILES_STR="$(IFS=$'\n'; echo "${WATCH_FILES[*]-}" | sed '/^$/d' | head -12)" \
     DRIVER="$DRIVER" \
     FORCE_DRIVER="$FORCE_DRIVER" \
-    "$PERL_BIN" <<'PATCH'
-use strict; use warnings; use JSON::PP;
+    "$PERL_BIN" -I"$INSTALL_PREFIX/lib" <<'PATCH'
+use strict; use warnings; use JSON::PP; use TrapGuard::Config ();
 my $file = $ENV{CONFIG_JSON};
 open my $fh, '<', $file or die "open $file: $!";
 local $/; my $raw = <$fh>; close $fh;
@@ -381,8 +411,17 @@ if ($ENV{FRESH_CONFIG}) {
     $cfg->{watch_files} = [@files] if @files;
     $cfg->{driver}      = $ENV{DRIVER} if $ENV{DRIVER};
 }
-elsif ($ENV{FORCE_DRIVER}) {
-    $cfg->{driver} = $ENV{FORCE_DRIVER};
+else {
+    # Non-destructive upgrade backfill: add newly introduced default keys ONLY if absent
+    my $defs = TrapGuard::Config::defaults();
+    my $added = 0;
+    for my $k (keys %{$defs}) {
+        next if exists $cfg->{$k};
+        $cfg->{$k} = $defs->{$k};
+        $added++;
+    }
+    $cfg->{driver} = $ENV{FORCE_DRIVER} if $ENV{FORCE_DRIVER};
+    print "    Backfilled $added new config default(s) while preserving all existing settings.\n" if $added > 0;
 }
 open my $out, '>', "$file.tmp" or die "write tmp: $!";
 print {$out} JSON::PP->new->utf8->canonical->pretty->encode($cfg);
@@ -395,16 +434,25 @@ fi
 # ----------------------------------------------------------------------------
 # STEP 5b - UNIQUE PER-SERVER TOKEN REGISTRATION & DAILY MASTER RULES SYNC
 # ----------------------------------------------------------------------------
+EXISTING_TOKEN_ID=""
+if [[ -f "$CONFIG_DIR/config.json" ]]; then
+    EXISTING_TOKEN_ID="$("$PERL_BIN" -MJSON::PP -e 'local $/; open my $f,"<","'"$CONFIG_DIR/config.json"'"; my $c=eval{JSON::PP->new->utf8->decode(<$f>)}||{}; print $c->{master_token_id}//"" if ($c->{master_api_key}//"") ne ""' 2>/dev/null || true)"
+fi
 if [[ "$NO_MASTER_REG" -eq 0 ]]; then
-    banner "Provisioning unique per-server token with TrapGuard Master"
-    REG_ARGS=()
-    [[ -n "$MASTER_URL" ]]     && REG_ARGS+=(--master-url "$MASTER_URL")
-    [[ -n "$ENROLLMENT_KEY" ]] && REG_ARGS+=(--enrollment-key "$ENROLLMENT_KEY")
-    if "$INSTALL_PREFIX/bin/trapguard-ctl" register "${REG_ARGS[@]}"; then
-        chmod 0600 "$CONFIG_DIR/config.json"
+    if [[ -n "$EXISTING_TOKEN_ID" && -z "$ENROLLMENT_KEY" ]]; then
+        banner "Master registration"
+        echo "    Preserved existing registered server token ($EXISTING_TOKEN_ID)."
     else
-        echo "    Note: Master server unreachable right now; daemon will keep protecting locally"
-        echo "          and retry automatic token registration hourly."
+        banner "Provisioning unique per-server token with TrapGuard Master"
+        REG_ARGS=()
+        [[ -n "$MASTER_URL" ]]     && REG_ARGS+=(--master-url "$MASTER_URL")
+        [[ -n "$ENROLLMENT_KEY" ]] && REG_ARGS+=(--enrollment-key "$ENROLLMENT_KEY")
+        if "$INSTALL_PREFIX/bin/trapguard-ctl" register "${REG_ARGS[@]}"; then
+            chmod 0600 "$CONFIG_DIR/config.json"
+        else
+            echo "    Note: Master server unreachable right now; daemon will keep protecting locally"
+            echo "          and retry automatic token registration hourly."
+        fi
     fi
 fi
 
@@ -643,10 +691,21 @@ fi
 # ----------------------------------------------------------------------------
 # STEP 10 - HONEYPOT & CLOUDFLARE FORWARDED REAL-IP CHECK
 # ----------------------------------------------------------------------------
+if [[ -z "$WITH_HONEYPOT" && "$UPGRADE_MODE" -eq 1 && -f "$CONFIG_DIR/config.json" ]]; then
+    HP_CUR="$("$PERL_BIN" -MJSON::PP -e 'local $/; open my $f,"<","'"$CONFIG_DIR/config.json"'"; my $c=eval{JSON::PP->new->utf8->decode(<$f>)}||{}; print(defined $c->{honeypot_enabled} && !$c->{honeypot_enabled} ? 0 : 1)' 2>/dev/null || echo 1)"
+    WITH_HONEYPOT="$HP_CUR"
+fi
 if [[ "$WITH_HONEYPOT" != "0" ]]; then
-    banner "Deploying single-file decoy /login.php honeypot"
+    banner "Deploying / verifying single-file decoy /login.php honeypot"
     echo "    (domains with WordPress, existing login.php, or real admin/login surfaces are skipped automatically)"
     "$INSTALL_PREFIX/bin/trapguard-honeypot" install || true
+fi
+
+if [[ "$UPGRADE_MODE" -eq 1 && "$CF_REALIP_MODE" == "prompt" ]]; then
+    # Keep re-run upgrades 100% non-interactive; refresh crawler & Cloudflare IP lists silently
+    "$INSTALL_PREFIX/bin/trapguard-ctl" sync-crawlers   >/dev/null 2>&1 || true
+    "$INSTALL_PREFIX/bin/trapguard-ctl" sync-cloudflare >/dev/null 2>&1 || true
+    CF_REALIP_MODE="no"
 fi
 
 if [[ "$CF_REALIP_MODE" != "no" ]]; then
@@ -684,7 +743,11 @@ banner "Running post-install health check (trapguard-ctl doctor)"
 sleep 1
 "$INSTALL_PREFIX/bin/trapguard-ctl" doctor || true
 
-banner "Installation summary"
+if [[ "$UPGRADE_MODE" -eq 1 ]]; then
+    banner "Upgrade summary (in-place update complete)"
+else
+    banner "Installation summary"
+fi
 echo "    Edition:        $EDITION ($PANEL_NAME)"
 echo "    Web servers:    ${WEBSERVERS[*]:-unknown}"
 echo "    Ban backend:    $DRIVER"
@@ -711,4 +774,10 @@ if [[ "$WITH_HONEYPOT" != "0" ]]; then
     echo "    Honeypot:       trapguard-honeypot status"
 fi
 echo ""
-echo "TrapGuard is installed and protecting. Tail live activity: tail -f $LOG_DIR/trapguard.log"
+if [[ "$UPGRADE_MODE" -eq 1 ]]; then
+    echo "TrapGuard has been upgraded in place and restarted cleanly. Re-run install.sh anytime to update."
+else
+    echo "TrapGuard is installed and protecting. Re-run install.sh anytime to upgrade in place."
+fi
+echo "Tail live activity: tail -f $LOG_DIR/trapguard.log"
+echo "Created by Trent Challis (@trentchallis) — https://trentchallis.com"

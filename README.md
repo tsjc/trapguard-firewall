@@ -76,7 +76,7 @@ trapguard-ctl audit-rules                               # Verify 0 errors & 0 fa
 
 ## One Installer for Everything
 
-Install TrapGuard on any Linux server (cPanel/WHM, DirectAdmin, Plesk, CyberPanel, or standalone) with a single command:
+Install **or safely update** TrapGuard on any Linux server (cPanel/WHM, DirectAdmin, Plesk, CyberPanel, or standalone) with a single command — **re-run the exact same command anytime to upgrade in place** while preserving your `config.json`, Master token, allowlist, exclusions, custom rules, and category toggles:
 
 ```bash
 curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash
@@ -305,3 +305,10 @@ Anywhere with Perl 5 (no cPanel/root needed):
 ```bash
 prove -lv t/
 ```
+
+## Author & Credits
+
+Created and maintained by **Trent Challis** ([@trentchallis](https://github.com/trentchallis) · [trentchallis.com](https://trentchallis.com)).
+
+Licensed under the [MIT License](LICENSE).
+
