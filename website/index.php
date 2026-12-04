@@ -21,13 +21,27 @@ $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
 if ($scheme === 'https') {
     header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 }
-$host   = (string)($_SERVER['HTTP_HOST'] ?? 'trapguardfirewall.com');
-$pubUrl = $scheme . '://' . preg_replace('/[^A-Za-z0-9.\-:]/', '', $host);
+$rawHost = strtolower(trim((string)($_SERVER['HTTP_HOST'] ?? 'trapguardfirewall.com')));
+$rawHost = (string)preg_replace('/:\d+$/', '', $rawHost);
+$safeHost = preg_match('/^(?:www\.)?trapguardfirewall\.com$|^(?:localhost|127\.0\.0\.1)$/', $rawHost)
+    ? $rawHost
+    : 'trapguardfirewall.com';
+$pubUrl = $scheme . '://' . $safeHost;
 
 $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
 $uri    = (string)($_SERVER['REQUEST_URI'] ?? '/');
 $path   = parse_url($uri, PHP_URL_PATH) ?: '/';
 $path   = '/' . ltrim($path, '/');
+
+// CORS preflight support for browser-based security dashboards calling public JSON APIs/feeds
+if ($method === 'OPTIONS' && (str_starts_with($path, '/api/') || str_starts_with($path, '/feeds/') || $path === '/openapi.json')) {
+    http_response_code(204);
+    header('Access-Control-Allow-Origin: *');
+    header('Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS');
+    header('Access-Control-Allow-Headers: Content-Type, Authorization');
+    header('Access-Control-Max-Age: 86400');
+    exit;
+}
 
 // Real client IP: NEVER blindly trust X-Forwarded-For or CF-Connecting-IP.
 // Only unwrap CF-Connecting-IP when REMOTE_ADDR is verified to be an official Cloudflare edge!
@@ -64,11 +78,20 @@ function isAdminAuthed(string $adminToken): array
 
 function sendJson(int $code, array $data, bool $cors = false, array $extraHeaders = []): never
 {
+    $body = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
-    if ($cors) header('Access-Control-Allow-Origin: *');
+    header('Content-Length: ' . strlen($body));
+    if ($cors) {
+        header('Access-Control-Allow-Origin: *');
+        header('Cross-Origin-Resource-Policy: cross-origin');
+    } else {
+        header('Cache-Control: no-store');
+    }
     foreach ($extraHeaders as $h) header($h);
-    echo json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'HEAD') {
+        echo $body;
+    }
     exit;
 }
 
@@ -76,15 +99,26 @@ function sendCachedBody(string $contentType, string $body, int $maxAge = 60, boo
 {
     $tag = '"' . ($etag ?: hash('sha256', $body)) . '"';
     header('Content-Type: ' . $contentType);
-    if ($cors) header('Access-Control-Allow-Origin: *');
+    if ($cors) {
+        header('Access-Control-Allow-Origin: *');
+        header('Cross-Origin-Resource-Policy: cross-origin');
+    }
     header('Cache-Control: public, max-age=' . $maxAge);
     header('ETag: ' . $tag);
+    header('Content-Length: ' . strlen($body));
     $inm = trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''));
-    if ($inm !== '' && ($inm === $tag || $inm === 'W/' . $tag)) {
-        http_response_code(304);
-        exit;
+    if ($inm !== '') {
+        foreach (explode(',', $inm) as $cand) {
+            $c = trim($cand);
+            if ($c === '*' || $c === $tag || $c === 'W/' . $tag || preg_replace('/^W\//', '', $c) === $tag) {
+                http_response_code(304);
+                exit;
+            }
+        }
     }
-    echo $body;
+    if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'HEAD') {
+        echo $body;
+    }
     exit;
 }
 
@@ -115,13 +149,14 @@ if ($path === '/feeds/rules.txt' || $path === '/feeds/rules.conf') {
 
 if ($path === '/feeds/rules.json') {
     [$txt, $meta] = $store->getMasterRules();
-    sendJson(200, [
+    $body = json_encode([
         'service'    => $siteName,
         'sha256'     => (string)($meta['sha256'] ?? ''),
         'rule_count' => (int)($meta['rule_count'] ?? 0),
         'updated_at' => (string)($meta['updated_at'] ?? ''),
         'rules_text' => $txt,
-    ], true);
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 300, true, (string)($meta['sha256'] ?? ''));
 }
 
 if ($path === '/feeds/blocklist.txt' || $path === '/api/v1/blacklist.txt') {
@@ -130,6 +165,85 @@ if ($path === '/feeds/blocklist.txt' || $path === '/api/v1/blacklist.txt') {
          . "# Compatible with CSF /etc/csf/csf.blocklists and ipset\n"
          . ($ips ? implode("\n", $ips) . "\n" : '');
     sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
+}
+
+if ($path === '/feeds/ipv4.txt') {
+    $ips = array_values(array_filter($store->exportActiveIps(), fn($ip) => !str_contains($ip, ':')));
+    $out = "# $siteName — Active IPv4-Only Exploit Blocklist (" . count($ips) . " IPv4s)\n"
+         . ($ips ? implode("\n", $ips) . "\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
+}
+
+if ($path === '/feeds/ipv6.txt') {
+    $ips = array_values(array_filter($store->exportActiveIps(), fn($ip) => str_contains($ip, ':')));
+    $out = "# $siteName — Active IPv6-Only Exploit Blocklist (" . count($ips) . " IPv6s)\n"
+         . ($ips ? implode("\n", $ips) . "\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
+}
+
+if ($path === '/feeds/haproxy.lst') {
+    $ips = $store->exportActiveIps();
+    $out = "# $siteName — HAProxy ACL Blocklist (" . count($ips) . " IPs)\n"
+         . "# Usage: acl trapguard_bad src -f /etc/haproxy/trapguard.lst && http-request deny if trapguard_bad\n"
+         . ($ips ? implode("\n", $ips) . "\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
+}
+
+if ($path === '/feeds/caddy.txt') {
+    $ips = array_slice($store->exportActiveIps(), 0, 2000);
+    $out = "# $siteName — Caddy remote_ip Matcher Blocklist (" . count($ips) . " IPs)\n"
+         . "@trapguard_blocked {\n"
+         . ($ips ? "    remote_ip " . implode(' ', $ips) . "\n" : "    # no active IPs\n")
+         . "}\nrespond @trapguard_blocked 403\n";
+    sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
+}
+
+if ($path === '/feeds/fail2ban.txt') {
+    $ips = $store->exportActiveIps();
+    $out = "# $siteName — fail2ban / ipset Import Feed (" . count($ips) . " IPs)\n"
+         . "# Example: xargs -r -n1 fail2ban-client set trapguard banip < fail2ban.txt\n"
+         . ($ips ? implode("\n", $ips) . "\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
+}
+
+if ($path === '/feeds/asn-top.json') {
+    $asns = $store->topAsns(25);
+    $body = json_encode([
+        'service'  => $siteName,
+        'count'    => count($asns),
+        'utc_time' => gmdate('Y-m-d\TH:i:s\Z'),
+        'items'    => $asns,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 120, true);
+}
+
+if (preg_match('#^/feeds/daily/(\d{4}-\d{2}-\d{2})\.json$#', $path, $dm)) {
+    $date   = $dm[1];
+    $events = $store->readDay($date, ['public' => true, 'limit' => 500]);
+    $pubEvs = array_map(static function (array $ev): array {
+        $sp  = Store::sanitizePublicPath((string)($ev['path'] ?? '/'), (string)($ev['domain'] ?? ''));
+        $cls = Store::classifyAttack((string)($ev['rule'] ?? ''), $sp, (string)($ev['user_agent'] ?? ''));
+        return [
+            'iso_time'   => (string)($ev['iso_time'] ?? ''),
+            'ip'         => (string)($ev['ip'] ?? ''),
+            'platform'   => (string)($ev['platform'] ?? 'Linux'),
+            'action'     => (string)($ev['action'] ?? ''),
+            'category'   => $cls['category'],
+            'severity'   => $cls['severity'],
+            'method'     => (string)($ev['method'] ?? 'GET'),
+            'path'       => $sp,
+            'status'     => (int)($ev['status'] ?? 0),
+            'rule'       => (string)($ev['rule'] ?? ''),
+            'user_agent' => (string)($ev['user_agent'] ?? ''),
+        ];
+    }, $events);
+    $body = json_encode([
+        'service' => $siteName,
+        'date'    => $date,
+        'count'   => count($pubEvs),
+        'events'  => $pubEvs,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 60, true);
 }
 
 if ($path === '/feeds/nginx-deny.txt' || $path === '/feeds/nginx.conf') {
@@ -150,21 +264,19 @@ if ($path === '/feeds/apache-deny.txt' || $path === '/feeds/apache.conf') {
 if ($path === '/feeds/blocklist.json' || $path === '/api/v1/blacklist.json') {
     $raw = $store->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
     $pub = array_map(fn($r) => Store::publicIpRecord($r, false), $raw);
-    sendJson(200, ['service' => $siteName, 'count' => count($pub), 'items' => $pub], true);
+    $body = json_encode(['service' => $siteName, 'count' => count($pub), 'items' => $pub], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 60, true);
 }
 
 if ($path === '/feeds/blocklist.csv') {
     $raw = $store->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
-    header('Content-Type: text/csv; charset=utf-8');
-    header('Access-Control-Allow-Origin: *');
-    header('Cache-Control: public, max-age=60');
-    echo "ip,status,risk_score,hit_count,first_seen,last_seen,categories,last_reason\n";
+    $lines = ["ip,status,risk_score,hit_count,first_seen,last_seen,categories,last_reason,last_path"];
     foreach ($raw as $r) {
         $p = Store::publicIpRecord($r, false);
-        $cols = [$p['ip'], $p['status'], (string)$p['risk_score'], (string)$p['hit_count'], $p['first_seen'], $p['last_seen'], implode('|', $p['categories']), $p['last_reason']];
-        echo implode(',', array_map(fn($v) => '"' . str_replace('"', '""', $v) . '"', $cols)) . "\n";
+        $cols = [$p['ip'], $p['status'], (string)$p['risk_score'], (string)$p['hit_count'], $p['first_seen'], $p['last_seen'], implode('|', $p['categories']), $p['last_reason'], $p['last_path']];
+        $lines[] = implode(',', array_map(fn($v) => '"' . str_replace('"', '""', $v) . '"', $cols));
     }
-    exit;
+    sendCachedBody('text/csv; charset=utf-8', implode("\n", $lines) . "\n", 60, true);
 }
 
 if ($path === '/feeds/blocklist-detailed.txt') {
@@ -254,40 +366,30 @@ if ($path === '/feeds/nftables.txt') {
     $ips = $store->exportActiveIps();
     $v4 = array_values(array_filter($ips, fn($ip) => !str_contains($ip, ':')));
     $v6 = array_values(array_filter($ips, fn($ip) => str_contains($ip, ':')));
-    header('Content-Type: text/plain; charset=utf-8');
-    header('Access-Control-Allow-Origin: *');
-    header('Cache-Control: public, max-age=60');
-    echo "# $siteName — Native Linux nftables O(1) Hash-Set (" . count($ips) . " IPs)\n";
-    echo "add table inet trapguard_feed\n";
-    echo "add set inet trapguard_feed blocked_v4 { type ipv4_addr; }\n";
-    echo "add set inet trapguard_feed blocked_v6 { type ipv6_addr; }\n";
-    echo "flush set inet trapguard_feed blocked_v4\n";
-    echo "flush set inet trapguard_feed blocked_v6\n";
-    if ($v4) echo 'add element inet trapguard_feed blocked_v4 { ' . implode(', ', $v4) . " }\n";
-    if ($v6) echo 'add element inet trapguard_feed blocked_v6 { ' . implode(', ', $v6) . " }\n";
-    exit;
+    $out = "# $siteName — Native Linux nftables O(1) Hash-Set (" . count($ips) . " IPs)\n"
+         . "add table inet trapguard_feed\n"
+         . "add set inet trapguard_feed blocked_v4 { type ipv4_addr; }\n"
+         . "add set inet trapguard_feed blocked_v6 { type ipv6_addr; }\n"
+         . "flush set inet trapguard_feed blocked_v4\n"
+         . "flush set inet trapguard_feed blocked_v6\n"
+         . ($v4 ? 'add element inet trapguard_feed blocked_v4 { ' . implode(', ', $v4) . " }\n" : '')
+         . ($v6 ? 'add element inet trapguard_feed blocked_v6 { ' . implode(', ', $v6) . " }\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
 }
 
 if ($path === '/feeds/ipset.txt') {
     $ips = $store->exportActiveIps();
     $v4 = array_values(array_filter($ips, fn($ip) => !str_contains($ip, ':')));
-    header('Content-Type: text/plain; charset=utf-8');
-    header('Access-Control-Allow-Origin: *');
-    header('Cache-Control: public, max-age=60');
-    echo "create trapguard_feed hash:ip family inet hashsize 4096 maxelem 131072 -exist\n";
-    echo "flush trapguard_feed\n";
-    foreach ($v4 as $ip) echo "add trapguard_feed $ip -exist\n";
-    exit;
+    $out = "create trapguard_feed hash:ip family inet hashsize 4096 maxelem 131072 -exist\nflush trapguard_feed\n";
+    foreach ($v4 as $ip) $out .= "add trapguard_feed $ip -exist\n";
+    sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
 }
 
 if ($path === '/feeds/cloudflare-waf.txt') {
     $ips = array_slice($store->exportActiveIps(), 0, 500);
-    header('Content-Type: text/plain; charset=utf-8');
-    header('Access-Control-Allow-Origin: *');
-    header('Cache-Control: public, max-age=60');
-    echo "# $siteName — Cloudflare WAF Custom Rule Expression (up to 500 newest IPs)\n";
-    echo $ips ? '(ip.src in {' . implode(' ', $ips) . "})\n" : "# No active IPs yet\n";
-    exit;
+    $out = "# $siteName — Cloudflare WAF Custom Rule Expression (up to 500 newest IPs)\n"
+         . ($ips ? '(ip.src in {' . implode(' ', $ips) . "})\n" : "# No active IPs yet\n");
+    sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
 }
 
 if ($path === '/feeds/cidr24.txt') {
@@ -337,19 +439,28 @@ if ($path === '/feeds/stix2.json') {
             'confidence'      => (int)$p['risk_score'],
         ];
     }
-    sendJson(200, [
+    $stixBody = json_encode([
         'type'    => 'bundle',
         'id'      => 'bundle--' . substr(hash('sha256', $siteName), 0, 8) . '-4000-a000-000000000001',
         'objects' => $objs,
-    ], true);
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $stixBody, 60, true);
 }
 
 if ($path === '/metrics') {
     $stats = $store->computeStats();
+    $ipv   = $store->ipVersionStats();
+    $intel = $store->intelStats();
     [, $rmeta] = $store->getMasterRules();
     $out = "# HELP trapguard_master_active_blacklisted Active confirmed hostile IPs\n"
          . "# TYPE trapguard_master_active_blacklisted gauge\n"
          . "trapguard_master_active_blacklisted " . (int)$stats['active_blacklisted'] . "\n"
+         . "# TYPE trapguard_master_active_ipv4 gauge\n"
+         . "trapguard_master_active_ipv4 " . (int)$ipv['ipv4'] . "\n"
+         . "# TYPE trapguard_master_active_ipv6 gauge\n"
+         . "trapguard_master_active_ipv6 " . (int)$ipv['ipv6'] . "\n"
+         . "# TYPE trapguard_master_open_proxies gauge\n"
+         . "trapguard_master_open_proxies " . (int)($intel['open_proxy_ips'] ?? 0) . "\n"
          . "# TYPE trapguard_master_pending_ips gauge\n"
          . "trapguard_master_pending_ips " . (int)($stats['pending_ips'] ?? 0) . "\n"
          . "# TYPE trapguard_master_today_blocks gauge\n"
@@ -362,31 +473,26 @@ if ($path === '/metrics') {
          . "trapguard_master_connected_nodes " . (int)$stats['connected_nodes'] . "\n"
          . "# TYPE trapguard_master_blocked_submitters gauge\n"
          . "trapguard_master_blocked_submitters " . (int)($stats['blocked_submitters'] ?? 0) . "\n";
-    header('Content-Type: text/plain; version=0.0.4; charset=utf-8');
-    header('Cache-Control: public, max-age=30');
-    echo $out;
-    exit;
+    sendCachedBody('text/plain; version=0.0.4; charset=utf-8', $out, 30, true);
 }
 
 if ($path === '/feeds/recent.xml') {
     $raw = $store->queryBlacklist(['status' => 'blocked', 'limit' => 50]);
-    header('Content-Type: application/rss+xml; charset=utf-8');
-    header('Cache-Control: public, max-age=120');
     $esc = fn(string $s): string => htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-    echo '<?xml version="1.0" encoding="UTF-8"?>' . "\n<rss version=\"2.0\"><channel>\n";
-    echo '<title>' . $esc("$siteName — Live Exploit Blocklist") . "</title>\n";
-    echo '<link>' . $esc($pubUrl) . "/</link>\n";
-    echo '<description>Real-time cross-platform web exploit intelligence feed.</description>' . "\n";
+    $xml = '<?xml version="1.0" encoding="UTF-8"?>' . "\n<rss version=\"2.0\"><channel>\n"
+         . '<title>' . $esc("$siteName — Live Exploit Blocklist") . "</title>\n"
+         . '<link>' . $esc($pubUrl) . "/</link>\n"
+         . "<description>Real-time cross-platform web exploit intelligence feed.</description>\n";
     foreach ($raw as $r) {
         $p = Store::publicIpRecord($r, false);
         $link = $pubUrl . '/ip/' . rawurlencode($p['ip']);
-        echo "<item><title>" . $esc($p['ip'] . ' — ' . implode(', ', $p['categories']) . " (Risk {$p['risk_score']}/100)") . "</title>"
-           . "<link>" . $esc($link) . "</link><guid>" . $esc($link . '#' . $p['last_seen']) . "</guid>"
-           . "<description>" . $esc("Rule: {$p['last_reason']} | Path: {$p['last_path']} | Platforms: " . implode(', ', $p['platforms'])) . "</description>"
-           . "</item>\n";
+        $xml .= "<item><title>" . $esc($p['ip'] . ' — ' . implode(', ', $p['categories']) . " (Risk {$p['risk_score']}/100)") . "</title>"
+              . "<link>" . $esc($link) . "</link><guid>" . $esc($link . '#' . $p['last_seen']) . "</guid>"
+              . "<description>" . $esc("Rule: {$p['last_reason']} | Path: {$p['last_path']} | Platforms: " . implode(', ', $p['platforms'])) . "</description>"
+              . "</item>\n";
     }
-    echo "</channel></rss>\n";
-    exit;
+    $xml .= "</channel></rss>\n";
+    sendCachedBody('application/rss+xml; charset=utf-8', $xml, 120, true);
 }
 
 if ($path === '/badge.svg') {
@@ -398,13 +504,55 @@ if ($path === '/badge.svg') {
     $fgL   = $light ? '#0f172a' : '#ffffff';
     $bgR   = $light ? '#10b981' : '#e11d48';
     $fgR   = $light ? '#022c22' : '#ffffff';
-    header('Content-Type: image/svg+xml; charset=utf-8');
-    header('Cache-Control: public, max-age=120');
-    echo '<svg xmlns="http://www.w3.org/2000/svg" width="248" height="22" role="img" aria-label="TrapGuard Firewall: ' . htmlspecialchars($lbl, ENT_XML1) . '">'
-       . '<rect width="120" height="22" rx="4" fill="' . $bgL . '"/><rect x="116" width="132" height="22" rx="4" fill="' . $bgR . '"/>'
-       . '<text x="60" y="15" text-anchor="middle" fill="' . $fgL . '" font-family="Verdana,sans-serif" font-size="11" font-weight="700">TrapGuard Live</text>'
-       . '<text x="182" y="15" text-anchor="middle" fill="' . $fgR . '" font-family="Verdana,sans-serif" font-size="11" font-weight="700">' . htmlspecialchars($lbl, ENT_XML1) . '</text></svg>';
-    exit;
+    $svg = '<svg xmlns="http://www.w3.org/2000/svg" width="248" height="22" role="img" aria-label="TrapGuard Firewall: ' . htmlspecialchars($lbl, ENT_XML1) . '">'
+         . '<rect width="120" height="22" rx="4" fill="' . $bgL . '"/><rect x="116" width="132" height="22" rx="4" fill="' . $bgR . '"/>'
+         . '<text x="60" y="15" text-anchor="middle" fill="' . $fgL . '" font-family="Verdana,sans-serif" font-size="11" font-weight="700">TrapGuard Live</text>'
+         . '<text x="182" y="15" text-anchor="middle" fill="' . $fgR . '" font-family="Verdana,sans-serif" font-size="11" font-weight="700">' . htmlspecialchars($lbl, ENT_XML1) . '</text></svg>';
+    sendCachedBody('image/svg+xml; charset=utf-8', $svg, 120, true);
+}
+
+if ($path === '/openapi.json') {
+    $spec = [
+        'openapi' => '3.1.0',
+        'info'    => [
+            'title'       => "$siteName Public Threat Intelligence API",
+            'version'     => '5.1.0',
+            'description' => 'Real-time privacy-sanitized exploit blocklist, IP reputation lookup, bulk check, daily logs, and multi-firewall blocklist feeds.',
+            'contact'     => ['url' => "$pubUrl/support"],
+            'license'     => ['name' => 'MIT', 'url' => 'https://github.com/tsjc/trapguard-firewall/blob/main/LICENSE'],
+        ],
+        'servers' => [['url' => $pubUrl]],
+        'paths'   => [
+            '/api/stats'                => ['get' => ['summary' => 'Global threat stats, top countries, top ASNs, IPv4/IPv6 split & whitelist sync status']],
+            '/api/check/{ip}'           => ['get' => ['summary' => 'Compact single-IP reputation & proxy check', 'parameters' => [['name' => 'ip', 'in' => 'path', 'required' => true, 'schema' => ['type' => 'string']]]]],
+            '/api/lookup'               => ['get' => ['summary' => 'Full IP dossier & privacy-sanitized attack history', 'parameters' => [['name' => 'ip', 'in' => 'query', 'required' => true, 'schema' => ['type' => 'string']]]]],
+            '/api/bulk-lookup'          => ['post' => ['summary' => 'Bulk check up to 50 IPv4/IPv6 addresses in one request']],
+            '/api/rules/categories'     => ['get' => ['summary' => 'List toggleable Master Rule categories and rule counts']],
+            '/api/test-rule'            => ['post' => ['summary' => 'Evaluate a URL path and User-Agent against live Master Rules']],
+            '/feeds/blocklist.txt'      => ['get' => ['summary' => 'Plaintext / CSF active hostile IP blocklist']],
+            '/feeds/ipv4.txt'           => ['get' => ['summary' => 'Plaintext active IPv4-only blocklist']],
+            '/feeds/ipv6.txt'           => ['get' => ['summary' => 'Plaintext active IPv6-only blocklist']],
+            '/feeds/blocklist.json'     => ['get' => ['summary' => 'Structured JSON active blocklist (privacy-sanitized)']],
+            '/feeds/blocklist.csv'      => ['get' => ['summary' => 'CSV active blocklist export']],
+            '/feeds/blocklist-detailed.txt' => ['get' => ['summary' => 'Annotated plaintext blocklist with Country, Proxy & ISP']],
+            '/feeds/nftables.txt'       => ['get' => ['summary' => 'Linux nftables O(1) hash-set ruleset']],
+            '/feeds/ipset.txt'          => ['get' => ['summary' => 'Linux ipset restore feed']],
+            '/feeds/nginx-deny.txt'     => ['get' => ['summary' => 'NGINX deny directives']],
+            '/feeds/apache-deny.txt'    => ['get' => ['summary' => 'Apache 2.4 Require not ip block']],
+            '/feeds/haproxy.lst'        => ['get' => ['summary' => 'HAProxy ACL IP list']],
+            '/feeds/caddy.txt'          => ['get' => ['summary' => 'Caddy remote_ip matcher block']],
+            '/feeds/fail2ban.txt'       => ['get' => ['summary' => 'fail2ban / ipset plaintext import feed']],
+            '/feeds/cloudflare-waf.txt' => ['get' => ['summary' => 'Cloudflare WAF expression (newest 500 IPs)']],
+            '/feeds/cidr24.txt'         => ['get' => ['summary' => 'Hostile /24 subnets (>= 3 active IPs)']],
+            '/feeds/stix2.json'         => ['get' => ['summary' => 'STIX 2.1 threat intelligence bundle']],
+            '/feeds/asn-top.json'       => ['get' => ['summary' => 'Top attacking ASNs and networks']],
+            '/feeds/daily/{date}.json'  => ['get' => ['summary' => 'Privacy-sanitized daily UTC attack log (YYYY-MM-DD)']],
+            '/feeds/rules.txt'          => ['get' => ['summary' => 'Daily Master Rules plaintext feed']],
+            '/feeds/whitelisted-bots.txt' => ['get' => ['summary' => 'Official Search, AI Bot & Cloudflare whitelist CIDRs']],
+            '/metrics'                  => ['get' => ['summary' => 'Prometheus metrics exposition']],
+        ],
+    ];
+    sendCachedBody('application/json; charset=utf-8', json_encode($spec, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", 600, true);
 }
 
 if ($path === '/.well-known/security.txt') {
@@ -487,6 +635,9 @@ if ($path === '/sitemap.xml') {
         ['/cpanel-plugin',  'weekly',  '0.9'],
         ['/rules',   'daily',   '0.9'],
         ['/feeds',   'daily',   '0.8'],
+        ['/countries','hourly', '0.8'],
+        ['/stats',   'hourly',  '0.8'],
+        ['/docs/api','weekly',  '0.8'],
         ['/lookup',  'weekly',  '0.8'],
         ['/bulk',    'weekly',  '0.7'],
         ['/daily',   'daily',   '0.8'],
@@ -494,6 +645,7 @@ if ($path === '/sitemap.xml') {
         ['/support', 'monthly', '0.6'],
         ['/privacy', 'monthly', '0.5'],
         ['/appeal',  'monthly', '0.5'],
+        ['/openapi.json', 'weekly', '0.6'],
     ];
     foreach ($core as [$u, $freq, $prio]) {
         echo '<url><loc>' . $esc($pubUrl . $u) . "</loc><lastmod>$today</lastmod><changefreq>$freq</changefreq><priority>$prio</priority></url>\n";
@@ -508,22 +660,38 @@ if ($path === '/sitemap.xml') {
     exit;
 }
 
-if ($path === '/api/stats') {
+if ($path === '/api/stats' || $path === '/feeds/summary.json') {
     $stats = $store->computeStats();
+    $ipv   = $store->ipVersionStats();
     [, $rmeta] = $store->getMasterRules();
-    sendJson(200, [
+    $body = json_encode([
         'service'            => $siteName,
         'active_blacklisted' => $stats['active_blacklisted'],
+        'ipv4_count'         => $ipv['ipv4'],
+        'ipv6_count'         => $ipv['ipv6'],
         'today_blocks'       => $stats['today_blocks'],
         'total_hits'         => $stats['total_hits'],
         'connected_nodes'    => $stats['connected_nodes'],
         'master_rules_count' => (int)($rmeta['rule_count'] ?? 0),
         'master_rules_sha256'=> (string)($rmeta['sha256'] ?? ''),
         'top_countries'      => array_slice($store->countryBreakdown(), 0, 10),
+        'top_asns'           => $store->topAsns(10),
+        'top_paths'          => $store->topPaths(10),
+        'top_subnets'        => $store->topSubnets(10),
+        'daily_trend_14d'    => $store->dailyTrend(14),
         'ip_intel'           => $store->intelStats(),
         'whitelists'         => $store->whitelistSyncMeta(),
         'utc_time'           => gmdate('Y-m-d\TH:i:s\Z'),
-    ], true);
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 60, true);
+}
+
+if (preg_match('#^/api/check/(.+)$#', $path, $cm)) {
+    [$rlOk, $rlRem] = $store->checkPublicApiRateLimit($peerIp);
+    if (!$rlOk) sendJson(429, ['valid' => false, 'error' => 'rate_limit_exceeded'], true, ['Retry-After: 60']);
+    $res = $store->quickCheckIp(rawurldecode($cm[1]));
+    if (!$res['valid']) sendJson(400, ['valid' => false, 'error' => 'invalid_ip'], true);
+    sendJson(200, $res, true, ['Cache-Control: public, max-age=30', 'X-RateLimit-Remaining-Minute: ' . $rlRem]);
 }
 
 if ($path === '/api/bulk-lookup') {
@@ -559,13 +727,15 @@ if ($path === '/api/lookup' || $path === '/api/v1/lookup') {
         ];
     }, $res['history']);
     sendJson(200, [
-        'valid'         => true,
-        'ip'            => $res['ip'],
-        'found'         => $res['found'],
-        'summary'       => $res['found'] ? Store::publicIpRecord($res['summary'], false) : null,
-        'network_intel' => $store->getIpIntel((string)$res['ip']),
-        'history'       => $pubHist,
-    ], true);
+        'valid'            => true,
+        'ip'               => $res['ip'],
+        'found'            => $res['found'],
+        'protected'        => !empty($res['protected']),
+        'protected_reason' => (string)($res['protected_reason'] ?? ''),
+        'summary'          => is_array($res['summary'] ?? null) ? Store::publicIpRecord($res['summary'], false) : null,
+        'network_intel'    => $store->getIpIntel((string)$res['ip']),
+        'history'          => $pubHist,
+    ], true, ['X-RateLimit-Remaining-Minute: ' . $rlRem]);
 }
 
 // ---------------------------------------------------------------------------
@@ -673,21 +843,28 @@ if ($path === '/admin/logout') {
 }
 
 if ($path === '/admin/login' && $method === 'POST') {
-    if ($store->isLoginRateLimited($peerIp)) {
+    header('Cache-Control: no-store');
+    header('X-Robots-Tag: noindex, nofollow');
+    [$rlAdminOk, $retrySec] = $store->checkAdminLoginRateLimit($peerIp);
+    if (!$rlAdminOk || $store->isLoginRateLimited($peerIp)) {
         http_response_code(429);
-        header('Retry-After: 60');
+        header('Retry-After: ' . max(60, (int)$retrySec));
         header('Content-Type: text/html; charset=utf-8');
-        echo AdminViews::renderLogin('Too many failed attempts. Please wait 60 seconds.');
+        echo AdminViews::renderLogin('Too many failed attempts. Please wait and try again.');
         exit;
     }
     $sub = trim((string)($_POST['token'] ?? ''));
     if ($sub !== '' && hash_equals($adminToken, $sub)) {
         $store->clearLoginFailures($peerIp);
+        $store->clearAdminLoginFailures($peerIp);
+        $store->appendAudit('admin_login', 'Authenticated admin session', $peerIp);
         setAdminCookie($adminToken, 0, $scheme === 'https');
         header('Location: /admin', true, 302);
         exit;
     }
     $store->recordLoginFailure($peerIp);
+    $store->recordAdminLoginFailure($peerIp);
+    $store->appendAudit('admin_login_failed', 'Failed admin login attempt', $peerIp);
     http_response_code(401);
     header('Content-Type: text/html; charset=utf-8');
     echo AdminViews::renderLogin('Invalid Master Admin Token.');
@@ -695,8 +872,14 @@ if ($path === '/admin/login' && $method === 'POST') {
 }
 
 if ($path === '/admin' || $path === '/admin/') {
+    header('Cache-Control: no-store');
+    header('X-Robots-Tag: noindex, nofollow');
     [$authed, $src] = isAdminAuthed($adminToken);
     if (!$authed) {
+        if (!empty($_GET['token'])) {
+            $store->recordAdminLoginFailure($peerIp);
+            $store->appendAudit('admin_login_failed', 'Invalid query-token admin attempt', $peerIp);
+        }
         http_response_code(401);
         header('Content-Type: text/html; charset=utf-8');
         echo AdminViews::renderLogin(!empty($_GET['token']) ? 'Invalid admin token.' : '');
@@ -925,7 +1108,7 @@ if (preg_match('#^/country/([A-Za-z]{2})$#', $path, $m)) {
 }
 
 if (preg_match('#^/ip/(.+)$#', $path, $m)) {
-    echo PortalViews::renderIpPage($store, rawurldecode($m[1]), $siteName);
+    echo PortalViews::renderIpPage($store, rawurldecode($m[1]), $siteName, $peerIp);
     exit;
 }
 

@@ -21,6 +21,8 @@ final class Store
     private string $dailyDir;
     private string $ipDir;
     private string $lockFile;
+    /** @var array<string, array{mtime: int, size: int, data: array}> */
+    private array $jsonCache = [];
 
     private const CLOUDFLARE_CIDRS = [
         // IPv4 (15 official ranges)
@@ -440,6 +442,32 @@ final class Store
 
     private static function redactDomainsAndPaths(string $text): string
     {
+        // 0a. Redact leaked API keys, cloud keys, JWTs, and cPanel session tokens
+        $text = (string)preg_replace(
+            '/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\b(?:sk_live|sk_test|pk_live|rk_live)_[A-Za-z0-9]{16,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bxox[baprs]-[A-Za-z0-9\-]{10,}\b|\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b/',
+            '[redacted-secret]',
+            $text
+        );
+        $text = (string)preg_replace('/\bcpsess\d{6,16}\b/i', '[redacted-session]', $text);
+
+        // 0b. Normalize percent-encoded tilde (~) and @ for detection
+        $text = (string)preg_replace('#/%7e([a-z0-9][a-z0-9._\-]{1,47})(?=/|$)#i', '/~$1', $text);
+        $text = (string)preg_replace(
+            '/\b[a-z0-9._%+\-]{1,64}%40[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+\b/i',
+            '[redacted-email]',
+            $text
+        );
+
+        // 0c. Internal/private hostnames (*.internal, *.local, *.lan, *.corp, *.home.arpa) except cloud metadata
+        $text = (string)preg_replace_callback(
+            '~(?<![a-z0-9.\[])(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+(?:internal|local|lan|corp|home\.arpa)(?=$|/|\?|#|:\d{1,5}\b|[_-]|\.(?:sql|zip|tar|gz|bak)\b)~i',
+            static function (array $m): string {
+                if (strcasecmp($m[0], 'metadata.google.internal') === 0) return $m[0];
+                return '[redacted-site]';
+            },
+            $text
+        );
+
         // 1. Scheme URLs with optional basic-auth userinfo: https://user:pass@host.tld/path
         $text = (string)preg_replace_callback(
             '#\b(https?|ftp|sftp|ssh)://(?:([^/@\s]+)@)?([a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+)(:\d{1,5})?#i',
@@ -1765,9 +1793,9 @@ final class Store
         if (preg_match('/^query:/i', $rule) || preg_match('/union\s+select|\.\.\/|\/etc\/passwd|information_schema/i', $path)) {
             return ['category' => 'SQLi / Path Traversal', 'slug' => 'injection', 'severity' => 'critical', 'desc' => 'Attempted SQL injection, local file inclusion, or directory traversal'];
         }
-        if (preg_match('/(?:\.env|secrets|credentials|appsettings|web\.config|\.aws|\.azure|\.kube|id_rsa|id_ed25519|id_ecdsa|private\.key|server\.key|\.pgpass|\.my\.cnf|\.netrc|\.npmrc)/i', $rule)
-            || preg_match('/\/\.env|\/\.aws\/|\/\.ssh\/|id_rsa/i', $path)) {
-            return ['category' => 'Secret & .env Harvesting', 'slug' => 'secrets', 'severity' => 'high', 'desc' => 'Probed for environment secrets, cloud API keys, or private SSH/TLS keys'];
+        if (preg_match('/(?:\.env|secrets|credentials|appsettings|web\.config|\.aws|\.azure|\.kube|kubeconfig|id_rsa|id_ed25519|id_ecdsa|private\.key|server\.key|\.pgpass|\.my\.cnf|\.netrc|\.npmrc|\.claude|mcp\.json|bedrock|rclone\.conf|vault-token|doppler|litellm)/i', $rule)
+            || preg_match('/\/\.env|\/\.aws\/|\/\.ssh\/|\/\.claude\/|mcp\.json|id_rsa|kubeconfig|rclone\.conf/i', $path)) {
+            return ['category' => 'Secret & .env Harvesting', 'slug' => 'secrets', 'severity' => 'high', 'desc' => 'Probed for environment secrets, cloud/AI API keys, or private SSH/TLS keys'];
         }
         if (preg_match('/(?:password|passwd|creds|\.htpasswd)/i', $rule) || preg_match('/passwords?\.txt/i', $path)) {
             return ['category' => 'Credential File Probing', 'slug' => 'credentials', 'severity' => 'high', 'desc' => 'Probed for plaintext password lists or credential dumps'];
@@ -1779,27 +1807,30 @@ final class Store
         if (preg_match('/(?:\.git|\.svn|\.hg|\.DS_Store|\.vscode|\.idea)/i', $rule) || preg_match('/\/\.git\//i', $path)) {
             return ['category' => 'Source / VCS Exposure', 'slug' => 'vcs', 'severity' => 'medium', 'desc' => 'Attempted to download exposed Git/SVN source repositories or metadata'];
         }
-        if (preg_match('/(?:wp-config|wlwmanifest|phpunit|eval-stdin|kcfinder|filemanager|phpinfo|configuration\.php)/i', $rule)) {
-            return ['category' => 'CMS & RCE Exploit Probing', 'slug' => 'cms_exploit', 'severity' => 'critical', 'desc' => 'Targeted known CMS config leaks, PHPUnit RCE, or file-upload exploits'];
+        if (preg_match('/(?:wp-config|wlwmanifest|phpunit|eval-stdin|kcfinder|filemanager|phpinfo|configuration\.php|_ignition|heapdump|jolokia|fgt_lang|hipreport|dana-na|geoserver)/i', $rule)) {
+            return ['category' => 'CMS & RCE Exploit Probing', 'slug' => 'cms_exploit', 'severity' => 'critical', 'desc' => 'Targeted known CMS config leaks, PHPUnit/VPN/Spring RCE, or file-upload exploits'];
         }
-        if (preg_match('/\b(?:artex|norma\/|nuclei|ffuf|gobuster|feroxbuster|sqlmap|nikto|wpscan)\b/i', $ua)) {
+        if (preg_match('/\b(?:artex|norma\/|nuclei|ffuf|gobuster|feroxbuster|sqlmap|nikto|wpscan|xray|afrog|fscan|goby|strix|hexstrike|pentestgpt)\b/i', $ua)) {
             return ['category' => 'AI / Exploit Scanner Agent', 'slug' => 'scanner_ua', 'severity' => 'high', 'desc' => 'Identified offensive security scanner or agentic attack tool (e.g. ARTEX, Nuclei, ffuf)'];
         }
         return ['category' => 'Web Exploit Probing', 'slug' => 'probe', 'severity' => 'medium', 'desc' => 'Probed restricted or sensitive web paths'];
     }
 
-    public static function computeRiskScore(array $rec): int
+    public static function computeRiskScore(array $rec, ?array $intel = null): int
     {
         if (($rec['status'] ?? '') === 'unbanned') return 15;
         if (($rec['status'] ?? '') === 'pending')  return 35;
         $hits    = (int)($rec['hit_count'] ?? 1);
-        $srvs    = count($rec['servers']   ?? []);
-        $plats   = count($rec['platforms'] ?? []);
-        $reasons = $rec['reasons'] ?? [];
+        $srvs    = count((array)($rec['servers']   ?? []));
+        $plats   = count((array)($rec['platforms'] ?? []));
+        $reasons = (array)($rec['reasons'] ?? []);
 
         $score = 55 + ($hits >= 10 ? 20 : $hits * 2) + ($srvs > 1 ? 12 : 0) + ($plats > 1 ? 8 : 0);
         foreach ($reasons as $r) {
             if (self::classifyAttack((string)$r, '', '')['severity'] === 'critical') { $score += 15; break; }
+        }
+        if (is_array($intel) && (!empty($intel['has_any_proxy']) || !empty($intel['is_proxy_intel']))) {
+            $score += 10;
         }
         return min(100, $score);
     }
@@ -2444,7 +2475,8 @@ final class Store
         if ($ip === null) return ['valid' => false, 'error' => 'Invalid IPv4 or IPv6 address'];
 
         $bl  = $this->readJsonHash($this->blacklistFile);
-        $rec = $bl[$ip] ?? null;
+        $rec = isset($bl[$ip]) && is_array($bl[$ip]) ? $bl[$ip] : null;
+        [$isProt, $protWhy] = $this->isProtectedIp($ip, '', null, true);
 
         $history = [];
         $ipf = $this->ipHistoryPath($ip);
@@ -2456,7 +2488,106 @@ final class Store
                 if (count($history) >= $limit) break;
             }
         }
-        return ['valid' => true, 'ip' => $ip, 'found' => ($rec !== null || count($history) > 0), 'summary' => $rec, 'history' => $history];
+
+        // Synthesize a safe archived summary when an IP has historical events but was
+        // purged/unlisted from master_blacklist.json (prevents null summary crashes).
+        if ($rec === null && count($history) > 0) {
+            $newest = $history[0];
+            $oldest = $history[count($history) - 1];
+            $plats  = []; $reasons = []; $cats = []; $paths = []; $srvs = [];
+            foreach ($history as $ev) {
+                $pl = (string)($ev['platform'] ?? 'Linux');
+                $rl = (string)($ev['rule'] ?? 'probe');
+                $dm = (string)($ev['domain'] ?? '');
+                $sp = self::sanitizePublicPath((string)($ev['path'] ?? '/'), $dm);
+                $ct = (string)($ev['category'] ?? self::classifyAttack($rl, $sp, (string)($ev['user_agent'] ?? ''))['category']);
+                $nd = (string)($ev['node'] ?? '');
+                if ($pl !== '' && !in_array($pl, $plats, true))   $plats[]   = $pl;
+                if ($rl !== '' && !in_array($rl, $reasons, true)) $reasons[] = $rl;
+                if ($ct !== '' && !in_array($ct, $cats, true))    $cats[]    = $ct;
+                if ($sp !== '' && !in_array($sp, $paths, true) && count($paths) < 12) $paths[] = $sp;
+                if ($nd !== '' && !in_array($nd, $srvs, true))    $srvs[]    = $nd;
+            }
+            $rec = [
+                'ip'            => $ip,
+                'status'        => $isProt ? 'protected' : 'unbanned',
+                'first_seen'    => (string)($oldest['iso_time'] ?? ''),
+                'last_seen'     => (string)($newest['iso_time'] ?? ''),
+                'hit_count'     => count($history),
+                'servers'       => $srvs,
+                'platforms'     => $plats ?: ['Linux'],
+                'reasons'       => $reasons ?: ['probe'],
+                'categories'    => $cats ?: ['Web Exploit Probing'],
+                'paths'         => $paths ?: ['/'],
+                'last_path'     => self::sanitizePublicPath((string)($newest['path'] ?? '/'), (string)($newest['domain'] ?? '')),
+                'last_reason'   => (string)($newest['rule'] ?? 'probe'),
+                'last_driver'   => (string)($newest['driver'] ?? 'firewall'),
+                'last_domain'   => (string)($newest['domain'] ?? 'omitted'),
+                'risk_score'    => $isProt ? 0 : 15,
+            ];
+        }
+
+        return [
+            'valid'            => true,
+            'ip'               => $ip,
+            'found'            => ($rec !== null || count($history) > 0),
+            'protected'        => $isProt,
+            'protected_reason' => $protWhy,
+            'summary'          => $rec,
+            'history'          => $history,
+        ];
+    }
+
+    public function quickCheckIp(string $rawIp): array
+    {
+        $ip = self::normalizeIp($rawIp);
+        if ($ip === null) return ['valid' => false, 'error' => 'invalid_ip'];
+
+        $bl    = $this->readJsonHash($this->blacklistFile);
+        $rec   = isset($bl[$ip]) && is_array($bl[$ip]) ? $bl[$ip] : null;
+        $intel = $this->getIpIntel($ip);
+        [$isProt, $protWhy] = $this->isProtectedIp($ip, '', null, true);
+
+        if ($rec === null) {
+            return [
+                'valid'            => true,
+                'ip'               => $ip,
+                'blocked'          => false,
+                'status'           => $isProt ? 'protected' : 'clean',
+                'protected'        => $isProt,
+                'protected_reason' => $protWhy,
+                'risk_score'       => 0,
+                'hit_count'        => 0,
+                'categories'       => [],
+                'country_code'     => is_array($intel) ? (string)($intel['country_code'] ?? '') : '',
+                'connection_type'  => is_array($intel) ? (string)($intel['connection_type'] ?? '') : '',
+                'is_proxy'         => is_array($intel) && (!empty($intel['has_any_proxy']) || !empty($intel['is_proxy_intel'])),
+                'last_seen'        => '',
+            ];
+        }
+
+        $pub = self::publicIpRecord($rec, false);
+        return [
+            'valid'            => true,
+            'ip'               => $ip,
+            'blocked'          => ($pub['status'] === 'blocked'),
+            'status'           => $pub['status'],
+            'protected'        => $isProt,
+            'protected_reason' => $protWhy,
+            'risk_score'       => self::computeRiskScore($rec, $intel),
+            'hit_count'        => $pub['hit_count'],
+            'categories'       => $pub['categories'],
+            'last_path'        => $pub['last_path'],
+            'last_reason'      => $pub['last_reason'],
+            'country_code'     => (string)($intel['country_code'] ?? $rec['country_code'] ?? ''),
+            'isp'              => is_array($intel) ? (string)($intel['isp'] ?? '') : '',
+            'asn'              => is_array($intel) ? (string)($intel['asn'] ?? '') : '',
+            'connection_type'  => is_array($intel) ? (string)($intel['connection_type'] ?? '') : '',
+            'is_proxy'         => is_array($intel) && (!empty($intel['has_any_proxy']) || !empty($intel['is_proxy_intel'])),
+            'open_proxies'     => is_array($intel) ? array_values((array)($intel['proxy_protocols'] ?? [])) : [],
+            'first_seen'       => $pub['first_seen'],
+            'last_seen'        => $pub['last_seen'],
+        ];
     }
 
     public function listNodes(): array
@@ -2536,23 +2667,33 @@ final class Store
     public static function publicIpRecord(array $rec, bool $showDomains = false): array
     {
         $ctxDom = (string)($rec['last_domain'] ?? '');
-        $cats  = !empty($rec['categories']) ? $rec['categories'] : [self::classifyAttack((string)($rec['last_reason'] ?? ''), (string)($rec['last_path'] ?? ''), '')['category']];
-        $plats = !empty($rec['platforms'])  ? $rec['platforms']  : [(string)($rec['last_platform'] ?? 'Linux')];
-        $paths = !empty($rec['paths'])
+        $cats  = !empty($rec['categories']) && is_array($rec['categories'])
+            ? array_values($rec['categories'])
+            : [self::classifyAttack((string)($rec['last_reason'] ?? ''), (string)($rec['last_path'] ?? ''), '')['category']];
+        $plats = !empty($rec['platforms']) && is_array($rec['platforms'])
+            ? array_values($rec['platforms'])
+            : [(string)($rec['last_platform'] ?? 'Linux')];
+        $paths = !empty($rec['paths']) && is_array($rec['paths'])
             ? self::sanitizePublicPaths((array)$rec['paths'], $ctxDom)
             : [self::sanitizePublicPath((string)($rec['last_path'] ?? '/'), $ctxDom)];
+        $reasons = !empty($rec['reasons']) && is_array($rec['reasons'])
+            ? array_values($rec['reasons'])
+            : [(string)($rec['last_reason'] ?? 'probe')];
+        $intel = isset($rec['network_intel']) && is_array($rec['network_intel']) ? $rec['network_intel'] : null;
 
         $out = [
-            'ip'           => (string)$rec['ip'],
+            'ip'           => (string)($rec['ip'] ?? ''),
             'status'       => (string)($rec['status'] ?? 'blocked'),
-            'risk_score'   => isset($rec['risk_score']) ? (int)$rec['risk_score'] : self::computeRiskScore($rec),
+            'risk_score'   => isset($rec['risk_score'])
+                ? ($intel !== null ? self::computeRiskScore($rec, $intel) : (int)$rec['risk_score'])
+                : self::computeRiskScore($rec, $intel),
             'hit_count'    => (int)($rec['hit_count'] ?? 0),
             'first_seen'   => (string)($rec['first_seen'] ?? ''),
             'last_seen'    => (string)($rec['last_seen'] ?? ''),
             'platforms'    => $plats,
-            'server_count' => max(1, count($rec['servers'] ?? [])),
+            'server_count' => max(1, count((array)($rec['servers'] ?? []))),
             'categories'   => $cats,
-            'reasons'      => $rec['reasons'] ?? [(string)($rec['last_reason'] ?? 'probe')],
+            'reasons'      => $reasons,
             'paths'        => $paths,
             'last_path'    => self::sanitizePublicPath((string)($rec['last_path'] ?? '/'), $ctxDom),
             'last_reason'  => (string)($rec['last_reason'] ?? 'probe'),
@@ -3161,6 +3302,117 @@ final class Store
         return $out;
     }
 
+    public function ipVersionStats(): array
+    {
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $v4 = 0; $v6 = 0;
+        foreach ($bl as $ip => $r) {
+            if (($r['status'] ?? '') !== 'blocked') continue;
+            if (str_contains((string)$ip, ':')) $v6++; else $v4++;
+        }
+        return ['ipv4' => $v4, 'ipv6' => $v6, 'total' => $v4 + $v6];
+    }
+
+    public function topAsns(int $limit = 15): array
+    {
+        $bl    = $this->readJsonHash($this->blacklistFile);
+        $intel = $this->readJsonHash($this->dataDir . '/ip_intel.json');
+        $agg   = [];
+        $total = 0;
+        foreach ($bl as $ip => $r) {
+            if (($r['status'] ?? '') !== 'blocked') continue;
+            $total++;
+            $in = is_array($intel[$ip] ?? null) ? $intel[$ip] : null;
+            if ($in === null) continue;
+            $asn = trim((string)($in['asn'] ?? ''));
+            $isp = trim((string)($in['isp'] ?? ($in['org'] ?? '')));
+            if ($asn === '' && $isp === '') continue;
+            $key = $asn !== '' ? $asn : $isp;
+            if (!isset($agg[$key])) {
+                $agg[$key] = [
+                    'asn'     => $asn,
+                    'isp'     => $isp !== '' ? $isp : $asn,
+                    'org'     => trim((string)($in['org'] ?? '')),
+                    'ips'     => 0,
+                    'hits'    => 0,
+                    'proxies' => 0,
+                ];
+            }
+            $agg[$key]['ips']++;
+            $agg[$key]['hits'] += (int)($r['hit_count'] ?? 1);
+            if (!empty($in['has_any_proxy']) || !empty($in['is_proxy_intel'])) {
+                $agg[$key]['proxies']++;
+            }
+        }
+        uasort($agg, fn($a, $b) => ($b['ips'] <=> $a['ips']) ?: ($b['hits'] <=> $a['hits']));
+        $out = [];
+        foreach ($agg as $row) {
+            $row['share_pct'] = $total > 0 ? round(($row['ips'] / $total) * 100, 1) : 0.0;
+            $out[] = $row;
+            if (count($out) >= $limit) break;
+        }
+        return $out;
+    }
+
+    public function checkAdminLoginRateLimit(string $ip, int $maxFails = 5, int $windowSec = 900): array
+    {
+        $file = $this->dataDir . '/admin_login_rl.json';
+        $data = $this->readJsonHash($file);
+        $now  = time();
+        $fresh = array_values(array_filter((array)($data[$ip] ?? []), fn($t) => ($now - (int)$t) < $windowSec));
+        if (count($fresh) >= $maxFails) {
+            $retry = max(30, $windowSec - ($now - (int)$fresh[0]));
+            return [false, $retry];
+        }
+        return [true, 0];
+    }
+
+    public function recordAdminLoginFailure(string $ip, int $windowSec = 900): void
+    {
+        $file = $this->dataDir . '/admin_login_rl.json';
+        $lock = $file . '.lock';
+        $lfh  = @fopen($lock, 'c+');
+        if (!$lfh) return;
+        flock($lfh, LOCK_EX);
+        try {
+            $data  = $this->readJsonHash($file);
+            $now   = time();
+            $fresh = array_values(array_filter((array)($data[$ip] ?? []), fn($t) => ($now - (int)$t) < $windowSec));
+            $fresh[] = $now;
+            $data[$ip] = $fresh;
+            if (count($data) > 500) {
+                foreach ($data as $k => $arr) {
+                    $f = array_values(array_filter((array)$arr, fn($t) => ($now - (int)$t) < $windowSec));
+                    if ($f) $data[$k] = $f; else unset($data[$k]);
+                }
+            }
+            $this->writeJsonHash($file, $data, 0600);
+        } finally {
+            flock($lfh, LOCK_UN);
+            fclose($lfh);
+        }
+    }
+
+    public function clearAdminLoginFailures(string $ip): void
+    {
+        $file = $this->dataDir . '/admin_login_rl.json';
+        if (!is_file($file)) return;
+        $lock = $file . '.lock';
+        $lfh  = @fopen($lock, 'c+');
+        if (!$lfh) return;
+        flock($lfh, LOCK_EX);
+        try {
+            $data = $this->readJsonHash($file);
+            if (isset($data[$ip])) {
+                unset($data[$ip]);
+                $this->writeJsonHash($file, $data, 0600);
+            }
+        } finally {
+            flock($lfh, LOCK_UN);
+            fclose($lfh);
+        }
+    }
+
     public function relatedSubnetIps(string $rawIp, int $limit = 15): array
     {
         $ip = self::normalizeIp($rawIp);
@@ -3430,6 +3682,8 @@ final class Store
         if (!$lfh) throw new \RuntimeException("Cannot open store lock");
         flock($lfh, LOCK_EX);
         try {
+            // Invalidate in-memory read cache inside exclusive locks so mutations always read fresh state
+            $this->jsonCache = [];
             return $cb();
         } finally {
             flock($lfh, LOCK_UN);
@@ -3448,16 +3702,35 @@ final class Store
 
     private function readJsonHash(string $file): array
     {
-        if (!is_file($file)) return [];
+        clearstatcache(true, $file);
+        if (!is_file($file)) {
+            unset($this->jsonCache[$file]);
+            return [];
+        }
+        $mt = (int)@filemtime($file);
+        $sz = (int)@filesize($file);
+        if (isset($this->jsonCache[$file])
+            && $this->jsonCache[$file]['mtime'] === $mt
+            && $this->jsonCache[$file]['size'] === $sz) {
+            return $this->jsonCache[$file]['data'];
+        }
         $raw = (string)@file_get_contents($file);
         if ($raw === '') return [];
         $obj = json_decode($raw, true);
-        return is_array($obj) ? $obj : [];
+        $data = is_array($obj) ? $obj : [];
+        $this->jsonCache[$file] = ['mtime' => $mt, 'size' => $sz, 'data' => $data];
+        return $data;
     }
 
     private function writeJsonHash(string $file, array $hash, int $mode = 0640): void
     {
         $this->writeAtomic($file, json_encode($hash, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", $mode);
+        clearstatcache(true, $file);
+        $this->jsonCache[$file] = [
+            'mtime' => (int)@filemtime($file),
+            'size'  => (int)@filesize($file),
+            'data'  => $hash,
+        ];
     }
 
     private function writeAtomic(string $path, string $content, int $mode = 0640): void
@@ -3468,6 +3741,7 @@ final class Store
         file_put_contents($tmp, $content, LOCK_EX);
         @chmod($tmp, $mode);
         rename($tmp, $path);
+        unset($this->jsonCache[$path]);
     }
 
     private function appendLocked(string $path, string $chunk): void

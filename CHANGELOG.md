@@ -1,5 +1,25 @@
 # Changelog
 
+## v5.1.0 — 2026-12-04 ("Privacy-by-Design, Performance & Enterprise Threat Intel")
+
+### Privacy & Security Hardening
+- **Client-Side Identity Omission (`lib/TrapGuard/Privacy.pm`, `Daemon.pm`, `MasterClient.pm`):** Customer domain names are omitted completely from outbound Master events, and detected site names, FQDNs, non-TLD archive/DB dump names, cPanel/Linux usernames (including extracted `domlogs/<user>/` and `/home/<user>/` accounts), emails, API keys/JWTs, cPanel session tokens (`cpsess*`), percent-encoded `%7e`/`%40` identities, and private internal hostnames are redacted locally before leaving the server.
+- **Access-Log Excerpt & Firewall Comment Sanitization:** Strips leading vhost/domain prefixes, `remote_user`, `Referer` URLs, cookies/auth headers, and `on <domain>` clauses from outbound `log_excerpt` and `message` fields while preserving LogWatcher anti-fraud proof (`IP`, `method`, sanitized `path`, `status`).
+- **Public Search Side-Channel Fix:** Public homepage (`/?search=`) and daily log (`/daily/<date>?search=`) searches now index only sanitized public paths and exclude raw `domain`, `last_domain`, `node`, and `servers` (while authenticated admin search retains full raw forensics).
+- **HTTP & Admin Hardening:** Added `Cross-Origin-Opener-Policy: same-origin`, `X-Permitted-Cross-Domain-Policies: none`, `Cache-Control: no-store` + `X-Robots-Tag: noindex, nofollow` on `/admin`, Host-header validation for canonical URLs, CORS `OPTIONS` preflight handling, `.htaccess` blocking for backup/log/env/sql/conf files, persistent admin login brute-force rate limiting with audit logging, and systemd sandboxing (`ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `ProtectSystem=strict` on master/portal).
+
+### Reliability, Performance & Detection
+- **Fixed `/ip/<ip>` & `/api/lookup` Null-Summary Crash:** Synthesizes a safe archived summary when an IP has historical events without an active blacklist record (e.g., after whitelist purge) and surfaces `protected` / `protected_reason` badges cleanly across both PHP and Perl portals.
+- **Per-Request mtime/size-Validated JSON Cache (`Store::readJsonHash`):** Eliminates redundant disk reads and `json_decode()` passes of `master_blacklist.json`, `ip_intel.json`, and `geo_cache.json` within a single request, with automatic lock-boundary and write invalidation.
+- **Full `ETag` / `304 Not Modified` / `HEAD` / `Content-Length` Caching** across all plaintext, JSON, CSV, RSS, STIX 2.1, SVG badge, and Prometheus `/metrics` feeds.
+- **711 Curated Zero-FP Master Rules (0 audit errors, 0 warnings):** Added 2026 AI/MCP secret rules (`.claude/credentials.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `bedrock/credentials.json`, `litellm_config.yaml`), cloud/DevOps secrets (`kubeconfig`, `rclone.conf`, `.vault-token`, `doppler.yaml`), VPN/enterprise RCE probes (`fgt_lang`, `hipreport.esp`, `dana-na`, `geoserver/wfs`, `actuator/jolokia`), SSTI/CMDi/XXE/OGNL/SpEL query signatures, and 2026 offensive scanner UAs (`strix`, `cai-agent`, `xray`, `afrog`, `fscan`, `goby`, `ghauri`, `h2csmuggler`).
+- **Open-Proxy Risk Weighting, Spool & History Rotation, Traefik/Envoy JSON Log Support:** Added +10 proxy risk score boost, 8 MiB offline spool cap in `MasterClient`, 25 MiB `blocks.jsonl` auto-rotation in `Firewall`, and `ClientAddr` / `downstream_remote_address` parsing in `LogParser`.
+
+### New Feeds, APIs, Portal UX & CLI
+- **New Public Feeds & APIs:** `/feeds/ipv4.txt`, `/feeds/ipv6.txt`, `/feeds/haproxy.lst`, `/feeds/caddy.txt`, `/feeds/fail2ban.txt`, `/feeds/asn-top.json`, `/feeds/daily/<YYYY-MM-DD>.json`, `/feeds/summary.json`, `/api/check/<ip>`, and `/openapi.json` (OpenAPI 3.1 spec), plus expanded `/api/stats` and `/metrics`.
+- **Portal UX:** Added Top Attacking ASNs table and IPv4/IPv6 split on `/stats`, 1-click OSINT pivots (AbuseIPDB, Shodan, Censys, BGPView) & Protected IP badges on `/ip/<ip>`, and Daily JSON export links on `/daily/<date>`.
+- **New CLI Commands:** `trapguard-ctl privacy-test <path|log-line> [--domain d] [--user u] [--line] [--json]` and `trapguard-ctl check-ip <ip>`.
+
 ## v4.0.0 — 2026-12-02 ("Stealth, Speed & Modularity")
 
 ### Added & Optimized

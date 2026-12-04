@@ -156,9 +156,10 @@ sub _parse_json_line {
 
     my $req = ref($obj->{request}) eq 'HASH' ? $obj->{request} : {};
 
-    # Client IP: Caddy (request.client_ip / request.remote_ip), NGINX (remote_addr), Traefik (ClientHost)
+    # Client IP: Caddy (request.client_ip / request.remote_ip), NGINX (remote_addr), Traefik (ClientHost / ClientAddr), Envoy (downstream_remote_address)
     my $raw_ip = $req->{client_ip} // $req->{remote_ip} // $obj->{remote_addr}
-              // $obj->{ClientHost} // $obj->{client_ip} // $obj->{ip};
+              // $obj->{ClientHost} // $obj->{ClientAddr} // $obj->{downstream_remote_address}
+              // $obj->{client_ip} // $obj->{ip};
     if (defined $raw_ip) {
         $raw_ip =~ s/:\d+\z// if $raw_ip =~ /\A\d+\.\d+\.\d+\.\d+:\d+\z/;
         $raw_ip =~ s/\A\[([^\]]+)\](?::\d+)?\z/$1/;

@@ -1315,10 +1315,10 @@ sub classify_attack {
     if ($rule =~ /\Aquery:/i || $path =~ /union\s+select|\.\.\/|\/etc\/passwd|information_schema/i) {
         return { category => 'SQLi / Path Traversal',      slug => 'injection',   severity => 'critical', desc => 'Attempted SQL injection, local file inclusion, or directory traversal' };
     }
-    if ($rule =~ /(?:\.env|secrets|credentials|appsettings|web\.config|\.aws|\.azure|\.kube|id_rsa|id_ed25519|id_ecdsa|private\.key|server\.key|\.pgpass|\.my\.cnf|\.netrc|\.npmrc)/i
-        || $path =~ /\/\.env|\/\.aws\/|\/\.ssh\/|id_rsa/i)
+    if ($rule =~ /(?:\.env|secrets|credentials|appsettings|web\.config|\.aws|\.azure|\.kube|kubeconfig|id_rsa|id_ed25519|id_ecdsa|private\.key|server\.key|\.pgpass|\.my\.cnf|\.netrc|\.npmrc|\.claude|mcp\.json|bedrock|rclone\.conf|vault-token|doppler|litellm)/i
+        || $path =~ /\/\.env|\/\.aws\/|\/\.ssh\/|\/\.claude\/|mcp\.json|id_rsa|kubeconfig|rclone\.conf/i)
     {
-        return { category => 'Secret & .env Harvesting',   slug => 'secrets',     severity => 'high',     desc => 'Probed for environment secrets, cloud API keys, or private SSH/TLS keys' };
+        return { category => 'Secret & .env Harvesting',   slug => 'secrets',     severity => 'high',     desc => 'Probed for environment secrets, cloud/AI API keys, or private SSH/TLS keys' };
     }
     if ($rule =~ /(?:password|passwd|creds|\.htpasswd)/i || $path =~ /passwords?\.txt/i) {
         return { category => 'Credential File Probing',    slug => 'credentials', severity => 'high',     desc => 'Probed for plaintext password lists or credential dumps' };
@@ -1329,10 +1329,10 @@ sub classify_attack {
     if ($rule =~ /(?:\.git|\.svn|\.hg|\.DS_Store|\.vscode|\.idea)/i || $path =~ /\/\.git\//i) {
         return { category => 'Source / VCS Exposure',      slug => 'vcs',         severity => 'medium',   desc => 'Attempted to download exposed Git/SVN source repositories or metadata' };
     }
-    if ($rule =~ /(?:wp-config|wlwmanifest|phpunit|eval-stdin|kcfinder|filemanager|phpinfo|configuration\.php)/i) {
-        return { category => 'CMS & RCE Exploit Probing',  slug => 'cms_exploit', severity => 'critical', desc => 'Targeted known CMS config leaks, PHPUnit RCE, or file-upload exploits' };
+    if ($rule =~ /(?:wp-config|wlwmanifest|phpunit|eval-stdin|kcfinder|filemanager|phpinfo|configuration\.php|_ignition|heapdump|jolokia|fgt_lang|hipreport|dana-na|geoserver)/i) {
+        return { category => 'CMS & RCE Exploit Probing',  slug => 'cms_exploit', severity => 'critical', desc => 'Targeted known CMS config leaks, PHPUnit/VPN/Spring RCE, or file-upload exploits' };
     }
-    if ($ua =~ /\b(?:artex|norma\/|nuclei|ffuf|gobuster|feroxbuster|sqlmap|nikto|wpscan)\b/i) {
+    if ($ua =~ /\b(?:artex|norma\/|nuclei|ffuf|gobuster|feroxbuster|sqlmap|nikto|wpscan|xray|afrog|fscan|goby|strix|hexstrike|pentestgpt)\b/i) {
         return { category => 'AI / Exploit Scanner Agent', slug => 'scanner_ua',  severity => 'high',     desc => 'Identified offensive security scanner or agentic attack tool (e.g. ARTEX, Nuclei, ffuf)' };
     }
     return { category => 'Web Exploit Probing', slug => 'probe', severity => 'medium', desc => 'Probed restricted or sensitive web paths' };
@@ -1972,6 +1972,36 @@ sub lookup_ip {
             push @history, $obj if ref($obj) eq 'HASH';
             last if @history >= $limit;
         }
+    }
+
+    if (!defined $rec && @history) {
+        my ($newest, $oldest) = ($history[0], $history[-1]);
+        my (@plats, @reasons, @cats, @paths, %sp, %sr, %sc, %spa);
+        for my $ev (@history) {
+            my $pl = $ev->{platform} || 'Linux';
+            my $rl = $ev->{rule}     || 'probe';
+            my $pt = sanitize_public_path($ev->{path} // '/', $ev->{domain});
+            my $ct = $ev->{category} || classify_attack($rl, $pt, $ev->{user_agent})->{category};
+            push @plats,   $pl unless $sp{$pl}++;
+            push @reasons, $rl unless $sr{$rl}++;
+            push @cats,    $ct unless $sc{$ct}++;
+            push @paths,   $pt unless $spa{$pt}++ || @paths >= 12;
+        }
+        $rec = {
+            ip          => $ip,
+            status      => 'unbanned',
+            first_seen  => $oldest->{iso_time} // '',
+            last_seen   => $newest->{iso_time} // '',
+            hit_count   => scalar(@history),
+            platforms   => \@plats,
+            reasons     => \@reasons,
+            categories  => \@cats,
+            paths       => \@paths,
+            last_path   => sanitize_public_path($newest->{path} // '/', $newest->{domain}),
+            last_reason => $newest->{rule}   // 'probe',
+            last_driver => $newest->{driver} // 'firewall',
+            risk_score  => 15,
+        };
     }
 
     return {

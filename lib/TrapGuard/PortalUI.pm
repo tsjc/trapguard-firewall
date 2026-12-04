@@ -354,7 +354,7 @@ sub render_ip_page {
     }
 
     my $ip = $res->{ip};
-    if (!$res->{found}) {
+    if (!$res->{found} || ref($res->{summary}) ne 'HASH') {
         $html .= '<div class="tp-dossier-clean">';
         $html .= '<div class="tp-clean-badge">NOT LISTED · CLEAN</div>';
         $html .= '<h1 class="tp-mono" style="margin:8px 0 6px">' . _esc($ip) . '</h1>';

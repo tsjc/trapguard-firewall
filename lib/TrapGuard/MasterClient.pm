@@ -356,7 +356,20 @@ sub enqueue {
     );
 
     my $line = JSON::PP->new->utf8->canonical->encode(\%payload) . "\n";
-    eval { TrapGuard::Config::append_line_locked($self->{queue_file}, $line, 0600); };
+    eval {
+        # Guard against unbounded spool growth during extended Master outages (> 8 MiB)
+        if (-f $self->{queue_file} && (-s $self->{queue_file} || 0) > 8_388_608) {
+            if (open my $rfh, '<', $self->{queue_file}) {
+                my @ql = grep { /\S/ } <$rfh>;
+                close $rfh;
+                if (@ql > $MAX_QUEUE_EVENTS) {
+                    @ql = @ql[ (@ql - $MAX_QUEUE_EVENTS) .. $#ql ];
+                    TrapGuard::Config::write_file_atomic($self->{queue_file}, join('', @ql), 0600);
+                }
+            }
+        }
+        TrapGuard::Config::append_line_locked($self->{queue_file}, $line, 0600);
+    };
     if ($@) {
         $self->{logger}->('warn', "Master queue write failed: $@");
         return 0;

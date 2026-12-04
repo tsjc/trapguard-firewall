@@ -17,6 +17,14 @@ OOMScoreAdjust=-200
 MemoryMax=256M
 TasksMax=64
 PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/trapguard-master
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
 StandardOutput=journal
 StandardError=journal
 

@@ -18,6 +18,7 @@ use TrapGuard::MasterClient ();
 use TrapGuard::LogDiscovery ();
 use TrapGuard::Compat ();
 use TrapGuard::UI ();
+use TrapGuard::Privacy ();
 
 my $paths = TrapGuard::Config::default_paths();
 my $cmd   = shift @ARGV || 'help';
@@ -1421,6 +1422,63 @@ if ($cmd eq 'upgrade') {
     die "Failed to exec bash for upgrade: $!\n";
 }
 
+if ($cmd eq 'privacy-test') {
+    my ($dom, $user, $is_line, $as_json) = ('', '', 0, 0);
+    GetOptionsFromArray(\@ARGV,
+        'domain=s' => \$dom,
+        'user=s'   => \$user,
+        'line'     => \$is_line,
+        'json'     => \$as_json,
+    );
+    my $input = shift @ARGV;
+    die "Usage: trapguard-ctl privacy-test <path|log-line> [--domain site.com] [--user cpaneluser] [--line] [--json]\n"
+        unless defined $input && $input ne '';
+    my $sanitized = $is_line
+        ? TrapGuard::Privacy::sanitize_log_excerpt($input, $dom, $user)
+        : TrapGuard::Privacy::sanitize_public_path($input, $dom, $user);
+    if ($as_json) {
+        print JSON::PP->new->utf8->canonical->pretty->encode({
+            mode      => $is_line ? 'log_excerpt' : 'path',
+            input     => $input,
+            sanitized => $sanitized,
+            changed   => ($sanitized ne $input) ? JSON::PP::true : JSON::PP::false,
+        });
+    } else {
+        print "Mode      : " . ($is_line ? 'Access-Log Excerpt' : 'Request Path') . "\n";
+        print "Original  : $input\n";
+        print "Sanitized : $sanitized\n";
+        print "Changed   : " . ($sanitized ne $input ? 'YES (identity redacted)' : 'NO (generic probe)') . "\n";
+    }
+    exit 0;
+}
+
+if ($cmd eq 'check-ip') {
+    my $raw_ip = shift @ARGV;
+    my $ip = TrapGuard::IP::normalize_ip($raw_ip);
+    die "Usage: trapguard-ctl check-ip <ip>\n" unless defined $ip;
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $url = $cfg->{master_url} || 'https://trapguardfirewall.com';
+    $url =~ s{/+\z}{};
+    require HTTP::Tiny;
+    my $http = HTTP::Tiny->new(timeout => 8, verify_SSL => 0);
+    my $res  = $http->get("$url/api/check/$ip", { headers => { 'User-Agent' => "TrapGuard-CLI/$TrapGuard::Config::VERSION" } });
+    my $obj  = eval { JSON::PP->new->utf8->decode($res->{content} // '') };
+    if (!$res->{success} || ref($obj) ne 'HASH' || !$obj->{valid}) {
+        print STDERR "Check failed ($url/api/check/$ip): HTTP $res->{status}\n";
+        exit 1;
+    }
+    print "IP         : $obj->{ip}\n";
+    print "Status     : " . uc($obj->{status} // 'clean') . ($obj->{blocked} ? ' (ACTIVE BLOCKLIST)' : '') . "\n";
+    print "Risk Score : " . int($obj->{risk_score} || 0) . "/100\n";
+    print "Incidents  : " . int($obj->{hit_count} || 0) . "\n";
+    print "Country    : " . ($obj->{country_code} || '-') . "\n";
+    print "Network    : " . ($obj->{connection_type} || '-') . ($obj->{isp} ? " · $obj->{isp}" : '') . "\n";
+    print "Proxy      : " . ($obj->{is_proxy} ? 'YES' : 'No') . "\n";
+    print "Categories : " . (@{$obj->{categories} || []} ? join(', ', @{$obj->{categories}}) : '-') . "\n";
+    print "Last Seen  : " . ($obj->{last_seen} || '-') . "\n";
+    exit 0;
+}
+
 if ($cmd eq 'reload') {
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "$rmsg\n";
@@ -1468,6 +1526,8 @@ Updates, Whitelists & Master Sync:
 Diagnostics & Reporting:
   trapguard-ctl report [--html]                     Executive security report (terminal or HTML)
   trapguard-ctl lookup <ip>                         Query TrapGuard global threat database
+  trapguard-ctl check-ip <ip>                       Fast compact global IP reputation & proxy check
+  trapguard-ctl privacy-test <path> [--line]        Preview client-side domain/username/secret redaction
   trapguard-ctl why-allowed <ip>                    Explain why an IP is whitelisted/protected
   trapguard-ctl history <ip>                        Show complete local block history for an IP
   trapguard-ctl export-blocks [--format txt|csv|json|nginx|apache|nftables]

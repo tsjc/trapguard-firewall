@@ -22,6 +22,10 @@ LimitNOFILE=65536
 MemoryMax=256M
 TasksMax=64
 PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
 StandardOutput=journal
 StandardError=journal
 

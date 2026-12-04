@@ -622,12 +622,22 @@ HTML;
         }
 
         $ip = $res['ip'];
-        if (!$res['found']) {
-            $h .= '<div class="tp-dossier-clean"><div class="tp-clean-badge">NOT LISTED · CLEAN</div>'
+        $isProt  = !empty($res['protected']);
+        $protWhy = (string)($res['protected_reason'] ?? '');
+        if (!$res['found'] || !is_array($res['summary'] ?? null)) {
+            $badge = $isProt
+                ? '<div class="tp-clean-badge">PROTECTED · WHITELISTED' . ($protWhy !== '' ? ' (' . self::esc($protWhy) . ')' : '') . '</div>'
+                : '<div class="tp-clean-badge">NOT LISTED · CLEAN</div>';
+            $h .= '<div class="tp-dossier-clean">' . $badge
                 . '<h1 class="tp-mono" style="margin:8px 0 6px">' . self::esc($ip) . '</h1>'
-                . '<p class="tp-muted">This IP address has <strong>0 recorded attacks</strong> across all reporting platforms.</p>'
-                . '<a class="tp-btn tp-btn-outline" href="/">Back to Live Blocklist</a></div></div>';
-            return self::shell("$ip (Clean) — $siteName", 'lookup', $h, $siteName);
+                . '<p class="tp-muted">' . ($isProt
+                    ? 'This IP address belongs to a protected/whitelisted range and cannot be blacklisted.'
+                    : 'This IP address has <strong>0 recorded attacks</strong> across all reporting platforms.') . '</p>'
+                . '<div class="tp-chips" style="justify-content:center;margin-top:12px">'
+                . '<a class="tp-btn tp-btn-outline" href="/">Back to Live Blocklist</a>'
+                . '<a class="tp-btn tp-btn-outline" href="/api/check/' . rawurlencode($ip) . '">Check JSON</a>'
+                . '</div></div></div>';
+            return self::shell("$ip (" . ($isProt ? 'Protected' : 'Clean') . ") — $siteName", 'lookup', $h, $siteName);
         }
 
         $pub  = Store::publicIpRecord($res['summary'], false);
@@ -645,14 +655,22 @@ HTML;
         $h .= '<div class="tp-dossier-card tp-mb"><div class="tp-dossier-top"><div>'
             . '<div class="tp-chips" style="margin-bottom:8px">'
             . ($isBl ? '<span class="tp-status-bl">ACTIVE BLACKLIST</span>' : '<span class="tp-status-ok">' . self::esc(strtoupper($pub['status'])) . '</span>')
+            . ($isProt ? '<span class="tp-status-ok">PROTECTED' . ($protWhy !== '' ? ': ' . self::esc($protWhy) : '') . '</span>' : '')
             . self::riskBadge((int)$pub['risk_score']) . '</div>'
             . '<h1 class="tp-dossier-ip tp-mono">' . self::esc($ip) . '</h1>'
-            . '<p class="tp-narrative">' . $narrative . '</p></div>'
+            . '<p class="tp-narrative">' . $narrative . '</p>'
+            . '<div class="tp-chips" style="margin-top:10px">'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="https://www.abuseipdb.com/check/' . rawurlencode($ip) . '" target="_blank" rel="noopener noreferrer">AbuseIPDB &nearr;</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="https://www.shodan.io/host/' . rawurlencode($ip) . '" target="_blank" rel="noopener noreferrer">Shodan &nearr;</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="https://search.censys.io/hosts/' . rawurlencode($ip) . '" target="_blank" rel="noopener noreferrer">Censys &nearr;</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="https://bgpview.io/ip/' . rawurlencode($ip) . '" target="_blank" rel="noopener noreferrer">BGPView &nearr;</a>'
+            . '</div></div>'
             . '<div class="tp-score-box"><div class="tp-score-val">' . (int)$pub['risk_score'] . '<span>/100</span></div>'
             . '<div class="tp-score-lbl">Confidence Score</div>'
             . '<div class="tp-chips" style="margin-top:10px;justify-content:center">'
             . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgCopy(this,\'' . self::esc($ip) . '\')">Copy IP</button>'
-            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/lookup?ip=' . rawurlencode($ip) . '">JSON</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/check/' . rawurlencode($ip) . '">Quick JSON</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/lookup?ip=' . rawurlencode($ip) . '">Full JSON</a>'
             . ($isBl ? '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/appeal?ip=' . rawurlencode($ip) . '">Delist?</a>' : '')
             . '</div></div></div>';
 
@@ -759,7 +777,8 @@ HTML;
 
         $h .= '<div class="tp-card" style="min-width:0"><div class="tp-card-head"><div><h2>Attack Log for <span class="tp-mono">' . self::esc($date) . '</span> (UTC)</h2>'
             . '<p class="tp-muted" style="margin-bottom:0">' . count($events) . ' incident(s) logged across all platforms.</p></div>'
-            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/blocklist.txt">Plaintext List (.txt)</a></div>'
+            . '<div class="tp-chips"><a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/daily/' . rawurlencode($date) . '.json">Daily JSON</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/blocklist.txt">Plaintext List (.txt)</a></div></div>'
             . '<form method="get" action="/daily/' . rawurlencode($date) . '" class="tp-filter-row">'
             . '<input type="text" name="search" value="' . self::esc($search) . '" placeholder="Filter IP, path, rule, or User-Agent..." class="tp-input tp-grow">'
             . '<button type="submit" class="tp-btn tp-btn-primary">Filter</button></form>';
@@ -971,20 +990,28 @@ HTML;
            . '<a class="tp-feed-btn" href="/feeds/rules.txt"><strong>/feeds/rules.txt</strong><small>662+ Master rules (13 categories)</small></a>'
            . '<a class="tp-feed-btn" href="/api/rules/categories"><strong>/api/rules/categories</strong><small>Modular categories JSON</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.txt"><strong>/feeds/blocklist.txt</strong><small>Plaintext IPs (CSF ready)</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/ipv4.txt"><strong>/feeds/ipv4.txt</strong><small>Active IPv4-only plaintext list</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/ipv6.txt"><strong>/feeds/ipv6.txt</strong><small>Active IPv6-only plaintext list</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist-detailed.txt"><strong>/feeds/blocklist-detailed.txt</strong><small>Plaintext IP + Country + Proxy/ISP</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/proxies.txt"><strong>/feeds/proxies.txt</strong><small>Plaintext VPN / Proxy IPs only</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.json"><strong>/feeds/blocklist.json</strong><small>JSON feed with risk scores</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.csv"><strong>/feeds/blocklist.csv</strong><small>CSV export (SIEM / Excel)</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/nginx-deny.txt"><strong>/feeds/nginx-deny.txt</strong><small>NGINX deny directives</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/apache-deny.txt"><strong>/feeds/apache-deny.txt</strong><small>Apache 2.4 Require not ip</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/haproxy.lst"><strong>/feeds/haproxy.lst</strong><small>HAProxy ACL IP blocklist</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/caddy.txt"><strong>/feeds/caddy.txt</strong><small>Caddy remote_ip blocklist</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/fail2ban.txt"><strong>/feeds/fail2ban.txt</strong><small>fail2ban / ipset import list</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/nftables.txt"><strong>/feeds/nftables.txt</strong><small>O(1) Linux nftables hash set</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/ipset.txt"><strong>/feeds/ipset.txt</strong><small>Linux ipset restore format</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/cloudflare-waf.txt"><strong>/feeds/cloudflare-waf.txt</strong><small>Cloudflare WAF expression</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/mikrotik.rsc"><strong>/feeds/mikrotik.rsc</strong><small>MikroTik RouterOS script</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/pf.txt"><strong>/feeds/pf.txt</strong><small>BSD pf / pfSense / OPNsense</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/stix2.json"><strong>/feeds/stix2.json</strong><small>STIX 2.1 SOC / MISP bundle</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/asn-top.json"><strong>/feeds/asn-top.json</strong><small>Top attacking ASNs JSON</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/cidr24.txt"><strong>/feeds/cidr24.txt</strong><small>Hostile /24 subnets (&ge;3 IPs)</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/whitelisted-bots.txt"><strong>/feeds/whitelisted-bots.txt</strong><small>Verified Search/AI/CF CIDRs</small></a>'
            . '<a class="tp-feed-btn" href="/metrics"><strong>/metrics</strong><small>Prometheus / Grafana scrape</small></a>'
+           . '<a class="tp-feed-btn" href="/openapi.json"><strong>/openapi.json</strong><small>OpenAPI 3.1 JSON schema</small></a>'
            . '<a class="tp-feed-btn" href="/docs/api"><strong>/docs/api</strong><small>Interactive API Reference</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/recent.xml"><strong>/feeds/recent.xml</strong><small>Live RSS 2.0 threat feed</small></a>'
            . '<a class="tp-feed-btn" href="/badge.svg"><strong>/badge.svg</strong><small>Embeddable SVG status badge</small></a>'
@@ -1074,6 +1101,8 @@ HTML;
     public static function renderStatusPage(Store $store, string $pubUrl, string $siteName): string
     {
         $stats     = $store->computeStats();
+        $ipv       = $store->ipVersionStats();
+        $topAsns   = $store->topAsns(10);
         $intelStat = $store->intelStats();
         $wlMeta    = $store->whitelistSyncMeta();
         $countries = $store->countryBreakdown();
@@ -1096,7 +1125,7 @@ HTML;
             . '<p class="tp-muted" style="margin:0">Live breakdown of active attackers by connection type (Proxy, Datacenter, ISP, Mobile) and worst offending countries. Updated automatically every 30 minutes.</p></div>'
             . '<span class="tp-status-ok">ALL SYSTEMS OPERATIONAL</span></div>'
             . '<div class="tp-meta-grid" style="margin-top:0">'
-            . '<div class="tp-meta-tile"><span>Active Blocked IPs</span><strong class="tp-mono">' . (int)$stats['active_blacklisted'] . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>Active Blocked IPs</span><strong class="tp-mono">' . (int)$stats['active_blacklisted'] . '</strong><div class="tp-sub tp-mono">IPv4: ' . (int)$ipv['ipv4'] . ' · IPv6: ' . (int)$ipv['ipv6'] . '</div></div>'
             . '<div class="tp-meta-tile"><span>VPN / Proxy Attackers</span><strong class="tp-mono">' . $nVpn . ' (' . $pct($nVpn) . '%)</strong></div>'
             . '<div class="tp-meta-tile"><span>Open Proxy (SOCKS/HTTP/S)</span><strong class="tp-mono">' . $nOpen . ' confirmed</strong></div>'
             . '<div class="tp-meta-tile"><span>Datacenter / Hosting</span><strong class="tp-mono">' . $nDc . ' (' . $pct($nDc) . '%)</strong></div>'
@@ -1150,6 +1179,26 @@ HTML;
             $h .= '<div class="tp-empty-sm">ISP rankings populate automatically every 30 minutes.</div>';
         }
         $h .= '</div></div>';
+
+        // 2b. Top Attacking ASNs Table
+        if ($topAsns) {
+            $h .= '<div class="tp-card tp-mb"><div class="tp-card-head"><div><h2>Top Attacking ASNs</h2>'
+                . '<p class="tp-muted" style="margin:0">Autonomous Systems originating the highest volume of confirmed blocked IPs and open proxies.</p></div>'
+                . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/asn-top.json">ASN Feed JSON</a></div>'
+                . '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>ASN</th><th>ISP / Organization</th><th>Active IPs</th><th>Total Hits</th><th>Proxy IPs</th><th>Share</th></tr></thead><tbody>';
+            foreach ($topAsns as $a) {
+                $qAsn = $a['asn'] !== '' ? $a['asn'] : $a['isp'];
+                $h .= '<tr>'
+                    . '<td class="tp-mono"><a href="/?search=' . rawurlencode($qAsn) . '">' . self::esc($a['asn'] ?: '-') . '</a></td>'
+                    . '<td>' . self::esc($a['isp']) . '</td>'
+                    . '<td class="tp-mono"><strong>' . (int)$a['ips'] . '</strong></td>'
+                    . '<td class="tp-mono">' . (int)$a['hits'] . '</td>'
+                    . '<td class="tp-mono">' . (int)$a['proxies'] . '</td>'
+                    . '<td class="tp-mono">' . number_format((float)$a['share_pct'], 1) . '%</td>'
+                    . '</tr>';
+            }
+            $h .= '</tbody></table></div></div>';
+        }
 
         // 3. System Health & Feed Integrity
         $h .= '<div class="tp-card tp-mb"><h2>System Health &amp; Feed Integrity</h2>'
@@ -1262,10 +1311,14 @@ HTML;
            . '<tr><td class="tp-mono">GET /api/lookup?ip=&lt;IP&gt;</td><td>Public (60/min)</td><td>Cross-platform dossier, risk score &amp; timeline JSON</td></tr>'
            . '<tr><td class="tp-mono">POST /api/bulk-lookup</td><td>Public (60/min)</td><td>Check up to 50 IPv4/IPv6 addresses in one JSON call</td></tr>'
            . '<tr><td class="tp-mono">GET /api/stats</td><td>Public</td><td>Live counts, top countries &amp; Master Rules SHA-256</td></tr>'
-           . '<tr><td class="tp-mono">GET /metrics</td><td>Public</td><td>Prometheus exposition format metrics</td></tr>'
+           . '<tr><td class="tp-mono">GET /api/check/{ip}</td><td>Public (60/min)</td><td>Compact single-IP reputation, risk score &amp; proxy status JSON</td></tr>'
+           . '<tr><td class="tp-mono">GET /feeds/daily/{YYYY-MM-DD}.json</td><td>Public (ETag)</td><td>Privacy-sanitized daily UTC attack events JSON</td></tr>'
+           . '<tr><td class="tp-mono">GET /feeds/asn-top.json</td><td>Public (ETag)</td><td>Top attacking ASNs &amp; networks JSON</td></tr>'
+           . '<tr><td class="tp-mono">GET /openapi.json</td><td>Public (ETag)</td><td>OpenAPI 3.1 machine-readable API specification</td></tr>'
+           . '<tr><td class="tp-mono">GET /metrics</td><td>Public (ETag)</td><td>Prometheus exposition format metrics</td></tr>'
            . '<tr><td class="tp-mono">GET /feeds/rules.txt</td><td>Public (ETag)</td><td>662+ curated Master exploit rules (checked daily)</td></tr>'
            . '<tr><td class="tp-mono">GET /feeds/blocklist.{txt,json,csv}</td><td>Public (ETag)</td><td>Active confirmed blocklist (CSF / SIEM / JSON)</td></tr>'
-           . '<tr><td class="tp-mono">GET /feeds/{nginx-deny,apache-deny,nftables,ipset,mikrotik.rsc,pf,cloudflare-waf,cidr24}.txt</td><td>Public (ETag)</td><td>Ready-to-import firewall &amp; router rulesets</td></tr>'
+           . '<tr><td class="tp-mono">GET /feeds/{ipv4,ipv6,nginx-deny,apache-deny,haproxy.lst,caddy,fail2ban,nftables,ipset,mikrotik.rsc,pf,cloudflare-waf,cidr24}.txt</td><td>Public (ETag)</td><td>Ready-to-import firewall, proxy &amp; router rulesets</td></tr>'
            . '<tr><td class="tp-mono">GET /feeds/stix2.json</td><td>Public</td><td>STIX 2.1 threat-intelligence indicator bundle</td></tr>'
            . '<tr><td class="tp-mono">POST /api/v1/register</td><td>Open / Enrollment Key</td><td>Mint unique per-server token (<code>tgs_...</code>) + HMAC secret</td></tr>'
            . '<tr><td class="tp-mono">POST /api/v1/events</td><td>Bearer + HMAC + LogProof</td><td>Submit verified LogWatcher blocks (multi-window throttled)</td></tr>'

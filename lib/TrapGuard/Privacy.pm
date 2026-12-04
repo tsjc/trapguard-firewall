@@ -145,6 +145,19 @@ sub extract_username_from_log_path {
 sub _redact_domains_and_paths {
     my ($text) = @_;
 
+    # 0a. Redact leaked API keys, cloud keys, JWTs, and cPanel session tokens
+    $text =~ s/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\b(?:sk_live|sk_test|pk_live|rk_live)_[A-Za-z0-9]{16,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bxox[baprs]-[A-Za-z0-9\-]{10,}\b|\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b/[redacted-secret]/g;
+    $text =~ s/\bcpsess\d{6,16}\b/[redacted-session]/ig;
+
+    # 0b. Normalize percent-encoded tilde (~) and @ for detection
+    $text =~ s{/%7e([a-z0-9][a-z0-9._\-]{1,47})(?=/|\z)}{/~$1}ig;
+    $text =~ s/\b[a-z0-9._%+\-]{1,64}%40[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+\b/[redacted-email]/ig;
+
+    # 0c. Internal/private hostnames (*.internal, *.local, *.lan, *.corp, *.home.arpa) except cloud metadata
+    $text =~ s{(?<![a-z0-9.\[])(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+(?:internal|local|lan|corp|home\.arpa)(?=\z|/|\?|#|:\d{1,5}\b|[_-]|\.(?:sql|zip|tar|gz|bak)\b)}{
+        lc($&) eq 'metadata.google.internal' ? $& : '[redacted-site]';
+    }ige;
+
     # 1. Scheme URLs with optional userinfo
     $text =~ s{\b(https?|ftp|sftp|ssh)://(?:([^/\@\s]+)\@)?([a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+)(:\d{1,5})?}{
         my ($scheme, $user, $host, $port) = ($1, $2 // '', $3, $4 // '');

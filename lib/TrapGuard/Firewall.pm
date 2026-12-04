@@ -1041,6 +1041,10 @@ sub _record_event {
     $self->{_writes_since_trim}++;
     if ($self->{_writes_since_trim} >= 100) {
         $self->{_writes_since_trim} = 0;
+        # Size-based rotation safeguard (25 MiB) before line-count trimming
+        if (-f $file && (-s $file || 0) > 26_214_400) {
+            rename($file, "$file.1");
+        }
         TrapGuard::CSF::trim_history_file($self->{history_file}, $self->{max_history_entries});
     }
 }
