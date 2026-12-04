@@ -314,7 +314,7 @@ HTML;
             $h .= '</div>';
         } elseif ($tab === 'daily') {
             $selDate = (string)($q['date'] ?? ($days[0]['date'] ?? gmdate('Y-m-d')));
-            $events  = $store->readDay($selDate, ['search' => (string)($q['search'] ?? ''), 'limit' => 500]);
+            $events  = $store->readDay($selDate, ['search' => (string)($q['search'] ?? ''), 'public' => false, 'limit' => 500]);
             $h .= '<div class="tp-daily-grid"><div class="tp-card"><h2>Daily Logs</h2><div class="tp-day-list">';
             foreach ($days as $d) {
                 $act = $d['date'] === $selDate ? ' tp-day-active' : '';
@@ -365,7 +365,7 @@ HTML;
             $stFlt    = (string)($q['status'] ?? 'all');
             $ccFlt    = strtoupper((string)($q['country'] ?? 'ALL'));
             $ctFlt    = strtolower((string)($q['conn_type'] ?? 'all'));
-            $rows     = $store->queryBlacklist(['search' => $search, 'status' => $stFlt, 'country' => $ccFlt, 'conn_type' => $ctFlt, 'limit' => 250]);
+            $rows     = $store->queryBlacklist(['search' => $search, 'status' => $stFlt, 'country' => $ccFlt, 'conn_type' => $ctFlt, 'public' => false, 'limit' => 250]);
             $geoMap   = $store->resolveCountries(array_map(fn($r) => (string)$r['ip'], $rows), 8);
             $intelMap = $store->getIpIntelMap(array_map(fn($r) => (string)$r['ip'], $rows));
             $ccList   = $store->countryBreakdown();

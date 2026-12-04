@@ -304,10 +304,462 @@ final class Store
         return sprintf('%x:%x:%x::/48', $g[1], $g[2], $g[3]);
     }
 
-    public static function sanitizePublicPath(?string $path): string
+    private const UNAMBIGUOUS_TLDS =
+        'co\.uk|org\.uk|ac\.uk|gov\.uk|com\.au|net\.au|org\.au|co\.nz|co\.za|co\.in|co\.jp|co\.kr|co\.il|co\.id|'
+        . 'com\.br|com\.mx|com\.ar|com\.tr|com\.sg|com\.hk|com\.tw|com\.my|com\.ph|com\.vn|com\.ua|com\.pl|com\.sa|'
+        . 'com\.eg|com\.pk|com\.ng|com\.co|com\.pe|com\.cl|com\.cn|net\.cn|org\.cn|com\.ae|'
+        . 'com|net|org|edu|gov|mil|int|biz|info|name|pro|mobi|tel|jobs|travel|aero|coop|museum|asia|cat|xxx|'
+        . 'xyz|site|online|store|shop|tech|cloud|digital|agency|studio|media|news|blog|wiki|world|global|network|'
+        . 'systems|solutions|services|consulting|ventures|capital|finance|group|company|center|club|space|live|life|'
+        . 'today|zone|design|works|tools|host|hosting|domains|website|email|press|reviews|guide|academy|institute|'
+        . 'foundation|charity|church|community|social|team|care|health|clinic|dental|law|legal|realty|estate|homes|'
+        . 'house|property|rentals|villas|luxury|hotels|tours|events|market|deals|exchange|trade|trading|'
+        . 'fund|holdings|partners|associates|management|international|industries|enterprises|engineering|construction|'
+        . 'maintenance|security|software|codes|plus|vip|top|icu|fun|win|bid|click|link|lol|wtf|art|nyc|london|dubai|'
+        . 'berlin|paris|tokyo|miami|vegas|melbourne|sydney|africa|lat|kiwi|one|ooo|run|fyi|bio|eco|green|blue|red|'
+        . 'black|gold|silver|cash|money|bank|pay|loan|loans|credit|insure|tax|accounting|marketing|productions|'
+        . 'graphics|photos|photography|gallery|video|film|music|audio|games|gaming|casino|bet|poker|sport|sports|'
+        . 'fitness|yoga|coffee|cafe|bar|pizza|restaurant|kitchen|recipes|food|wine|beer|fashion|style|beauty|'
+        . 'boutique|shoes|watch|jewelry|gifts|flowers|garden|farm|pet|dog|auto|car|cars|bike|boats|flights|cruises|'
+        . 'vacations|holiday|camp|golf|ski|surf|racing|dating|singles|wedding|family|kids|college|university|courses|'
+        . 'study|training|coach|expert|guru|ninja|rocks|cool|best|free|monster|quest|bond|cfd|sbs|cyou|buzz|rest|'
+        . 'cam|casa|ink|kim|uno|wang|xin|ren|dpdns\.org|duckdns\.org|eu\.org|'
+        . 'ae|uk|de|fr|nl|be|ch|au|nz|ca|us|eu|ro|ru|ua|cz|sk|hu|bg|hr|gr|se|no|dk|fi|ie|jp|kr|sg|hk|tw|vn|th|ph|'
+        . 'sa|qa|kw|bh|om|jo|lb|eg|za|ng|ke|br|ar|cl|mx|uy|ec|pk|bd|lk|kz|uz|az|ee|lv|lt|lu|mt|cy';
+
+    private const AMBIGUOUS_TLDS =
+        'io|ai|co|app|dev|me|tv|cc|gg|ly|to|it|es|pt|in|id|my|vc|im|fm|st|ws|nu|su|tk|cn|pl|ma|ge|is|properties|pub';
+
+    private const GENERIC_SYSTEM_USERS = [
+        '*', 'root', 'admin', 'administrator', 'ubuntu', 'ec2-user', 'centos', 'debian', 'alpine', 'fedora',
+        'rocky', 'alma', 'rhel', 'suse', 'arch', 'user', 'users', 'guest', 'test', 'demo', 'www-data', 'nginx',
+        'apache', 'httpd', 'nobody', 'node', 'app', 'deploy', 'vagrant', 'bitnami', 'forge', 'docker', 'runner',
+        'jenkins', 'gitlab-runner', 'postgres', 'postgresql', 'mysql', 'mariadb', 'redis', 'mongo', 'mongodb',
+        'ftp', 'anonymous', 'public', 'default', 'git', 'www', 'web', 'site', 'service', 'system',
+    ];
+
+    private const GENERIC_VHOST_DIRS = [
+        '*', 'html', 'public', 'public_html', 'htdocs', 'httpdocs', 'default', 'localhost', 'www', 'site',
+        'sites', 'web', 'app', 'apps', 'wordpress', 'wp', 'vhosts', 'cgi-bin', 'all', 'available', 'enabled',
+        'api', 'static', 'assets', 'media', 'uploads', 'files', 'shared', 'current', 'releases', 'staging',
+        'dev', 'test', 'prod', 'production', 'backup', 'backups', 'tmp', 'temp',
+    ];
+
+    private const GENERIC_ROUTE_SEGMENTS = [
+        'login', 'logout', 'signin', 'sign_in', 'sign-in', 'signup', 'sign_up', 'sign-up', 'register',
+        'password', 'passwords', 'reset', 'forgot', 'recover', 'recovery', 'verify', 'confirm', 'activate',
+        'profile', 'profiles', 'settings', 'edit', 'update', 'delete', 'remove', 'create', 'new', 'add',
+        'list', 'all', 'search', 'find', 'me', 'self', 'current', 'index', 'home', 'dashboard', 'billing',
+        'orders', 'payments', 'invoices', 'api', 'auth', 'oauth', 'sso', 'token', 'tokens', 'session',
+        'sessions', 'avatar', 'photo', 'image', 'images', 'export', 'import', 'feed', 'rss', 'xml', 'json',
+        'admin', 'administrator', 'root', 'guest', 'test', 'demo', 'anonymous', 'system', 'support', 'staff',
+        'moderator', 'editor', 'info', 'status', 'health', 'help', 'docs', 'check', 'validate', 'callback',
+        'webhook', 'webhooks', 'notify', 'subscribe', 'unsubscribe', 'preferences', 'security', 'privacy',
+        'terms', 'contact', 'about', 'invite', 'join', 'welcome', 'setup', 'portal', 'panel', 'console',
+        'manage', 'management', 'overview', 'summary', 'activity', 'history', 'notifications', 'messages',
+        'inbox', 'chat', 'groups', 'teams', 'roles', 'permissions', 'keys', 'mfa', '2fa', 'devices', 'apps',
+        'logs', 'audit', 'usage', 'plan', 'plans', 'subscription', 'subscriptions', 'checkout', 'cart',
+        'downloads', 'uploads', 'files', 'media', 'posts', 'comments', 'reviews', 'reports', 'analytics',
+        'metrics', 'stats', 'themes', 'plugins', 'modules', 'templates', 'pages', 'forms', 'tags',
+        'categories', 'items', 'products', 'services', 'events', 'tickets', 'tasks', 'projects', 'clients',
+        'customers', 'contacts', 'backup', 'backups', 'restore', 'sync', 'ping', 'version', 'config', 'env',
+        'debug', 'graphql', 'rest', 'v1', 'v2', 'v3', 'internal', 'public', 'private', 'static', 'assets',
+        'cache', 'tmp', 'temp', 'error', 'errors',
+    ];
+
+    private const GENERIC_ARCHIVE_WORDS = [
+        'db', 'database', 'databases', 'dump', 'dumps', 'mysqldump', 'pgdump', 'backup', 'backups', 'bak',
+        'bkp', 'fullbackup', 'sitebackup', 'webbackup', 'dbbackup', 'mysql', 'mariadb', 'postgres',
+        'postgresql', 'pgsql', 'pg', 'mongo', 'mongodb', 'redis', 'sqlite', 'sqlite3', 'sql', 'data',
+        'datafile', 'schema', 'structure', 'seed', 'init', 'install', 'installer', 'setup', 'test', 'testing',
+        'tests', 'dev', 'devel', 'development', 'stage', 'staging', 'uat', 'qa', 'prod', 'production', 'live',
+        'local', 'localhost', 'old', 'new', 'temp', 'tmp', 'copy', 'orig', 'original', 'archive', 'archives',
+        'export', 'exports', 'import', 'imports', 'full', 'complete', 'all', 'master', 'main', 'default',
+        'sample', 'demo', 'example', 'site', 'sites', 'website', 'websites', 'web', 'www', 'app', 'apps',
+        'api', 'admin', 'cms', 'blog', 'shop', 'store', 'forum', 'portal', 'panel', 'wordpress', 'wp',
+        'joomla', 'drupal', 'magento', 'laravel', 'symfony', 'opencart', 'prestashop', 'woocommerce',
+        'moodle', 'phpbb', 'vbulletin', 'xenforo', 'ghost', 'typo3', 'users', 'user', 'orders', 'members',
+        'clients', 'customers', 'invoices', 'products', 'posts', 'pages', 'tables', 'logs', 'log', 'today',
+        'latest', 'current', 'final', 'public', 'html', 'htdocs', 'httpdocs', 'home', 'root', 'webroot',
+        'wwwroot', 'files', 'file', 'assets', 'uploads', 'media', 'images', 'img', 'src', 'source', 'code',
+        'repo', 'git', 'dist', 'build', 'release', 'releases', 'cpanel', 'plesk', 'directadmin', 'vhosts',
+        'var', 'etc', 'opt', 'srv', 'config', 'conf', 'configs', 'settings', 'secret', 'secrets',
+        'credentials', 'creds', 'password', 'passwords', 'passwd', 'rockyou', 'wordlist', 'wordlists', 'txt',
+        'csv', 'json', 'xml', 'php', 'env', 'tar', 'gz', 'bz2', 'zip', 'migration', 'migrations', 'migrate',
+        'snapshot', 'snapshots', 'restore', 'recovery', 'deploy', 'deployment', 'package', 'bundle', 'theme',
+        'themes', 'plugin', 'plugins', 'module', 'modules', 'vendor', 'storage', 'cache', 'session',
+        'sessions', 'mail', 'email', 'emails', 'contact', 'contacts', 'leads', 'crm', 'erp', 'billing',
+        'payment', 'payments', 'account', 'accounts', 'auth', 'login', 'register', 'profile', 'profiles',
+        'dashboard', 'backend', 'frontend', 'server', 'client', 'mobile', 'android', 'ios', 'desktop', 'docs',
+        'documentation', 'help', 'support', 'ticket', 'tickets', 'chat', 'wiki', 'news', 'press', 'video',
+        'audio', 'music', 'photo', 'photos', 'gallery', 'calendar', 'events', 'booking', 'bookings', 'catalog',
+        'inventory', 'shipping', 'checkout', 'cart', 'review', 'reviews', 'analytics', 'metrics', 'stats',
+        'report', 'reports', 'audit', 'security', 'firewall', 'proxy', 'vpn', 'dns', 'ssl', 'tls', 'cert',
+        'certs', 'key', 'keys', 'token', 'tokens', 'index', 'about', 'info', 'search', 'query', 'feed', 'rss',
+        'sitemap', 'robots', 'favicon', 'manifest', 'worker', 'cron', 'job', 'jobs', 'queue', 'task', 'tasks',
+        'script', 'scripts', 'tool', 'tools', 'util', 'utils', 'lib', 'libs', 'bin', 'sbin', 'usr', 'core',
+        'base', 'common', 'shared', 'global', 'system', 'ftp', 'sftp', 'ssh', 'http', 'https', 'net',
+        'network', 'internal', 'external', 'my', 'our', 'the', 'project', 'service', 'services', 'node',
+        'cluster', 'replica', 'primary', 'secondary', 'mirror', 'sync', 'clean', 'fresh', 'empty', 'blank',
+        'lite', 'pro', 'plus', 'enterprise', 'business', 'personal', 'free', 'trial', 'beta', 'alpha', 'rc',
+        'nightly', 'daily', 'weekly', 'monthly', 'yearly', 'hourly', 'auto', 'manual', 'duplicator',
+        'updraft', 'akeeba', 'jetbackup', 'softaculous', 'installatron', 'phpmyadmin', 'adminer', 'bigdump',
+        'a', 'b', 'c', 'x', 'y', 'z',
+    ];
+
+    private const GENERIC_DOMAIN_LABELS = [
+        'www', 'mail', 'webmail', 'smtp', 'imap', 'pop', 'ftp', 'cpanel', 'whm', 'webdisk', 'autoconfig',
+        'autodiscover', 'admin', 'panel', 'portal', 'blog', 'shop', 'store', 'forum', 'wiki', 'docs', 'help',
+        'support', 'status', 'api', 'app', 'apps', 'dev', 'test', 'stage', 'staging', 'beta', 'alpha', 'demo',
+        'sandbox', 'prod', 'production', 'live', 'site', 'sites', 'web', 'static', 'assets', 'cdn', 'media',
+        'img', 'images', 'files', 'download', 'downloads', 'login', 'auth', 'sso', 'account', 'accounts',
+        'secure', 'my', 'home', 'server', 'host', 'node', 'cloud', 'ns1', 'ns2', 'dns', 'vpn', 'proxy',
+        'access', 'default', 'unknown', 'master', 'wordpress', 'drupal', 'joomla', 'magento', 'laravel',
+        'backup', 'backups', 'database', 'mysql', 'public', 'private', 'internal', 'client', 'clients',
+        'customer', 'customers', 'service', 'services', 'security', 'probes', 'network', 'hosting', 'domain',
+        'website', 'content', 'include', 'includes', 'plugin', 'plugins', 'theme', 'themes', 'upload',
+        'uploads', 'image', 'photo', 'video', 'music', 'world', 'global', 'digital', 'smart', 'super',
+        'quick', 'first', 'index', 'about', 'asset', 'style', 'brand', 'apple', 'google', 'script', 'cache',
+        'debug', 'error', 'check', 'member', 'system', 'config', 'secret', 'secrets', 'local', 'localhost',
+    ];
+
+    private static function redactDecoyMarker(?string $path): string
     {
         if ($path === null || $path === '') return '/';
         return (string)preg_replace('/\btgdecoy[a-z0-9_]+\b/i', '[decoy-login-trap]', $path);
+    }
+
+    private static function isGenericName(string $name, array $allowlist): bool
+    {
+        $low = strtolower(trim($name));
+        if ($low === '' || str_starts_with($low, '[redacted-') || str_starts_with($low, '[decoy-')) {
+            return true;
+        }
+        return in_array($low, $allowlist, true);
+    }
+
+    private static function redactDomainsAndPaths(string $text): string
+    {
+        // 1. Scheme URLs with optional basic-auth userinfo: https://user:pass@host.tld/path
+        $text = (string)preg_replace_callback(
+            '#\b(https?|ftp|sftp|ssh)://(?:([^/@\s]+)@)?([a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+)(:\d{1,5})?#i',
+            static function (array $m): string {
+                $scheme = $m[1];
+                $user   = $m[2] ?? '';
+                $host   = $m[3];
+                $port   = $m[4] ?? '';
+                $userOut = $user !== '' ? '[redacted-user]@' : '';
+                if (filter_var($host, FILTER_VALIDATE_IP) !== false || strcasecmp($host, 'localhost') === 0) {
+                    return "{$scheme}://{$userOut}{$host}{$port}";
+                }
+                return "{$scheme}://{$userOut}[redacted-site]{$port}";
+            },
+            $text
+        );
+
+        // 2. Email addresses: local@domain.tld
+        $text = (string)preg_replace(
+            '/\b[a-z0-9._%+\-]{1,64}@[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+\b/i',
+            '[redacted-email]',
+            $text
+        );
+
+        // 3. Explicit FQDNs with unambiguous TLDs (e.g. /ashgroveventures.net.sql, /blockchain.wiki.sql, /ip.ifconfig.dpdns.org:443)
+        $unambigRx = '~(?<![a-z0-9.\[])(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+(?:' . self::UNAMBIGUOUS_TLDS . ')'
+            . '(?=$|/|\?|#|:\d{1,5}\b|[_-]|\.(?:sql|zip|tar|gz|tgz|bz2|tbz2|xz|zst|7z|rar|bak|old|dump|dmp|sqlite3?|rdb|log|txt|conf|cfg|ini|json|xml|ya?ml|csv|db)\b)~i';
+        $text = (string)preg_replace_callback($unambigRx, static function (array $m): string {
+            $dom = strtolower($m[0]);
+            if (filter_var($dom, FILTER_VALIDATE_IP) !== false) return $m[0];
+            return '[redacted-site]';
+        }, $text);
+
+        // 4. Ambiguous TLDs (e.g. .io, .ai, .co, .app, .dev, .me) when in unambiguous domain context:
+        //    (a) followed by DB/archive extension or :port (e.g. /throwaway.io.sql, /brand.ai.zip, /my.dev:443)
+        $ambigSuffixRx = '~(?<![a-z0-9.\[])(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+(?:' . self::AMBIGUOUS_TLDS . ')'
+            . '(?=:\d{1,5}\b|\.(?:sql|zip|tar|gz|tgz|bz2|tbz2|xz|zst|7z|rar|dump|dmp|sqlite3?|rdb)\b)~i';
+        $text = (string)preg_replace($ambigSuffixRx, '[redacted-site]', $text);
+
+        //    (b) preceded by www. (e.g. /www.throwaway.io/)
+        $ambigWwwRx = '~(?<![a-z0-9.\[])www\.(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+(?:' . self::AMBIGUOUS_TLDS . ')(?=$|/|\?|#|:\d{1,5}\b|[_-])~i';
+        $text = (string)preg_replace($ambigWwwRx, '[redacted-site]', $text);
+
+        // 5. Hosting vhost / site directories: /var/www/vhosts/<site>, /var/www/<site>, /srv/www/<site>, /domains/<site>, /vhosts/<site>, /sites/<site>
+        $text = (string)preg_replace_callback(
+            '~((?:^|/)(?:var/www/vhosts|var/www|srv/www|vhosts|domains|sites)/)([^/?#]+)~i',
+            static function (array $m): string {
+                $seg = $m[2];
+                if (self::isGenericName($seg, self::GENERIC_VHOST_DIRS)) return $m[0];
+                if (str_starts_with($seg, '.') || preg_match('/\.(?:php|html?|js|css|json|xml|txt|png|jpe?g|gif|svg|ico|webp)$/i', $seg)) {
+                    return $m[0];
+                }
+                return $m[1] . '[redacted-site]';
+            },
+            $text
+        );
+
+        // 6. Apache/cPanel mod_userdir tilde usernames: /~username/... (preserves literal /~/.aws/credentials)
+        $text = (string)preg_replace_callback(
+            '#(/~)([a-z0-9][a-z0-9._\-]{1,47})(?=/|$)#i',
+            static function (array $m): string {
+                if (strcasecmp($m[2], 'root') === 0 || str_starts_with(strtolower($m[2]), '[redacted-')) {
+                    return $m[0];
+                }
+                return $m[1] . '[redacted-user]';
+            },
+            $text
+        );
+
+        // 7. Home directory usernames: /home/<user>/, /home2/<user>/, and macOS/Windows /Users/<user>/
+        $text = (string)preg_replace_callback(
+            '~((?:^|/)home\d*/)([^/?#]+)(?=/|$)~i',
+            static function (array $m): string {
+                $u = $m[2];
+                if (self::isGenericName($u, self::GENERIC_SYSTEM_USERS) || str_starts_with($u, '.')) {
+                    return $m[0];
+                }
+                return $m[1] . '[redacted-user]';
+            },
+            $text
+        );
+        $text = (string)preg_replace_callback(
+            '~((?:^|/|C:/)Users/)([^/?#]+)(?=/|$)~',
+            static function (array $m): string {
+                $u = $m[2];
+                if (self::isGenericName($u, self::GENERIC_SYSTEM_USERS)
+                    || self::isGenericName($u, self::GENERIC_ROUTE_SEGMENTS)
+                    || str_starts_with($u, '.')) {
+                    return $m[0];
+                }
+                return $m[1] . '[redacted-user]';
+            },
+            $text
+        );
+
+        // 8. Web / CMS user, author, profile, member, account, cpanel path segments
+        $text = (string)preg_replace_callback(
+            '~((?:^|/)(?:author|user|users|u|profile|profiles|member|members|account|accounts|cpanel)/)([^/?#]+)(?=/|$)~i',
+            static function (array $m): string {
+                $u = $m[2];
+                if (preg_match('/^\d+$/', $u) || str_starts_with($u, '.')) return $m[0];
+                if (self::isGenericName($u, self::GENERIC_ROUTE_SEGMENTS)) return $m[0];
+                if (preg_match('/\.(?:php|html?|js|css|json|xml|txt|png|jpe?g|gif|svg|ico|webp|asp|aspx|jsp|cfm|cgi|pl|py|rb|sh|do|action|axd)$/i', $u)) {
+                    return $m[0];
+                }
+                return $m[1] . '[redacted-user]';
+            },
+            $text
+        );
+
+        // 9. Hosting backup filename patterns with usernames:
+        //    cpmove-<user>.tar.gz, backup-<date>_<time>_<user>.tar.gz, cpanel-<user>.zip
+        $arcExt = '(?:\.sql(?:\.(?:gz|bz2|xz|zst|zip|tar\.gz|tgz))?|\.sqlite3?|\.rdb|\.dump|\.dmp|\.tar\.(?:gz|bz2|xz|zst)|\.tgz|\.tbz2|\.tar|\.zip|\.7z|\.rar)';
+        $text = (string)preg_replace(
+            '~((?:^|/)cpmove-)([a-z0-9][a-z0-9._\-]{1,47})(' . $arcExt . ')$~i',
+            '$1[redacted-user]$3',
+            $text
+        );
+        $text = (string)preg_replace(
+            '~((?:^|/)backup-\d{1,2}\.\d{1,2}\.\d{4}_\d{2}-\d{2}-\d{2}_)([a-z0-9][a-z0-9._\-]{1,47})(' . $arcExt . ')$~i',
+            '$1[redacted-user]$3',
+            $text
+        );
+        $text = (string)preg_replace_callback(
+            '~((?:^|/)(?:cpanel|plesk|directadmin|whm)[-_])([a-z0-9][a-z0-9._\-]{1,47})(' . $arcExt . ')$~i',
+            static function (array $m): string {
+                if (self::isGenericName($m[2], self::GENERIC_ARCHIVE_WORDS)) return $m[0];
+                return $m[1] . '[redacted-user]' . $m[3];
+            },
+            $text
+        );
+
+        // 10. Non-TLD site/username database dumps & archives (e.g. /ashgroveventures.sql, /arabranc.tar.gz, /starlingdubai_backup.zip)
+        $text = (string)preg_replace_callback(
+            '~(^|/)([^/?#]+)(' . $arcExt . ')$~i',
+            static function (array $m): string {
+                $prefix = $m[1];
+                $stem   = $m[2];
+                $ext    = $m[3];
+                if (str_contains($stem, '[redacted-') || str_contains($stem, '[decoy-')) {
+                    return $m[0];
+                }
+                // Preserve backups of standard code/config/wordlist files (e.g. rockyou.txt.gz, config.php.bak)
+                if (preg_match('/\.(?:php|json|ya?ml|xml|txt|csv|ini|conf|cfg|env|js|css|html?|htaccess|htpasswd|key|pem|crt|log|md|sh|py|pl|rb|asp|aspx|jsp|inc)$/i', $stem)) {
+                    return $m[0];
+                }
+                $tokens = preg_split('/[-_.]+/', strtolower($stem)) ?: [];
+                $hasCustom = false;
+                foreach ($tokens as $tok) {
+                    if ($tok === '') continue;
+                    // Numeric dates/counters/versions (2026, 04, v2, db1, backup2, site1)
+                    if (preg_match('/^(?:\d+|v\d+|(?:db|site|web|www|backup|dump|test|old|new|copy|dev|prod|stage|bak|app|archive)\d+)$/', $tok)) {
+                        continue;
+                    }
+                    if (!in_array($tok, self::GENERIC_ARCHIVE_WORDS, true)) {
+                        $hasCustom = true;
+                        break;
+                    }
+                }
+                return $hasCustom ? ($prefix . '[redacted-site]' . $ext) : $m[0];
+            },
+            $text
+        );
+
+        return $text;
+    }
+
+    private static function redactContextDomain(string $text, ?string $contextDomain): string
+    {
+        if ($contextDomain === null) return $text;
+        $dom = strtolower(trim($contextDomain));
+        $dom = (string)preg_replace('/:\d+$/', '', $dom);
+        $dom = (string)preg_replace('/^www\./', '', $dom);
+        if ($dom === '' || filter_var($dom, FILTER_VALIDATE_IP) !== false || !str_contains($dom, '.')) {
+            return $text;
+        }
+        if (in_array($dom, ['unknown', 'master', 'server-default', 'default', 'localhost', 'security-probes'], true)) {
+            return $text;
+        }
+
+        // Exact full domain match anywhere in path/query
+        $text = (string)preg_replace(
+            '/(?<![a-z0-9])' . preg_quote($dom, '/') . '(?![a-z0-9])/i',
+            '[redacted-site]',
+            $text
+        );
+
+        // Extract meaningful non-TLD labels (skip generic subdomains and TLD)
+        $parts = explode('.', $dom);
+        if (count($parts) >= 2) {
+            array_pop($parts);
+            // Drop second-level country prefix like "co" in "example.co.uk"
+            if (count($parts) >= 2 && in_array(end($parts), ['co', 'com', 'net', 'org', 'gov', 'ac', 'edu'], true)) {
+                array_pop($parts);
+            }
+        }
+
+        $candidates = [];
+        $primaryLabels = [];
+        foreach ($parts as $lbl) {
+            if (strlen($lbl) < 4 || in_array($lbl, self::GENERIC_DOMAIN_LABELS, true)) continue;
+            $candidates[] = $lbl;
+            $primaryLabels[] = $lbl;
+            $collapsed = str_replace('-', '', $lbl);
+            if ($collapsed !== $lbl && strlen($collapsed) >= 4 && !in_array($collapsed, self::GENERIC_DOMAIN_LABELS, true)) {
+                $candidates[] = $collapsed;
+            }
+        }
+
+        foreach (array_unique($candidates) as $lbl) {
+            $text = (string)preg_replace(
+                '/(?<![a-z0-9])' . preg_quote($lbl, '/') . '(?![a-z0-9])/i',
+                '[redacted-site]',
+                $text
+            );
+        }
+
+        // Also catch brand-prefix asset/file names (e.g. almas-logo-1024-2.png on almasaman.com)
+        if ($primaryLabels) {
+            $text = (string)preg_replace_callback(
+                '/(^|\/)([^\/?#]+)$/',
+                static function (array $m) use ($primaryLabels): string {
+                    $base = $m[2];
+                    $newBase = (string)preg_replace_callback(
+                        '/(?<![a-z0-9\[])([a-z][a-z0-9]{4,31})(?=[-_](?:logo|brand|icon|banner|header|footer|favicon|backup|dump|db|sql|site|web|archive|export|staging|prod|dev|old|new|\d{4})\b)/i',
+                        static function (array $tm) use ($primaryLabels): string {
+                            $tok = strtolower($tm[1]);
+                            if (in_array($tok, self::GENERIC_DOMAIN_LABELS, true) || in_array($tok, self::GENERIC_ARCHIVE_WORDS, true)) {
+                                return $tm[0];
+                            }
+                            foreach ($primaryLabels as $pl) {
+                                if (str_starts_with($pl, $tok)) {
+                                    return '[redacted-site]';
+                                }
+                            }
+                            return $tm[0];
+                        },
+                        $base
+                    );
+                    return $m[1] . $newBase;
+                },
+                $text
+            );
+        }
+
+        return $text;
+    }
+
+    public static function sanitizePublicPath(?string $path, ?string $contextDomain = null): string
+    {
+        if ($path === null || $path === '') return '/';
+        $p = self::redactDecoyMarker($path);
+
+        $qPos = strpos($p, '?');
+        $pathPart  = $qPos === false ? $p : substr($p, 0, $qPos);
+        $queryPart = $qPos === false ? null : substr($p, $qPos + 1);
+
+        $pathPart = self::redactDomainsAndPaths($pathPart);
+        $pathPart = self::redactContextDomain($pathPart, $contextDomain);
+
+        if ($queryPart !== null) {
+            $userKeys = [
+                'user', 'username', 'user_name', 'uname', 'login', 'log', 'author', 'author_name',
+                'email', 'mail', 'e-mail', 'account', 'acct', 'cpanel_user', 'owner', 'member',
+            ];
+            $siteKeys = [
+                'domain', 'host', 'hostname', 'site', 'sitename', 'site_name', 'vhost',
+                'tenant', 'org', 'organization', 'company', 'client', 'customer',
+            ];
+            $genericQueryVals = [
+                'admin', 'administrator', 'root', 'test', 'demo', 'guest', 'user', 'users',
+                'true', 'false', 'null', 'none', 'localhost', 'default', 'example',
+            ];
+
+            $pairs = explode('&', $queryPart);
+            foreach ($pairs as &$pair) {
+                $eqPos = strpos($pair, '=');
+                if ($eqPos === false) {
+                    $pair = self::redactContextDomain(self::redactDomainsAndPaths($pair), $contextDomain);
+                    continue;
+                }
+                $k = substr($pair, 0, $eqPos);
+                $v = substr($pair, $eqPos + 1);
+                $kLow = strtolower(rawurldecode($k));
+                $vDec = rawurldecode($v);
+                $isAttackPayload = (bool)preg_match('/[\'"<>()\\\\]|(?:\.\.\/|\$\{|union\s+select|select\s+|invokefunction)/i', $vDec);
+
+                if (in_array($kLow, $siteKeys, true) && $vDec !== '' && !$isAttackPayload
+                    && !preg_match('/^\d+$/', $vDec) && !in_array(strtolower($vDec), $genericQueryVals, true)) {
+                    $pair = $k . '=[redacted-site]';
+                } elseif (in_array($kLow, $userKeys, true) && $vDec !== '' && !$isAttackPayload
+                    && !preg_match('/^\d+$/', $vDec) && !in_array(strtolower($vDec), $genericQueryVals, true)) {
+                    $pair = $k . '=' . (str_contains($vDec, '@') ? '[redacted-email]' : '[redacted-user]');
+                } else {
+                    $vClean = self::redactContextDomain(self::redactDomainsAndPaths($v), $contextDomain);
+                    $pair = $k . '=' . $vClean;
+                }
+            }
+            unset($pair);
+            $queryPart = implode('&', $pairs);
+        }
+
+        $out = $queryPart === null ? $pathPart : ($pathPart . '?' . $queryPart);
+        // Collapse accidental consecutive duplicate placeholders like [redacted-site].[redacted-site]
+        $out = (string)preg_replace('/\[redacted-site\](?:\.\[redacted-site\])+/', '[redacted-site]', $out);
+        return $out;
+    }
+
+    public static function sanitizePublicPaths(array $paths, ?string $contextDomain = null): array
+    {
+        $out = [];
+        $seen = [];
+        foreach ($paths as $p) {
+            $sp = self::sanitizePublicPath((string)$p, $contextDomain);
+            if (!isset($seen[$sp])) {
+                $seen[$sp] = true;
+                $out[] = $sp;
+            }
+        }
+        return $out;
     }
 
     // -----------------------------------------------------------------------
@@ -1168,8 +1620,8 @@ final class Store
             // Normalize BOTH raw log_excerpt path and submitted path identically so
             // double-encoded, Tomcat ;param, and absolute-URI attacks NEVER fail!
             $parsedTarget = (string)$parsed['path'];
-            $lp = self::normalizeUrlPath(self::sanitizePublicPath($parsedTarget));
-            $sp = self::normalizeUrlPath(self::sanitizePublicPath($path));
+            $lp = self::normalizeUrlPath(self::redactDecoyMarker($parsedTarget));
+            $sp = self::normalizeUrlPath(self::redactDecoyMarker($path));
             if (strcasecmp($lp, $sp) !== 0) return [false, 'log_path_mismatch'];
         }
 
@@ -1681,7 +2133,7 @@ final class Store
                 if ($action !== 'unban') {
                     $this->addUniqueCapped($rec['reasons'],    $rule, 30);
                     $this->addUniqueCapped($rec['categories'], $cls['category'], 15);
-                    $this->addUniqueCapped($rec['paths'],      self::sanitizePublicPath($path), 12);
+                    $this->addUniqueCapped($rec['paths'],      self::sanitizePublicPath($path, $domain), 12);
                 }
                 $rec['risk_score'] = self::computeRiskScore($rec);
                 $bl[$ip] = $rec;
@@ -1808,6 +2260,7 @@ final class Store
         $category = strtolower((string)($opts['category'] ?? 'all'));
         $country  = strtoupper((string)($opts['country'] ?? 'ALL'));
         $connType = strtolower((string)($opts['conn_type'] ?? 'all'));
+        $isPublic = !array_key_exists('public', $opts) || !empty($opts['public']);
         $limit    = (int)($opts['limit'] ?? 250);
 
         $bl = $this->readJsonHash($this->blacklistFile);
@@ -1853,10 +2306,21 @@ final class Store
                     (string)($intel['isp'] ?? ''), (string)($intel['org'] ?? ''), (string)($intel['asn'] ?? ''),
                     (string)($intel['connection_type'] ?? ''), implode(' ', (array)($intel['proxy_protocols'] ?? [])),
                 ] : [];
-                $hay = strtolower(implode(' ', array_merge(
-                    [(string)($r['ip'] ?? ''), (string)($r['last_reason'] ?? ''), (string)($r['last_path'] ?? ''), (string)($r['last_domain'] ?? ''), (string)($r['last_server'] ?? '')],
-                    $r['servers'] ?? [], $r['platforms'] ?? [], $r['reasons'] ?? [], $r['categories'] ?? [], $intelTokens
-                )));
+                if ($isPublic) {
+                    $ctxDom = (string)($r['last_domain'] ?? '');
+                    $pubPaths = !empty($r['paths'])
+                        ? self::sanitizePublicPaths((array)$r['paths'], $ctxDom)
+                        : [self::sanitizePublicPath((string)($r['last_path'] ?? '/'), $ctxDom)];
+                    $hay = strtolower(implode(' ', array_merge(
+                        [(string)($r['ip'] ?? ''), (string)($r['last_reason'] ?? ''), self::sanitizePublicPath((string)($r['last_path'] ?? '/'), $ctxDom)],
+                        $pubPaths, $r['platforms'] ?? [], $r['reasons'] ?? [], $r['categories'] ?? [], $intelTokens
+                    )));
+                } else {
+                    $hay = strtolower(implode(' ', array_merge(
+                        [(string)($r['ip'] ?? ''), (string)($r['last_reason'] ?? ''), (string)($r['last_path'] ?? ''), (string)($r['last_domain'] ?? ''), (string)($r['last_server'] ?? '')],
+                        $r['servers'] ?? [], $r['platforms'] ?? [], $r['reasons'] ?? [], $r['categories'] ?? [], $intelTokens
+                    )));
+                }
                 if (strpos($hay, $search) === false) continue;
             }
             $out[] = $r;
@@ -1943,21 +2407,29 @@ final class Store
         $path = $this->dailyDir . "/$date.jsonl";
         if (!is_file($path)) return [];
 
-        $search = strtolower((string)($opts['search'] ?? ''));
-        $server = strtolower((string)($opts['server'] ?? 'all'));
-        $limit  = (int)($opts['limit'] ?? 500);
-        $lines  = @file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
-        $out    = [];
+        $search   = strtolower((string)($opts['search'] ?? ''));
+        $server   = strtolower((string)($opts['server'] ?? 'all'));
+        $isPublic = !array_key_exists('public', $opts) || !empty($opts['public']);
+        $limit    = (int)($opts['limit'] ?? 500);
+        $lines    = @file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+        $out      = [];
 
         for ($i = count($lines) - 1; $i >= 0; $i--) {
             $obj = json_decode($lines[$i], true);
             if (!is_array($obj)) continue;
             if ($server !== '' && $server !== 'all' && strtolower((string)($obj['node'] ?? '')) !== $server) continue;
             if ($search !== '') {
-                $hay = strtolower(implode(' ', [
-                    $obj['ip'] ?? '', $obj['node'] ?? '', $obj['platform'] ?? '', $obj['domain'] ?? '',
-                    $obj['path'] ?? '', $obj['rule'] ?? '', $obj['user_agent'] ?? '', $obj['message'] ?? '',
-                ]));
+                if ($isPublic) {
+                    $sp = self::sanitizePublicPath((string)($obj['path'] ?? '/'), (string)($obj['domain'] ?? ''));
+                    $hay = strtolower(implode(' ', [
+                        $obj['ip'] ?? '', $obj['platform'] ?? '', $sp, $obj['rule'] ?? '', $obj['user_agent'] ?? '',
+                    ]));
+                } else {
+                    $hay = strtolower(implode(' ', [
+                        $obj['ip'] ?? '', $obj['node'] ?? '', $obj['platform'] ?? '', $obj['domain'] ?? '',
+                        $obj['path'] ?? '', $obj['rule'] ?? '', $obj['user_agent'] ?? '', $obj['message'] ?? '',
+                    ]));
+                }
                 if (strpos($hay, $search) === false) continue;
             }
             $out[] = $obj;
@@ -2063,9 +2535,12 @@ final class Store
 
     public static function publicIpRecord(array $rec, bool $showDomains = false): array
     {
+        $ctxDom = (string)($rec['last_domain'] ?? '');
         $cats  = !empty($rec['categories']) ? $rec['categories'] : [self::classifyAttack((string)($rec['last_reason'] ?? ''), (string)($rec['last_path'] ?? ''), '')['category']];
         $plats = !empty($rec['platforms'])  ? $rec['platforms']  : [(string)($rec['last_platform'] ?? 'Linux')];
-        $paths = !empty($rec['paths'])      ? array_map([self::class, 'sanitizePublicPath'], $rec['paths']) : [self::sanitizePublicPath((string)($rec['last_path'] ?? '/'))];
+        $paths = !empty($rec['paths'])
+            ? self::sanitizePublicPaths((array)$rec['paths'], $ctxDom)
+            : [self::sanitizePublicPath((string)($rec['last_path'] ?? '/'), $ctxDom)];
 
         $out = [
             'ip'           => (string)$rec['ip'],
@@ -2079,7 +2554,7 @@ final class Store
             'categories'   => $cats,
             'reasons'      => $rec['reasons'] ?? [(string)($rec['last_reason'] ?? 'probe')],
             'paths'        => $paths,
-            'last_path'    => self::sanitizePublicPath((string)($rec['last_path'] ?? '/')),
+            'last_path'    => self::sanitizePublicPath((string)($rec['last_path'] ?? '/'), $ctxDom),
             'last_reason'  => (string)($rec['last_reason'] ?? 'probe'),
             'last_driver'  => (string)($rec['last_driver'] ?? 'firewall'),
         ];
@@ -2671,8 +3146,9 @@ final class Store
         $counts = [];
         foreach ($bl as $r) {
             if (($r['status'] ?? '') !== 'blocked') continue;
-            foreach ((array)($r['paths'] ?? [self::sanitizePublicPath((string)($r['last_path'] ?? '/'))]) as $p) {
-                $p = self::sanitizePublicPath((string)$p);
+            $ctxDom = (string)($r['last_domain'] ?? '');
+            $rawPaths = !empty($r['paths']) ? (array)$r['paths'] : [(string)($r['last_path'] ?? '/')];
+            foreach (self::sanitizePublicPaths($rawPaths, $ctxDom) as $p) {
                 $counts[$p] = ($counts[$p] ?? 0) + 1;
             }
         }

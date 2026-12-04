@@ -422,7 +422,7 @@ sub render_ip_page {
 
     $html .= '<div class="tp-timeline">';
     for my $ev (@{$hist}) {
-        my $safe_path = TrapGuard::MasterStore::sanitize_public_path($ev->{path} // '/');
+        my $safe_path = TrapGuard::MasterStore::sanitize_public_path($ev->{path} // '/', $ev->{domain});
         my $cls       = TrapGuard::MasterStore::classify_attack($ev->{rule}, $safe_path, $ev->{user_agent});
         my $plat      = $ev->{platform} || uc($ev->{driver} || 'Linux');
         my $act       = uc($ev->{action} // 'BLOCKED');
@@ -513,7 +513,7 @@ sub render_daily_page {
         $html .= '<div class="tp-table-wrap"><table class="tp-table">';
         $html .= '<thead><tr><th>Time (UTC)</th><th>IP Address</th><th>Platform</th><th>Attempted Action &amp; Path</th></tr></thead><tbody>';
         for my $ev (@{$events}) {
-            my $safe_path = TrapGuard::MasterStore::sanitize_public_path($ev->{path} // '/');
+            my $safe_path = TrapGuard::MasterStore::sanitize_public_path($ev->{path} // '/', $ev->{domain});
             my $cls       = TrapGuard::MasterStore::classify_attack($ev->{rule}, $safe_path, $ev->{user_agent});
             my $t         = $ev->{iso_time} // '';
             $t =~ s/\A\d{4}-\d{2}-\d{2}T//;

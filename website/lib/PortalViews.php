@@ -709,7 +709,7 @@ HTML;
             . '<p class="tp-muted">Every recorded action by <code>' . self::esc($ip) . '</code> across all monitored platforms, newest first.</p><div class="tp-timeline">';
 
         foreach ($hist as $ev) {
-            $sp   = Store::sanitizePublicPath((string)($ev['path'] ?? '/'));
+            $sp   = Store::sanitizePublicPath((string)($ev['path'] ?? '/'), (string)($ev['domain'] ?? ''));
             $cls  = Store::classifyAttack((string)($ev['rule'] ?? ''), $sp, (string)($ev['user_agent'] ?? ''));
             $plat = (string)($ev['platform'] ?? strtoupper((string)($ev['driver'] ?? 'Linux')));
             $day  = (string)($ev['day'] ?? substr((string)($ev['iso_time'] ?? ''), 0, 10));
@@ -798,7 +798,7 @@ HTML;
 
             $h .= '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>Time (UTC)</th><th>IP, Country &amp; Network</th><th>Platform</th><th>Attempted Action &amp; Path</th></tr></thead><tbody>';
             foreach ($events as $ev) {
-                $sp  = Store::sanitizePublicPath((string)($ev['path'] ?? '/'));
+                $sp  = Store::sanitizePublicPath((string)($ev['path'] ?? '/'), (string)($ev['domain'] ?? ''));
                 $cls = Store::classifyAttack((string)($ev['rule'] ?? ''), $sp, (string)($ev['user_agent'] ?? ''));
                 $t   = str_replace('Z', '', preg_replace('/^\d{4}-\d{2}-\d{2}T/', '', (string)($ev['iso_time'] ?? '')));
                 $eip = (string)($ev['ip'] ?? '');
@@ -1217,7 +1217,7 @@ HTML;
            . '<p>TrapGuard Firewall runs locally on your server and reads web server access logs solely to identify automated exploit probes, scanner User-Agents, and decoy login submissions.</p>'
            . '<p>When a server operator enables central Master reporting, TrapGuard transmits only network-security threat telemetry: the offending public IP address, UTC timestamp, matched attack rule, sanitized request path, HTTP status code, and User-Agent.</p>'
            . '<h2>2. Privacy-by-Default Redaction</h2>'
-           . '<ul><li><strong>Customer domain names</strong> are hidden from all public blocklist pages, feeds, and APIs by default.</li>'
+           . '<ul><li><strong>Customer domain names, detected site names, and usernames</strong> are automatically redacted (<code>[redacted-site]</code>, <code>[redacted-user]</code>, <code>[redacted-email]</code>) from all public blocklist pages, daily logs, search filters, feeds, and APIs by default.</li>'
            . '<li><strong>Secret decoy markers</strong> are automatically redacted (<code>[decoy-login-trap]</code>) prior to publication.</li>'
            . '<li><strong>No personal visitor data, cookies, or session contents</strong> are collected or published.</li></ul>'
            . '<h2>3. Local-Only Mode &amp; Opt-Out</h2>'

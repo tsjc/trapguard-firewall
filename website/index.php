@@ -542,7 +542,7 @@ if ($path === '/api/lookup' || $path === '/api/v1/lookup') {
     $res = $store->lookupIp((string)($_GET['ip'] ?? ''), 250);
     if (!$res['valid']) sendJson(400, ['valid' => false, 'error' => 'invalid_ip'], true);
     $pubHist = array_map(function (array $ev): array {
-        $sp  = Store::sanitizePublicPath((string)($ev['path'] ?? '/'));
+        $sp  = Store::sanitizePublicPath((string)($ev['path'] ?? '/'), (string)($ev['domain'] ?? ''));
         $cls = Store::classifyAttack((string)($ev['rule'] ?? ''), $sp, (string)($ev['user_agent'] ?? ''));
         return [
             'iso_time'   => $ev['iso_time'] ?? '',
