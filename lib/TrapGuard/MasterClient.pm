@@ -13,6 +13,7 @@ use HTTP::Tiny ();
 use TrapGuard::Config ();
 use TrapGuard::LogDiscovery ();
 use TrapGuard::RuleEngine ();
+use TrapGuard::Privacy ();
 
 # Non-blocking agent reporter for TrapGuard Master Server.
 #
@@ -324,6 +325,14 @@ sub enqueue {
     # Remote agents only submit block detections, never global unbans
     return 0 if lc($record->{action} // '') eq 'unban';
 
+    # Privacy-by-design: omit customer domain names and redact any detected site names,
+    # emails, or usernames from path, message, and log_excerpt BEFORE leaving the server.
+    my $ctx_dom  = defined $record->{source_domain} ? $record->{source_domain} : ($record->{domain} // '');
+    my $ctx_user = $record->{source_user} // '';
+    my $safe_path    = substr(TrapGuard::Privacy::sanitize_public_path($record->{path} // '/', $ctx_dom, $ctx_user), 0, 300);
+    my $safe_msg     = TrapGuard::Privacy::sanitize_outbound_message($record->{message} // '', $ctx_dom, $ctx_user);
+    my $safe_excerpt = TrapGuard::Privacy::sanitize_log_excerpt($record->{log_excerpt} // '', $ctx_dom, $ctx_user);
+
     my %payload = (
         node            => $self->{node_name},
         platform        => ($record->{platform} || $self->{platform} || 'Linux'),
@@ -334,17 +343,16 @@ sub enqueue {
         driver          => $record->{driver}          // 'unknown',
         ban_mode        => $record->{ban_mode}        // 'permanent',
         ttl             => int($record->{ttl}         || 0),
-        domain          => $record->{domain}          // 'unknown',
-        path            => $record->{path}            // '/',
+        path            => $safe_path,
         method          => $record->{method}          // 'GET',
         status          => int($record->{status}      || 0),
         rule            => $record->{rule}            // 'unknown',
         reason          => $record->{rule}            // 'unknown',
-        message         => substr(($record->{message}     // ''), 0, 300),
+        message         => $safe_msg,
         user_agent      => substr(($record->{user_agent}  // ''), 0, 200),
         source          => $record->{source}          // 'logwatcher',
         log_source_hash => $record->{log_source_hash} // '',
-        log_excerpt     => substr(($record->{log_excerpt} // ''), 0, 320),
+        log_excerpt     => $safe_excerpt,
     );
 
     my $line = JSON::PP->new->utf8->canonical->encode(\%payload) . "\n";

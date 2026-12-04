@@ -616,7 +616,7 @@ final class Store
         if ($dom === '' || filter_var($dom, FILTER_VALIDATE_IP) !== false || !str_contains($dom, '.')) {
             return $text;
         }
-        if (in_array($dom, ['unknown', 'master', 'server-default', 'default', 'localhost', 'security-probes'], true)) {
+        if (in_array($dom, ['unknown', 'master', 'server-default', 'default', 'localhost', 'security-probes', 'omitted', 'redacted'], true)) {
             return $text;
         }
 
@@ -2011,7 +2011,7 @@ final class Store
                 }
 
                 $rule   = $this->cleanStr((string)($ev['rule'] ?? $ev['reason'] ?? 'unknown'), 120) ?: 'unknown';
-                $domain = $this->cleanStr((string)($ev['domain'] ?? 'unknown'), 120) ?: 'unknown';
+                $domain = $this->cleanStr((string)($ev['domain'] ?? 'omitted'), 120) ?: 'omitted';
                 $path   = $this->cleanStr((string)($ev['path'] ?? '/'), 300) ?: '/';
                 $method = strtoupper($this->cleanStr((string)($ev['method'] ?? 'GET'), 16)) ?: 'GET';
                 $status = (isset($ev['status']) && is_numeric($ev['status'])) ? (int)$ev['status'] : 0;

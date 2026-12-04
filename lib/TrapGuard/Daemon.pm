@@ -19,6 +19,7 @@ use TrapGuard::CSF ();
 use TrapGuard::Firewall ();
 use TrapGuard::MasterClient ();
 use TrapGuard::Honeypot ();
+use TrapGuard::Privacy ();
 
 my %LOG_LEVELS = (
     debug => 10,
@@ -649,32 +650,41 @@ sub _dispatch_block {
     }
 
     # Forward every block / dry-run event asynchronously to Master server with
-    # genuine LogWatcher proof (log_source_hash + sanitized raw log_excerpt).
+    # genuine LogWatcher proof (log_source_hash + privacy-sanitized log_excerpt).
+    # Customer domain names and usernames are omitted/redacted locally BEFORE leaving the server.
     if ($self->{master} && $self->{master}->is_enabled() && ref($res->{record}) eq 'HASH'
         && ($res->{status} eq 'blocked' || $res->{status} eq 'already_blocked' || $res->{status} eq 'dry_run'))
     {
         require Digest::SHA;
-        my $excerpt = defined $opts{raw_line} ? $opts{raw_line} : ($entry->{raw} // '');
-        $excerpt =~ tr/\r\n/  /;
-        $excerpt =~ s/\btgdecoy[a-z0-9_]+\b/[decoy-login-trap]/ig;
-        $excerpt = substr($excerpt, 0, 320);
+        my $raw_domain = $entry->{domain} // '';
         my $sp = (defined $opts{source_path} && $opts{source_path} ne '')
             ? $opts{source_path}
             : ($entry->{source_path} // 'trapguard-logwatcher');
+        my $raw_user = TrapGuard::Privacy::extract_username_from_log_path($sp);
         my $src_hash = Digest::SHA::sha256_hex($sp);
+
+        my $excerpt = defined $opts{raw_line} ? $opts{raw_line} : ($entry->{raw} // '');
+        $excerpt = TrapGuard::Privacy::sanitize_log_excerpt($excerpt, $raw_domain, $raw_user);
 
         # Preserve query string on query-rule hits so Master can verify SQLi/JNDI/SSRF evidence!
         my $report_path = $res->{record}{path};
         if (($match->{type} // '') eq 'query' || ($match->{rule} // '') =~ /\Aquery:/i) {
-            my $rt = defined $entry->{target} ? $entry->{target} : $report_path;
-            $rt =~ s/\btgdecoy[a-z0-9_]+\b/[decoy-login-trap]/ig;
-            $report_path = substr($rt, 0, 300);
+            $report_path = defined $entry->{target} ? $entry->{target} : $report_path;
         }
+        $report_path = substr(TrapGuard::Privacy::sanitize_public_path($report_path, $raw_domain, $raw_user), 0, 300);
+
+        my $report_msg = TrapGuard::Privacy::sanitize_outbound_message($res->{record}{message}, $raw_domain, $raw_user);
+
+        my %ev_out = %{$res->{record}};
+        delete $ev_out{domain};
 
         $self->{master}->enqueue({
-            %{$res->{record}},
+            %ev_out,
             path            => $report_path,
+            message         => $report_msg,
             source          => 'logwatcher',
+            source_domain   => $raw_domain,
+            source_user     => $raw_user,
             log_source_hash => $src_hash,
             log_excerpt     => $excerpt,
         });

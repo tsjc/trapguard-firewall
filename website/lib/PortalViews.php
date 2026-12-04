@@ -1217,7 +1217,7 @@ HTML;
            . '<p>TrapGuard Firewall runs locally on your server and reads web server access logs solely to identify automated exploit probes, scanner User-Agents, and decoy login submissions.</p>'
            . '<p>When a server operator enables central Master reporting, TrapGuard transmits only network-security threat telemetry: the offending public IP address, UTC timestamp, matched attack rule, sanitized request path, HTTP status code, and User-Agent.</p>'
            . '<h2>2. Privacy-by-Default Redaction</h2>'
-           . '<ul><li><strong>Customer domain names, detected site names, and usernames</strong> are automatically redacted (<code>[redacted-site]</code>, <code>[redacted-user]</code>, <code>[redacted-email]</code>) from all public blocklist pages, daily logs, search filters, feeds, and APIs by default.</li>'
+           . '<ul><li><strong>Customer domain names and usernames</strong> are omitted locally by the TrapGuard agent before transmission, and any detected site names or usernames in request paths are automatically redacted (<code>[redacted-site]</code>, <code>[redacted-user]</code>, <code>[redacted-email]</code>) across all public blocklist pages, daily logs, search filters, feeds, and APIs.</li>'
            . '<li><strong>Secret decoy markers</strong> are automatically redacted (<code>[decoy-login-trap]</code>) prior to publication.</li>'
            . '<li><strong>No personal visitor data, cookies, or session contents</strong> are collected or published.</li></ul>'
            . '<h2>3. Local-Only Mode &amp; Opt-Out</h2>'
