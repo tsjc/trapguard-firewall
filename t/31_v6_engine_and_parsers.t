@@ -95,6 +95,8 @@ my $audit_ok = TrapGuard::RuleEngine::audit_rules("/trap.php\n# \@test-match /tr
 is(scalar(@{$audit_ok->{warnings}}), 0, '@test-match and @test-safe pass cleanly when accurate');
 my $audit_bad = TrapGuard::RuleEngine::audit_rules("/trap.php\n# \@test-match /unmatched-url\n# \@test-safe /trap.php\n", 1);
 cmp_ok(scalar(@{$audit_bad->{warnings}}), '>=', 2, 'failing @test-match and @test-safe produce audit warnings');
+my $audit_short_ttl = TrapGuard::RuleEngine::audit_rules("ttl=3600:ua:abc\n", 1);
+cmp_ok(scalar(@{$audit_short_ttl->{warnings}}), '>=', 1, 'audit_rules catches short ua: even behind ttl= modifier');
 
 # Per-rule latency profiler
 my $prof = $eng->profile_rules(undef, 10);

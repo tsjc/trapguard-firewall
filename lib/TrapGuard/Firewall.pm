@@ -150,7 +150,23 @@ sub detect {
         $out->{nftables} = { path => undef, usable => 0, note => 'not installed' };
     }
 
-    my $ipt = find_binary('iptables');
+    my $ipset = find_binary('ipset');
+    my $ipt   = find_binary('iptables');
+    if ($ipset && $ipt) {
+        $out->{ipset} = { path => $ipset, usable => 1, note => 'O(1) ipset hash:ip + iptables -m set' };
+    }
+    else {
+        $out->{ipset} = { path => undef, usable => 0, note => 'not installed' };
+    }
+
+    my $pf = find_binary('pf');
+    if ($pf) {
+        $out->{pf} = { path => $pf, usable => 1, note => 'BSD pf table (pfctl -t trapguard)' };
+    }
+    else {
+        $out->{pf} = { path => undef, usable => 0, note => 'not installed' };
+    }
+
     if ($ipt) {
         my $ip6 = find_binary('ip6tables');
         $out->{iptables} = {
@@ -259,6 +275,7 @@ sub resolve_driver {
     return 'fail2ban'   if find_binary('fail2ban_bin');
     return 'nftables'   if find_binary('nftables');
     return 'iptables'   if find_binary('iptables');
+    return 'pf'         if find_binary('pf');
     return 'noop';
 }
 
@@ -639,15 +656,19 @@ sub _ipt_entry_expiry {
 sub _delete_iptables_rule {
     my ($self, $bin, $ip, $comment) = @_;
     my @outs;
-    # On real Linux iptables, -D must match the exact -m comment spec used at -I time.
-    if (defined $comment && $comment ne '') {
-        my ($rc_c, $out_c) = $self->_run_tool($bin, '-D', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5', '-m', 'comment', '--comment', $comment);
-        return (1, $out_c) if $rc_c == 0;
-        push @outs, $out_c if defined $out_c && $out_c ne '';
+    my $primary = ($self->{ban_action} && $self->{ban_action} eq 'reject') ? 'REJECT' : 'DROP';
+    my @targets = ($primary eq 'REJECT') ? ('REJECT', 'DROP') : ('DROP', 'REJECT');
+    for my $target (@targets) {
+        # On real Linux iptables, -D must match the exact -m comment spec used at -I time.
+        if (defined $comment && $comment ne '') {
+            my ($rc_c, $out_c) = $self->_run_tool($bin, '-D', 'INPUT', '-s', $ip, '-j', $target, '-w', '5', '-m', 'comment', '--comment', $comment);
+            return (1, $out_c) if $rc_c == 0;
+            push @outs, $out_c if defined $out_c && $out_c ne '';
+        }
+        my ($rc_p, $out_p) = $self->_run_tool($bin, '-D', 'INPUT', '-s', $ip, '-j', $target, '-w', '5');
+        return (1, $out_p) if $rc_p == 0;
+        push @outs, $out_p if defined $out_p && $out_p ne '';
     }
-    my ($rc_p, $out_p) = $self->_run_tool($bin, '-D', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5');
-    return (1, $out_p) if $rc_p == 0;
-    push @outs, $out_p if defined $out_p && $out_p ne '';
     return (0, join(' | ', @outs));
 }
 
@@ -904,6 +925,8 @@ sub _ban_iptables {
     return (0, 'csf_error', 'error', 'iptables binary not found') unless ($v4 && defined $self->{iptables_bin})
                                                                        || ($v6 && defined $self->{ip6tables_bin});
 
+    my $target = ($self->{ban_action} && $self->{ban_action} eq 'reject') ? 'REJECT' : 'DROP';
+
     # Already present? Check exact stored comment rule first, then plain rule (-w 5 waits for xtables lock)
     my $have = 0;
     my $prev = $self->{_ipt_expiry}{$ip};
@@ -911,21 +934,21 @@ sub _ban_iptables {
 
     if ($v4 && defined $self->{iptables_bin}) {
         if (defined $prev_comment && $prev_comment ne '') {
-            my ($rc_c) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5', '-m', 'comment', '--comment', $prev_comment);
+            my ($rc_c) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-s', $ip, '-j', $target, '-w', '5', '-m', 'comment', '--comment', $prev_comment);
             $have = 1 if $rc_c == 0;
         }
         if (!$have) {
-            my ($rc) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5');
+            my ($rc) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-s', $ip, '-j', $target, '-w', '5');
             $have = 1 if $rc == 0;
         }
     }
     if (!$have && $v6 && defined $self->{ip6tables_bin}) {
         if (defined $prev_comment && $prev_comment ne '') {
-            my ($rc_c) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5', '-m', 'comment', '--comment', $prev_comment);
+            my ($rc_c) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-s', $ip, '-j', $target, '-w', '5', '-m', 'comment', '--comment', $prev_comment);
             $have = 1 if $rc_c == 0;
         }
         if (!$have) {
-            my ($rc) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5');
+            my ($rc) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-s', $ip, '-j', $target, '-w', '5');
             $have = 1 if $rc == 0;
         }
     }
@@ -935,7 +958,6 @@ sub _ban_iptables {
         return (1, 'already_blocked', $ban_mode, 'rule already present');
     }
 
-    my $target = ($self->{ban_action} && $self->{ban_action} eq 'reject') ? 'REJECT' : 'DROP';
     my @insert_rc;
     if ($v4 && defined $self->{iptables_bin}) {
         my ($rc, $out) = $self->_run_tool($self->{iptables_bin},

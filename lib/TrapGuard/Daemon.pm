@@ -509,15 +509,16 @@ sub process_line {
     # Behavioral zero-false-positive detectors (only evaluated when no static rule matched)
     my $is_burst = 0;
     if (!$match) {
-        # Track 4xx-to-2xx error ratio anomaly (flags IPs with >=90% 4xx across >=25 unique paths in 120s)
+        # Track 4xx-to-2xx error ratio anomaly (flags IPs with >=90% 4xx across >=25 unique non-asset paths in 120s)
         if (TrapGuard::Config::to_bool($self->{config}{error_ratio_enabled}) && $entry->{status}) {
+            my $is_static_asset = ($norm_path_pre =~ /\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm)\z/i) ? 1 : 0;
             my $er = $self->{_error_ratio}{$entry->{ip}} ||= { err => {}, ok => 0, last_ts => $now };
             if (($now - ($er->{last_ts} || 0)) > 120) {
                 $er->{err} = {};
                 $er->{ok}  = 0;
             }
             $er->{last_ts} = $now;
-            if ($entry->{status} >= 400 && $entry->{status} < 500) {
+            if (!$is_static_asset && $entry->{status} >= 400 && $entry->{status} < 500) {
                 $er->{err}{$norm_path_pre} = $now if scalar(keys %{$er->{err}}) < 100 || exists $er->{err}{$norm_path_pre};
             }
             elsif ($entry->{status} >= 200 && $entry->{status} < 400) {
@@ -681,10 +682,11 @@ sub process_line {
                 }
             }
 
-            # 2d. URL Path Shannon Entropy Fuzzing Detector (high-entropy randomized 404 wordlists)
+            # 2d. URL Path Shannon Entropy Fuzzing Detector (high-entropy randomized 404 wordlists; skips static hashed assets)
             if (!$match && TrapGuard::Config::to_bool($self->{config}{entropy_fuzz_enabled})
                 && ($entry->{status} || 0) == 404
                 && length($basename_pre) >= 12
+                && $basename_pre !~ /\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm)\z/i
                 && shannon_entropy($basename_pre) >= 3.8)
             {
                 my $ef = $self->{_entropy_fuzz}{$entry->{ip}} ||= { paths => {}, last_ts => $now };
@@ -804,9 +806,10 @@ sub process_line {
             }
         }
 
-        # 2i. Sequential Numeric ID Scraping / IDOR Enumeration Velocity Detector
+        # 2i. Sequential Numeric ID Scraping / IDOR Enumeration Velocity Detector (skips normal pagination prefixes)
         if (!$match && TrapGuard::Config::to_bool($self->{config}{idor_enum_enabled})
-            && $norm_path_pre =~ m{\A(/[A-Za-z0-9._/\-]+)/(\d{2,10})\z})
+            && $norm_path_pre =~ m{\A(/[A-Za-z0-9._/\-]+)/(\d{2,10})\z}
+            && lc($1) !~ m{(?:\A|/)(?:page|pages|p)\z})
         {
             my ($prefix, $num) = (lc($1), int($2));
             my $id = $self->{_idor_enum}{$entry->{ip}} ||= { prefix => $prefix, last_num => $num, seq => 1, last_ts => $now };
@@ -1426,9 +1429,31 @@ sub step {
     return $lines;
 }
 
+sub _system_overloaded {
+    my ($self) = @_;
+    return 0 unless TrapGuard::Config::to_bool($self->{config}{load_governor_enabled});
+    return 0 unless -r '/proc/loadavg';
+    open my $lfh, '<', '/proc/loadavg' or return 0;
+    my $line = <$lfh>;
+    close $lfh;
+    return 0 unless defined $line && $line =~ /\A(\d+(?:\.\d+)?)/;
+    my $load1 = $1 + 0;
+    my $cpus  = 2;
+    if (-r '/proc/cpuinfo' && open(my $cfh, '<', '/proc/cpuinfo')) {
+        my $n = scalar grep { /\Aprocessor\s*:/ } <$cfh>;
+        close $cfh;
+        $cpus = $n if $n >= 1;
+    }
+    return ($load1 > ($cpus * 2)) ? 1 : 0;
+}
+
 sub _run_daily_master_sync_async {
     my ($self) = @_;
     return unless $self->{master};
+    if ($self->_system_overloaded()) {
+        $self->log_msg('info', 'Load-average governor: deferring background Master sync while server load is elevated');
+        return 0;
+    }
 
     my $stats = TrapGuard::CSF::compute_stats($self->{paths}{history_file});
     my $hp    = TrapGuard::Honeypot::status(config => $self->{config}, paths => TrapGuard::Honeypot::default_paths());
@@ -1591,6 +1616,13 @@ sub _snapshot_ip_files {
         $self->{paths}{cloudflare_file},
         @{$self->{config}{csf_list_files} || []},
     );
+    my $al_dir = $self->{paths}{allowlist_dir};
+    if (defined $al_dir && -d $al_dir && opendir(my $adh, $al_dir)) {
+        for my $f (grep { /\.conf\z/i } readdir($adh)) {
+            push @files, File::Spec->catfile($al_dir, $f);
+        }
+        closedir $adh;
+    }
     my $im_dir = $ENV{TRAPGUARD_IMUNIFY_WHITELIST_DIR} || '/etc/imunify360/whitelist';
     if (-d $im_dir && opendir(my $dh, $im_dir)) {
         for my $f (grep { /\.txt\z/i } readdir($dh)) {

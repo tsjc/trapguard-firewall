@@ -65,7 +65,28 @@ jobs:
         with:
           php-version: ${{ matrix.php-version }}
 
-      - name: PHP syntax lint (php -l)
+      - name: PHP syntax lint (php -l) & Store.php v6 runtime smoke tests
         run: |
           php -l website/index.php
           for f in website/lib/*.php website/cron_*.php; do php -l "$f"; done
+          php -r '
+            require "website/lib/Store.php";
+            $dir = sys_get_temp_dir() . "/tg_php_test_" . uniqid();
+            mkdir($dir, 0700, true);
+            $s = new Store($dir);
+            $s->appendAudit("t1", "first", "127.0.0.1");
+            $s->appendAudit("t2", "second", "127.0.0.1");
+            $log = $s->readAuditLog(10);
+            if (count($log) !== 2 || empty($log[0]["entry_hash"]) || $log[0]["prev_hash"] !== $log[1]["entry_hash"]) { exit(1); }
+            $reg = $s->registerServerToken(["node" => "php-node-1"], "198.51.100.5", true, false);
+            if (empty($reg["ok"]) || empty($reg["token"])) { exit(2); }
+            $auth = $s->authenticateAgent($reg["token"], "198.51.100.5", "legacykey1234567890", false);
+            $rot = $s->rotateServerToken($auth, "198.51.100.5");
+            if (empty($rot["ok"]) || $rot["token"] === $reg["token"]) { exit(3); }
+            $legacy = $s->rotateServerToken(["ok" => true, "is_legacy_key" => true, "token_hash" => "legacy_agent_key"], "127.0.0.1");
+            if (!empty($legacy["ok"])) { exit(4); }
+            $delta = $s->exportDeltaSince(0);
+            $filtered = Store::filterRulesByCategories("# @section env_secrets\n/.env\n# @section other\n/foo\n", ["env_secrets"]);
+            if (!str_contains($filtered, "/.env") || str_contains($filtered, "/foo")) { exit(5); }
+            echo "PHP Store.php v6 runtime tests PASSED\n";
+          '

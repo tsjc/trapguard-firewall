@@ -90,6 +90,11 @@ ok(-f $bk, 'backup file created');
 ($rc, $out) = $run_ctl->('restore', $bk);
 is($rc, 0, 'restore command exits 0');
 
+my $bad_bk = File::Spec->catfile($tmp, 'bad_backup.json');
+TrapGuard::Config::write_file_atomic($bad_bk, '{"files":{"config_file":"{invalid json"}}', 0600);
+my ($rc_bad) = $run_ctl->('restore', $bad_bk);
+isnt($rc_bad, 0, 'restore rejects corrupt backup config_file without overwriting live config');
+
 my $fwd = File::Spec->catfile($tmp, 'fw_dump.json');
 ($rc, $out) = $run_ctl->('fw-dump', $fwd);
 is($rc, 0, 'fw-dump exits 0');
@@ -141,8 +146,12 @@ my $old_tok = $mc->{api_key};
 my ($rot_ok, $rot_msg, $rot_resp) = $mc->rotate_token();
 ok($rot_ok, "POST /api/v1/token/rotate succeeded: $rot_msg");
 isnt($mc->{api_key}, $old_tok, 'rotated token differs from previous token');
+my $tok_mode = (stat(File::Spec->catfile($mdata, 'tokens.json')))[2] & 0777;
+is(sprintf('%04o', $tok_mode), '0600', 'tokens.json retains strict 0600 permissions after token rotation');
 my ($ping_ok) = $mc->test_connection();
 ok($ping_ok, 'new rotated token authenticates /api/v1/ping cleanly');
+my $legacy_rot = $store->rotate_server_token({ ok => 1, legacy => 1, token_hash => 'legacy' });
+ok(!$legacy_rot->{ok} && $legacy_rot->{http_code} == 401, 'rotate_server_token rejects legacy agent_key');
 system("pkill -f 'trapguard-master --host 127.0.0.1 --port $mport' >/dev/null 2>&1");
 
 # ---------------------------------------------------------------------------

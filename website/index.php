@@ -34,7 +34,7 @@ $path   = parse_url($uri, PHP_URL_PATH) ?: '/';
 $path   = '/' . ltrim($path, '/');
 
 // CORS preflight support for browser-based security dashboards calling public JSON APIs/feeds
-if ($method === 'OPTIONS' && (str_starts_with($path, '/api/') || str_starts_with($path, '/feeds/') || $path === '/openapi.json')) {
+if ($method === 'OPTIONS' && (str_starts_with($path, '/api/') || str_starts_with($path, '/feeds/') || str_starts_with($path, '/schemas/') || $path === '/openapi.json')) {
     http_response_code(204);
     header('Access-Control-Allow-Origin: *');
     header('Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS');
@@ -187,7 +187,7 @@ if ($path === '/feeds/siem-sentinel.csv') {
     $rows = $store->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
     $lines = ['indicator,type,confidence,tlp,description,last_seen'];
     foreach ($rows as $r) {
-        $p = $store->publicIpRecord($r);
+        $p = Store::publicIpRecord($r);
         $t = str_contains($p['ip'], ':') ? 'ipv6-addr' : 'ipv4-addr';
         $desc = str_replace('"', '""', implode('; ', $p['categories'] ?? []));
         $lines[] = sprintf('"%s","%s",%d,"TLP:CLEAR","%s","%s"', $p['ip'], $t, (int)($p['risk_score'] ?? 80), $desc, (string)($p['last_seen'] ?? ''));
@@ -214,7 +214,7 @@ if ($path === '/feeds/honeypot-only.txt' || $path === '/feeds/cve-rce-only.txt' 
 
 if ($path === '/feeds/ai-agents.json') {
     $rows = $store->exportByCategory('/ai|artex|norma|pentestgpt|hexstrike|strix|cai-agent|scanner/i');
-    $pub  = array_map(fn($r) => $store->publicIpRecord($r), $rows);
+    $pub  = array_map(fn($r) => Store::publicIpRecord($r), $rows);
     $body = json_encode(['service' => $siteName, 'feed' => 'ai-agents', 'count' => count($pub), 'items' => $pub], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
     sendCachedBody('application/json; charset=utf-8', $body, 60, true);
 }
@@ -859,8 +859,8 @@ if ($path === '/api/v1/token/rotate') {
         sendJson((int)($auth['http_code'] ?? 401), ['ok' => false, 'error' => $auth['error']]);
     }
     $rawBody = (string)file_get_contents('php://input');
-    [$sigOk, $sigErr] = $store->verifyRequestSignature($auth, $rawBody, $reqHeaders, $peerIp);
-    if (!$sigOk) sendJson(401, ['ok' => false, 'error' => $sigErr]);
+    [$sigOk, $sigErr] = $store->verifyRequestSignature($auth, $rawBody, $peerIp);
+    if (!$sigOk) sendJson(401, ['ok' => false, 'error' => 'invalid_signature', 'reason' => $sigErr]);
     $res = $store->rotateServerToken($auth, $peerIp);
     $code = (int)($res['http_code'] ?? ($res['ok'] ? 200 : 400));
     unset($res['http_code']);

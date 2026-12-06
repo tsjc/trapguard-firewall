@@ -31,9 +31,14 @@ if ($cmd eq 'status') {
     my $st     = TrapGuard::UI::daemon_status($paths);
     my $stats  = TrapGuard::CSF::compute_stats($paths->{history_file});
     my $engine = TrapGuard::RuleEngine->new(
-        case_insensitive => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
-        rules_file       => $paths->{rules_file},
-        exclusions_file  => $paths->{exclusions_file},
+        case_insensitive    => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file          => $paths->{rules_file},
+        rules_dir           => $paths->{rules_dir},
+        master_rules_file   => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file     => $paths->{exclusions_file},
+        exclusions_dir      => $paths->{exclusions_dir},
+        disabled_categories => $cfg->{disabled_categories},
+        enabled_categories  => $cfg->{enabled_categories},
     );
 
     my $resolved = TrapGuard::Firewall::resolve_driver($cfg->{driver} || 'auto', $cfg->{csf_bin});
@@ -356,9 +361,14 @@ if ($cmd eq 'test-url') {
 
     my $cfg = TrapGuard::Config::load_config($paths->{config_file});
     my $engine = TrapGuard::RuleEngine->new(
-        case_insensitive => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
-        rules_file       => $paths->{rules_file},
-        exclusions_file  => $paths->{exclusions_file},
+        case_insensitive    => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file          => $paths->{rules_file},
+        rules_dir           => $paths->{rules_dir},
+        master_rules_file   => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file     => $paths->{exclusions_file},
+        exclusions_dir      => $paths->{exclusions_dir},
+        disabled_categories => $cfg->{disabled_categories},
+        enabled_categories  => $cfg->{enabled_categories},
     );
     my $res = $engine->explain($url, $domain);
     printf "Input:      %s\n", $url;
@@ -1800,6 +1810,12 @@ if ($cmd eq 'restore') {
     die "Cannot read $in\n" unless -f $in && -r $in;
     my $obj = eval { JSON::PP->new->utf8->decode(TrapGuard::Config::read_text_file($in)) };
     die "Invalid backup JSON in $in\n" if $@ || ref($obj) ne 'HASH' || ref($obj->{files}) ne 'HASH';
+    if (defined $obj->{files}{config_file} && $obj->{files}{config_file} ne '') {
+        my $parsed_cfg = eval { JSON::PP->new->utf8->decode($obj->{files}{config_file}) };
+        die "Backup config_file contains invalid JSON\n" if $@ || ref($parsed_cfg) ne 'HASH';
+        my ($ok_c, $err_c) = TrapGuard::Config::validate_config({ %{ TrapGuard::Config::defaults() }, %{$parsed_cfg} });
+        die "Backup config_file failed validation: " . join('; ', @{$err_c}) . "\n" unless $ok_c;
+    }
     for my $k (qw(config_file rules_file allowlist_file exclusions_file)) {
         next unless exists $obj->{files}{$k} && defined $obj->{files}{$k};
         my $mode = ($k eq 'config_file') ? 0600 : 0640;
@@ -1984,37 +2000,43 @@ Everyday Control:
   trapguard-ctl blocks [--limit N] [--search STR]   List recent blocked IPs and matched rules
   trapguard-ctl watch                               Stream live blocks in your terminal
   trapguard-ctl top                                 Live efficiency, memory, fast-path & top rules
-  trapguard-ctl unban <ip>                          Remove an IP from the firewall
+  trapguard-ctl unban <ip> | unban-cidr <cidr>      Remove an IP or all active bans inside a CIDR
+  trapguard-ctl ban-stdin [--rule NAME] [--ttl SEC] Batch ban IPs read from stdin
   trapguard-ctl panic-unban --yes                   Emergency unban all TrapGuard-blocked IPs
-  trapguard-ctl allow <ip|cidr> [comment]           Whitelist an IP/CIDR forever & reload
-  trapguard-ctl exclude-site <domain.com>           Exclude an entire staging/dev domain & reload
+  trapguard-ctl allow <ip|cidr> [--ttl 4h] [--domain host] [comment]  Whitelist an IP/CIDR & reload
+  trapguard-ctl import-allow <csf|fail2ban|file>    Import existing allowlists from CSF/fail2ban/file
+  trapguard-ctl exclude-site|exclude-domain <host>  Exclude an entire staging/dev domain & reload
   trapguard-ctl pause <15m|1h|2h|off>               Temporarily pause blocking (auto-resumes!)
   trapguard-ctl mode <active|dry-run>               Switch between active blocking and log-only
-  trapguard-ctl undo                                Restore previous config.json backup & reload
+  trapguard-ctl undo | backup <f> | restore <f>     Rollback or backup/restore TrapGuard config
 
 Rule Categories & Custom Rules:
-  trapguard-ctl categories [list|enable|disable]    Turn any of 13 rule categories ON or OFF
-  trapguard-ctl rules <add|remove> <pattern>        Add or remove custom local trap rules
-  trapguard-ctl audit-rules                         Verify 0 errors & 0 false-positive warnings
+  trapguard-ctl categories [list|enable|disable] [--json]  Toggle any of 21 rule categories ON/OFF
+  trapguard-ctl rules <add|remove|stats|export-pack|import-pack>  Manage local rules & packs
+  trapguard-ctl audit-rules [--json]                Verify 0 errors & 0 false-positive warnings
+  trapguard-ctl profile-rules [--limit N] [--json]  Profile per-rule regex latency in microseconds
   trapguard-ctl test-url <url> [--domain host]      Explain how a URL path will be evaluated
-  trapguard-ctl test-line '<log line>'              Test a raw Apache/NGINX/OLS log line
+  trapguard-ctl test-line '<log line>'              Test a raw Apache/NGINX/OLS/HAProxy/IIS line
 
 Updates, Whitelists & Master Sync:
   trapguard-ctl upgrade [--replace] [--auto]        Safely upgrade or replace in place (SHA-256 verified)
-  trapguard-ctl sync-rules                          Download & validate latest Master Rules now
+  trapguard-ctl sync-rules [--dry-run]              Download & validate latest Master Rules (or preview diff)
   trapguard-ctl sync-crawlers                       Refresh Google/Gemini/Bing/Yandex/ChatGPT/Claude/Perplexity IPs
   trapguard-ctl sync-cloudflare                     Refresh official Cloudflare IPv4/IPv6 ranges
   trapguard-ctl sync-blocklist [--dry-run]          Opt-in sync of high-confidence Master threat IPs
   trapguard-ctl cloudflare-realip <status|install|remove>  Manage Apache/NGINX Cloudflare Real-IP config
-  trapguard-ctl register [--enrollment-key KEY]     Provision unique per-server HMAC Master token
+  trapguard-ctl register | rotate-token             Provision or rotate unique per-server HMAC token
 
-Diagnostics & Reporting:
+Diagnostics, Migration & Reporting:
   trapguard-ctl report [--html]                     Executive security report (terminal or HTML)
-  trapguard-ctl lookup <ip>                         Query TrapGuard global threat database
-  trapguard-ctl check-ip <ip>                       Fast compact global IP reputation & proxy check
+  trapguard-ctl lookup <ip> | check-ip <ip>         Query TrapGuard global threat database
+  trapguard-ctl investigate <ip> [--json]           False-positive triage helper with quick-fix command
+  trapguard-ctl explain-config | diff-config        Plain-English config summary or diff from defaults
+  trapguard-ctl inspect-log <file> [--json]         Verify log-format parse rate on any access log
+  trapguard-ctl fw-dump | fw-restore | fw-reconcile Export, restore, or audit live kernel firewall state
+  trapguard-ctl health [--quiet]                    Nagios/Zabbix/Monit health exit-code probe
   trapguard-ctl privacy-test <path> [--line]        Preview client-side domain/username/secret redaction
-  trapguard-ctl why-allowed <ip>                    Explain why an IP is whitelisted/protected
-  trapguard-ctl history <ip>                        Show complete local block history for an IP
+  trapguard-ctl why-allowed <ip> | history <ip>     Explain IP protection or view local block history
   trapguard-ctl export-blocks [--format txt|csv|json|nginx|apache|nftables]
   trapguard-ctl benchmark [--lines N]               Benchmark LogParser + RuleEngine throughput
   trapguard-ctl metrics | bundle | detect | discover-logs [--apply] | validate | reload

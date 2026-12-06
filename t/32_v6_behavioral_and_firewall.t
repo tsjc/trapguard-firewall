@@ -94,6 +94,15 @@ for my $tool (qw(ipset iptables ip6tables pfctl nft)) {
     my $fw_nft = TrapGuard::Firewall->new(config => $cfg_nft, data_dir => $data_dir, history_file => $paths->{history_file});
     my $br = $fw_nft->ban_ips_batch(['45.9.20.1', '45.9.20.2', '104.16.1.1']);
     ok($br->{ok} && $br->{added} == 2 && $br->{skipped} == 1, 'nftables atomic batch loader added 2 attacker IPs and skipped Cloudflare IP');
+
+    # iptables with ban_action=reject uses -j REJECT on check, insert, and delete
+    my $cfg_rej = TrapGuard::Config::defaults();
+    $cfg_rej->{driver} = 'iptables';
+    $cfg_rej->{ban_action} = 'reject';
+    my $fw_rej = TrapGuard::Firewall->new(config => $cfg_rej, data_dir => $data_dir, history_file => $paths->{history_file});
+    $fw_rej->unban_ip('45.9.20.77');
+    $calls = TrapGuard::Config::read_text_file($fw_log);
+    like($calls, qr/iptables -D INPUT -s 45\.9\.20\.77 -j REJECT/, 'iptables unban matches -j REJECT when ban_action=reject');
 }
 
 # 2. Test v6 Daemon behavioral detectors, JSONL/CEF logging, threat score, MITRE & hooks.d
@@ -207,6 +216,20 @@ for my $i (1 .. 4) {
     $r_v6 = $d->process_line("2001:db8:cafe:1::$i - - [06/Dec/2026:12:00:01 +0000] \"GET /miss HTTP/1.1\" 404 100 \"-\" \"Mozilla/5.0\"", 'ex.com', $t + 1);
 }
 ok($r_v6 && $r_v6->{status} eq 'blocked' && $r_v6->{record}{rule} =~ /\Aburst-scan:ipv6-64-/, 'IPv6 /64 prefix coordinated burst detector triggered ban');
+
+# Static asset 404s (missing hashed JS/images) must NOT trigger entropy-fuzz or error-ratio FP
+my $r_asset_fp;
+for my $i (1 .. 10) {
+    $r_asset_fp = $d->process_line("45.9.20.30 - - [06/Dec/2026:12:00:01 +0000] \"GET /assets/chunk${i}a9f3k2m8p1q7x4z0.js HTTP/1.1\" 404 100 \"-\" \"Mozilla/5.0\"", 'ex.com', $t + 1);
+}
+ok(!defined $r_asset_fp, 'missing static hashed .js assets do not trigger entropy-fuzz or error-ratio false positive');
+
+# Normal blog pagination (/page/10..18) must NOT trigger IDOR enumeration FP
+my $r_page_fp;
+for my $p (10 .. 18) {
+    $r_page_fp = $d->process_line("45.9.20.31 - - [06/Dec/2026:12:00:01 +0000] \"GET /page/$p HTTP/1.1\" 200 100 \"-\" \"Mozilla/5.0\"", 'ex.com', $t + 1);
+}
+ok(!defined $r_page_fp, 'normal /page/N pagination does not trigger idor-enum false positive');
 
 # Structured JSONL log & CEF formatter verification
 my $log_txt = TrapGuard::Config::read_text_file($paths->{log_file});

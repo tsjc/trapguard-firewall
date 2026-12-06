@@ -1,8 +1,8 @@
 # TrapGuard — 1,500 Concrete Engineering & Security Improvements Master Blueprint
 
 A comprehensive 1,500-point engineering & security blueprint across 30 core domains (50 concrete items per domain).
-- `[x]` = **Implemented, tested, and shipped** (**640 / 1,500 completed** — verified across 33 test suites and live on `trapguardfirewall.com`).
-- `[ ]` = **Planned future roadmap** (**860 planned** — kernel eBPF/XDP, multi-panel adapters, cloud WAF sync, AI countermeasures & open-source ecosystem).
+- `[x]` = **Implemented, tested, and shipped** (**641 / 1,500 completed** — verified across 33 test suites and live on `trapguardfirewall.com`).
+- `[ ]` = **Planned future roadmap** (**859 planned** — kernel eBPF/XDP, multi-panel adapters, cloud WAF sync, AI countermeasures & open-source ecosystem).
 
 ---
 
@@ -1174,7 +1174,7 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1057. [x] Zero web-server restart architecture: pure passive access-log tailing with zero inline HTTP proxy latency
 1058. [x] Zero-footprint `/login.php` decoy auto-skipping WordPress and any existing login/admin surface
 1059. [x] Automatic Linux `ionice -c 3` (idle I/O class) support inside systemd unit so log reads never delay database I/O
-1060. [ ] Dynamic load-average governor pausing non-critical background syncs when 1-min load exceeds `nproc * 2`
+1060. [x] Dynamic load-average governor pausing non-critical background syncs when 1-min load exceeds `nproc * 2`
 1061. [x] Soft memory ceiling watchdog (`max_rss_mib`) flushing non-essential caches before systemd `MemoryMax` ever triggers
 1062. [ ] Graceful auto-shadow mode for 24h after fresh install with one-click promote to Active after zero-FP summary
 1063. [ ] Self-healing firewall dry-run fallback if kernel netfilter modules are temporarily unavailable inside containers

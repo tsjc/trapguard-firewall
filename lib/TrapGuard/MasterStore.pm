@@ -2360,7 +2360,7 @@ sub verify_audit_chain {
 sub rotate_server_token {
     my ($self, $auth, %opts) = @_;
     return { ok => 0, http_code => 401, error => 'per_install_token_required' }
-        unless ref($auth) eq 'HASH' && ($auth->{token_hash} // '') ne '';
+        unless ref($auth) eq 'HASH' && !$auth->{legacy} && ($auth->{token_hash} // '') ne '';
 
     return $self->_with_lock(sub {
         my $tokens = _read_json_hash($self->{tokens_file});
@@ -2383,7 +2383,7 @@ sub rotate_server_token {
 
         delete $tokens->{$old_hash};
         $tokens->{$new_hash} = \%fresh;
-        _write_json_hash($self->{tokens_file}, $tokens);
+        _write_json_hash($self->{tokens_file}, $tokens, 0600);
         $self->append_audit('token_rotate', "Rotated $fresh{node}: $fresh{rotated_from} -> $new_id", $opts{remote_addr} // '');
 
         return {

@@ -244,6 +244,7 @@ sub normalize_url_path {
         # Wide Unicode codepoints if decoded string
         $path =~ s/[\x{ff0f}\x{2215}\x{2044}\x{ff3c}]/\//g;
         $path =~ s/[\x{ff0e}\x{3002}]/\./g;
+        $path =~ s/([\x{ff01}-\x{ff5e}])/chr(ord($1) - 0xfee0)/ge;
         # Fullwidth ASCII letters/digits U+FF01..U+FF5E (UTF-8 EF BC 81..EF BD 9E)
         $path =~ s/\xef\xbc([\x81-\xbf])/chr(ord($1) - 0x60)/ge;
         $path =~ s/\xef\xbd([\x80-\x9e])/chr(ord($1) - 0x20)/ge;
@@ -1181,17 +1182,21 @@ sub audit_rules {
         if ($line =~ /\A(?:regex:|query:|ua:regex:)/i && length($line) > 160) {
             push @warnings, "Line $ln: long regex rule (" . length($line) . " chars) — check performance";
         }
+        my $check_line = $line;
+        $check_line =~ s/\s+#\s+(?:(?:cve|severity|mitre|ttl)=[^\s]+\s*)+\z//i;
+        $check_line =~ s/\A(?:ttl=\d+:|method:[A-Z]+:|status:[1-5]\d{2}:)+//gi;
+
         # Flag dead path rules containing query '?' or double '//' (normalization strips both!)
-        if ($line !~ /\A(?:ua:|query:|regex:)/i) {
-            if ($line =~ /\/\/+/) {
+        if ($check_line !~ /\A(?:ua:|query:|regex:)/i) {
+            if ($check_line =~ /\/\/+/) {
                 push @warnings, "Line $ln: dead path rule '$line' contains '//' (normalization collapses slashes)";
             }
-            if ($line =~ /\?.*=/) {
+            if ($check_line =~ /\?.*=/) {
                 push @warnings, "Line $ln: dead path rule '$line' contains query string '?...' (use query:regex: instead)";
             }
         }
         # Flag dangerously short unanchored ua: substrings (< 5 chars easily collide with real browsers/SDKs!)
-        if ($line =~ /\Aua:([^:*?]+)\z/i && length($1) < 5) {
+        if ($check_line =~ /\Aua:([^:*?]+)\z/i && length($1) < 5) {
             push @warnings, "Line $ln: short ua: substring '$line' (< 5 chars) has high false-positive risk (use ua:regex:\\b...\\b)";
         }
     }

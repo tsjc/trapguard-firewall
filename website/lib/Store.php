@@ -3628,12 +3628,11 @@ final class Store
     public function rotateServerToken(array $auth, string $remoteAddr = ''): array
     {
         $oldHash = (string)($auth['token_hash'] ?? '');
-        if ($oldHash === '') {
+        if (!empty($auth['is_legacy_key']) || $oldHash === '' || $oldHash === 'legacy_agent_key') {
             return ['ok' => false, 'http_code' => 401, 'error' => 'per_install_token_required'];
         }
         return $this->withLock(function () use ($oldHash, $remoteAddr): array {
-            $tokensFile = $this->dataDir . '/tokens.json';
-            $tokens = $this->readJsonHash($tokensFile);
+            $tokens = $this->readJsonHash($this->tokensFile);
             if (!isset($tokens[$oldHash]) || !is_array($tokens[$oldHash])) {
                 return ['ok' => false, 'http_code' => 404, 'error' => 'token_not_found'];
             }
@@ -3655,7 +3654,7 @@ final class Store
 
             unset($tokens[$oldHash]);
             $tokens[$newHash] = $fresh;
-            $this->writeJsonHash($tokensFile, $tokens);
+            $this->writeJsonHash($this->tokensFile, $tokens, 0600);
             $this->appendAudit('token_rotate', 'Rotated ' . ($fresh['node'] ?? '') . ': ' . $fresh['rotated_from'] . ' -> ' . $newId, $remoteAddr);
 
             return [
@@ -3673,13 +3672,13 @@ final class Store
 
     public function exportDeltaSince(int $sinceTs): array
     {
-        $bl = $this->readJsonHash($this->dataDir . '/master_blacklist.json');
+        $bl = $this->readJsonHash($this->blacklistFile);
         $items = [];
         foreach ($bl as $ip => $rec) {
             if (!is_array($rec) || ($rec['status'] ?? '') !== 'blocked') continue;
             $uts = (int)($rec['last_ts'] ?? 0);
             if ($sinceTs > 0 && $uts < $sinceTs) continue;
-            $items[] = $this->publicIpRecord($rec);
+            $items[] = self::publicIpRecord($rec);
         }
         return $items;
     }
