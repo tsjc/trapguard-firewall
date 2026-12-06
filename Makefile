@@ -22,21 +22,7 @@ bench:
 	@TRAPGUARD_CONFIG_DIR="$$PWD/config" $(PERL) -Ilib bin/trapguard-ctl benchmark --lines 10000
 
 sbom:
-	@$(PERL) -MJSON::PP -MPOSIX=strftime -e ' \
-		my $$sbom = { \
-			bomFormat => "CycloneDX", specVersion => "1.5", version => 1, \
-			metadata => { \
-				timestamp => strftime("%Y-%m-%dT%H:%M:%SZ", gmtime()), \
-				component => { \
-					type => "application", name => "trapguard-firewall", version => "$(VERSION)", \
-					licenses => [{ license => { id => "MIT" } }], \
-					description => "Zero-dependency multi-platform web exploit firewall and threat intelligence suite", \
-				}, \
-			}, \
-			components => [], \
-		}; \
-		print JSON::PP->new->utf8->canonical->pretty->encode($$sbom); \
-	' > sbom.cdx.json
+	@$(PERL) -MJSON::PP -MPOSIX=strftime -e 'print JSON::PP->new->utf8->canonical->pretty->encode({bomFormat=>"CycloneDX",specVersion=>"1.5",version=>1,metadata=>{timestamp=>strftime("%Y-%m-%dT%H:%M:%SZ",gmtime()),component=>{type=>"application",name=>"trapguard-firewall",version=>"$(VERSION)",licenses=>[{license=>{id=>"MIT"}}],description=>"Zero-dependency multi-platform web exploit firewall and threat intelligence suite"}},components=>[]});' > sbom.cdx.json
 	@echo "Generated CycloneDX SBOM: sbom.cdx.json (0 external dependencies)"
 
 release: sbom
