@@ -73,7 +73,7 @@ jobs:
             require "website/lib/Store.php";
             $dir = sys_get_temp_dir() . "/tg_php_test_" . uniqid();
             mkdir($dir, 0700, true);
-            $s = new Store($dir);
+            $s = new \TrapGuard\Store($dir);
             $s->appendAudit("t1", "first", "127.0.0.1");
             $s->appendAudit("t2", "second", "127.0.0.1");
             $log = $s->readAuditLog(10);
@@ -83,10 +83,12 @@ jobs:
             $auth = $s->authenticateAgent($reg["token"], "198.51.100.5", "legacykey1234567890", false);
             $rot = $s->rotateServerToken($auth, "198.51.100.5");
             if (empty($rot["ok"]) || $rot["token"] === $reg["token"]) { exit(3); }
+            if ((fileperms($dir . "/tokens.json") & 0777) !== 0600) { exit(31); }
             $legacy = $s->rotateServerToken(["ok" => true, "is_legacy_key" => true, "token_hash" => "legacy_agent_key"], "127.0.0.1");
             if (!empty($legacy["ok"])) { exit(4); }
             $delta = $s->exportDeltaSince(0);
-            $filtered = Store::filterRulesByCategories("# @section env_secrets\n/.env\n# @section other\n/foo\n", ["env_secrets"]);
+            $byCat = $s->exportByCategory("/honeypot/i");
+            $filtered = \TrapGuard\Store::filterRulesByCategories("# @section env_secrets\n/.env\n# @section other\n/foo\n", ["env_secrets"]);
             if (!str_contains($filtered, "/.env") || str_contains($filtered, "/foo")) { exit(5); }
             echo "PHP Store.php v6 runtime tests PASSED\n";
           '

@@ -222,7 +222,7 @@ if ($path === '/feeds/ai-agents.json') {
 if ($path === '/schemas/event.v1.json') {
     $schema = json_encode([
         '$schema'  => 'https://json-schema.org/draft/2020-12/schema',
-        '$id'      => $publicUrl . '/schemas/event.v1.json',
+        '$id'      => $pubUrl . '/schemas/event.v1.json',
         'title'    => 'TrapGuard Block Event v1',
         'type'     => 'object',
         'required' => ['ip', 'rule', 'action', 'ts', 'source', 'log_source_hash', 'log_excerpt'],
