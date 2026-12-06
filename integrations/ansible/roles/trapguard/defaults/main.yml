@@ -1,0 +1,7 @@
+---
+trapguard_install_url: "https://trapguardfirewall.com/install.sh"
+trapguard_preset: "standard"
+trapguard_mode: "active"
+trapguard_extra_allowlist: []
+trapguard_enable_categories: []
+trapguard_disable_categories: []

@@ -10,14 +10,21 @@ sub new {
         rules_text          => defined $opts{rules_text}       ? $opts{rules_text}       : '',
         exclusions_text     => defined $opts{exclusions_text}  ? $opts{exclusions_text}  : '',
         rules_file          => $opts{rules_file},
+        rules_dir           => $opts{rules_dir},
         master_rules_file   => $opts{master_rules_file},
         exclusions_file     => $opts{exclusions_file},
+        exclusions_dir      => $opts{exclusions_dir},
         disabled_categories => ref($opts{disabled_categories}) eq 'ARRAY' ? [ @{$opts{disabled_categories}} ] : [],
         enabled_categories  => ref($opts{enabled_categories})  eq 'ARRAY' ? [ @{$opts{enabled_categories}} ]  : [],
+        shadow_categories   => ref($opts{shadow_categories})   eq 'ARRAY' ? [ @{$opts{shadow_categories}} ]   : [],
+        domain_categories   => ref($opts{domain_categories})   eq 'HASH'  ? { %{$opts{domain_categories}} }   : {},
+        ignore_paths        => ref($opts{ignore_paths})        eq 'ARRAY' ? [ @{$opts{ignore_paths}} ]        : [],
+        ignore_user_agents  => ref($opts{ignore_user_agents})  eq 'ARRAY' ? [ @{$opts{ignore_user_agents}} ]  : [],
         _basename_map       => {},
         _exact_map          => {},
         _prefix_map         => {},
         _rules              => [],
+        _scoped_rules       => [],
         _path_prefilters    => [],
         _base_prefilters    => [],
         _ua_rules           => [],
@@ -25,9 +32,11 @@ sub new {
         _query_rules        => [],
         _query_prefilters   => [],
         _categories         => [],
+        _shadow_map         => {},
         _exclusions         => [],
         _rule_count         => 0,
         _exclusion_count    => 0,
+        _expired_count      => 0,
         _errors             => [],
     }, $class;
 
@@ -39,8 +48,7 @@ sub reload {
     my ($self) = @_;
     my @rule_chunks;
 
-    # Load synced Master Rules first (if present), then local rules.conf so
-    # local custom rules always work seamlessly alongside daily Master updates.
+    # Load synced Master Rules first (if present), then local rules.conf, then rules.d/*.conf
     if (defined $self->{master_rules_file} && -f $self->{master_rules_file}) {
         if (open my $mfh, '<', $self->{master_rules_file}) {
             local $/;
@@ -64,8 +72,26 @@ sub reload {
         push @rule_chunks, "# \@source local\n" . $local_text;
     }
 
+    # Drop-in directory /etc/trapguard/rules.d/*.conf
+    if (defined $self->{rules_dir} && $self->{rules_dir} ne '' && -d $self->{rules_dir}) {
+        if (opendir my $rdh, $self->{rules_dir}) {
+            for my $f (sort grep { /\.conf\z/i } readdir($rdh)) {
+                my $full = "$self->{rules_dir}/$f";
+                next unless -f $full;
+                if (open my $dfh, '<', $full) {
+                    local $/;
+                    my $dtxt = <$dfh>;
+                    close $dfh;
+                    push @rule_chunks, "# \@source local\n" . $dtxt if defined $dtxt && $dtxt ne '';
+                }
+            }
+            closedir $rdh;
+        }
+    }
+
     my $rules_text = join("\n", @rule_chunks);
 
+    my @excl_chunks;
     my $excl_text = $self->{exclusions_text};
     if (defined $self->{exclusions_file} && -f $self->{exclusions_file}) {
         open my $fh, '<', $self->{exclusions_file} or die "Cannot read $self->{exclusions_file}: $!\n";
@@ -74,6 +100,33 @@ sub reload {
         close $fh;
         $excl_text = '' unless defined $excl_text;
     }
+    push @excl_chunks, $excl_text if defined $excl_text && $excl_text ne '';
+
+    # Drop-in directory /etc/trapguard/exclusions.d/*.conf
+    if (defined $self->{exclusions_dir} && $self->{exclusions_dir} ne '' && -d $self->{exclusions_dir}) {
+        if (opendir my $edh, $self->{exclusions_dir}) {
+            for my $f (sort grep { /\.conf\z/i } readdir($edh)) {
+                my $full = "$self->{exclusions_dir}/$f";
+                next unless -f $full;
+                if (open my $efh, '<', $full) {
+                    local $/;
+                    my $etxt = <$efh>;
+                    close $efh;
+                    push @excl_chunks, $etxt if defined $etxt && $etxt ne '';
+                }
+            }
+            closedir $edh;
+        }
+    }
+
+    # Quick config arrays ignore_paths and ignore_user_agents
+    for my $ipth (@{$self->{ignore_paths} || []}) {
+        push @excl_chunks, $ipth if defined $ipth && $ipth ne '';
+    }
+    for my $iua (@{$self->{ignore_user_agents} || []}) {
+        next unless defined $iua && $iua ne '';
+        push @excl_chunks, ($iua =~ /\Aua:/i ? $iua : "ua:$iua");
+    }
 
     my ($compiled_rules, $r_errors) = compile_rules(
         $rules_text,
@@ -81,12 +134,13 @@ sub reload {
         disabled_categories => $self->{disabled_categories},
         enabled_categories  => $self->{enabled_categories},
     );
-    my ($compiled_excl,  $e_errors) = compile_exclusions($excl_text, $self->{case_insensitive});
+    my ($compiled_excl, $e_errors) = compile_exclusions(join("\n", @excl_chunks), $self->{case_insensitive});
 
     $self->{_basename_map}     = $compiled_rules->{basename_map};
     $self->{_exact_map}        = $compiled_rules->{exact_map};
     $self->{_prefix_map}       = $compiled_rules->{prefix_map};
     $self->{_rules}            = $compiled_rules->{pattern_rules};
+    $self->{_scoped_rules}     = $compiled_rules->{scoped_rules} || [];
     $self->{_path_prefilters}  = $compiled_rules->{path_prefilters};
     $self->{_base_prefilters}  = $compiled_rules->{base_prefilters};
     $self->{_ua_rules}         = $compiled_rules->{ua_rules};
@@ -94,7 +148,9 @@ sub reload {
     $self->{_query_rules}      = $compiled_rules->{query_rules};
     $self->{_query_prefilters} = $compiled_rules->{query_prefilters};
     $self->{_categories}       = $compiled_rules->{categories};
+    $self->{_shadow_map}       = { map { lc($_) => 1 } grep { defined && length } @{$self->{shadow_categories} || []} };
     $self->{_rule_count}       = $compiled_rules->{count};
+    $self->{_expired_count}    = $compiled_rules->{expired_count} || 0;
     $self->{_exclusions}       = $compiled_excl;
     $self->{_exclusion_count}  = scalar(@{$compiled_excl});
     $self->{_errors}           = [ @{$r_errors}, @{$e_errors} ];
@@ -103,6 +159,7 @@ sub reload {
 
 sub rule_count      { return $_[0]->{_rule_count}; }
 sub exclusion_count { return $_[0]->{_exclusion_count}; }
+sub expired_count   { return $_[0]->{_expired_count} || 0; }
 sub errors          { return [ @{$_[0]->{_errors}} ]; }
 sub list_categories {
     my ($self) = @_;
@@ -148,10 +205,10 @@ sub normalize_url_path {
     my ($raw) = @_;
     return ('/', '') unless defined $raw && $raw ne '';
 
-    # Ultra-fast path for clean, already-normalized relative URLs (95%+ of web traffic):
-    # starts with '/', no whitespace, query/hash, encoding, backslash, double-slash, dot-seg, or semicolon
+    # Ultra-fast path for clean, already-normalized ASCII relative URLs (95%+ of web traffic):
+    # starts with '/', no whitespace, query/hash, encoding, backslash, double-slash, dot-seg, semicolon, or high bytes
     if (substr($raw, 0, 1) eq '/'
-        && $raw !~ /[?#%\\;\x00-\x20\x7f]/
+        && $raw !~ /[?#%\\;\x00-\x20\x7f-\xff]/
         && index($raw, '//') < 0
         && index($raw, '/.') < 0)
     {
@@ -177,6 +234,19 @@ sub normalize_url_path {
     if (index($path, '%') >= 0 || index($path, '\\x') >= 0) {
         $path = _percent_decode($path);
         $path = _percent_decode($path) if index($path, '%') >= 0 || index($path, '\\x') >= 0;
+    }
+
+    # Unicode NFKC / homoglyph evasion normalization (fullwidth slashes/dots/backslashes & UTF-8 overlong lookalikes)
+    if ($path =~ /[\x80-\xff]/ || $path =~ /[^\x00-\x7f]/) {
+        # Raw UTF-8 byte sequences for U+FF0F (／), U+2215 (∕), U+2044 (⁄), U+FF3C (＼), U+FF0E (．), U+3002 (。)
+        $path =~ s/\xef\xbc\x8f|\xe2\x88\x95|\xe2\x81\x84|\xef\xbc\xbc/\//g;
+        $path =~ s/\xef\xbc\x8e|\xe3\x80\x82/\./g;
+        # Wide Unicode codepoints if decoded string
+        $path =~ s/[\x{ff0f}\x{2215}\x{2044}\x{ff3c}]/\//g;
+        $path =~ s/[\x{ff0e}\x{3002}]/\./g;
+        # Fullwidth ASCII letters/digits U+FF01..U+FF5E (UTF-8 EF BC 81..EF BD 9E)
+        $path =~ s/\xef\xbc([\x81-\xbf])/chr(ord($1) - 0x60)/ge;
+        $path =~ s/\xef\xbd([\x80-\x9e])/chr(ord($1) - 0x20)/ge;
     }
 
     # Strip NUL bytes (PHP/C null-byte truncation evasion)
@@ -240,6 +310,51 @@ sub _compile_single_rule {
     $line =~ s/\A\s+//;
     $line =~ s/\s+\z//;
 
+    # Optional inline metadata comment: "<rule>  # cve=CVE-2025-30208 severity=critical mitre=T1190"
+    my %meta;
+    if ($line =~ s/\s+#\s+((?:(?:cve|severity|mitre|ttl)=[^\s]+\s*)+)\z//i) {
+        my $mstr = $1;
+        while ($mstr =~ /\b(cve|severity|mitre|ttl)=([^\s]+)/gi) {
+            $meta{lc($1)} = $2;
+        }
+        $line =~ s/\s+\z//;
+    }
+
+    # Optional per-rule modifiers (can be chained):
+    #   ttl=<seconds>:<rule>     (e.g. ttl=3600:ua:nikto)
+    #   method:<VERB>:<rule>     (e.g. method:POST:/api/legacy-upload)
+    #   status:<CODE>:<rule>     (e.g. status:404:*.php)
+    my $orig_raw = $line;
+    my ($ttl_override, $method_scope, $status_scope);
+    $ttl_override = int($meta{ttl}) if defined $meta{ttl} && $meta{ttl} =~ /\A\d+\z/;
+    while (1) {
+        if ($line =~ s/\Attl=(\d+)://i) {
+            $ttl_override = int($1);
+        }
+        elsif ($line =~ s/\Amethod:([A-Z]+):(.+)\z/$2/i) {
+            $method_scope = uc($1);
+        }
+        elsif ($line =~ s/\Astatus:([1-5]\d{2}):(.+)\z/$2/i) {
+            $status_scope = int($1);
+        }
+        else {
+            last;
+        }
+    }
+
+    my $attach_meta = sub {
+        my ($rule) = @_;
+        return $rule unless ref($rule) eq 'HASH';
+        $rule->{raw}      = $orig_raw if defined $ttl_override || defined $method_scope || defined $status_scope;
+        $rule->{ttl}      = $ttl_override if defined $ttl_override && $ttl_override >= 60;
+        $rule->{method}   = $method_scope if defined $method_scope;
+        $rule->{status}   = $status_scope if defined $status_scope;
+        $rule->{cve}      = $meta{cve}      if defined $meta{cve};
+        $rule->{severity} = lc($meta{severity}) if defined $meta{severity};
+        $rule->{mitre}    = uc($meta{mitre})    if defined $meta{mitre};
+        return $rule;
+    };
+
     # Prevent accidental match-all rules in rules.conf (permitted only in exclusions.conf)
     if (!$allow_catchall && ($line eq '*' || $line eq '/*' || $line eq '/' || $line eq '**' || $line eq 'exact:/')) {
         return (undef, "Line $line_num: catch-all rule '$line' would match all traffic and is forbidden");
@@ -266,36 +381,36 @@ sub _compile_single_rule {
                 $re = qr/$quoted/i;
             }
         }
-        return ({
+        return ($attach_meta->({
             raw    => $line,
             type   => 'user_agent',
             target => 'ua',
             regex  => $re,
-        }, undef);
+        }), undef);
     }
 
     # Query-string regex rule: query:<pattern> (optional regex: prefix allowed)
     if ($line =~ /\Aquery:(?:regex:)?(.+)\z/i) {
         my ($re, $err) = _compile_safe_regex($1, $ci, $line_num, 'query');
         return (undef, $err) if $err;
-        return ({
+        return ($attach_meta->({
             raw    => $line,
             type   => 'query',
             target => 'query',
             regex  => $re,
-        }, undef);
+        }), undef);
     }
 
     # Regex rule: regex:<pattern>
     if ($line =~ /\Aregex:(.+)\z/i) {
         my ($re, $err) = _compile_safe_regex($1, $ci, $line_num, 'regex');
         return (undef, $err) if $err;
-        return ({
+        return ($attach_meta->({
             raw    => $line,
             type   => 'regex',
             target => 'path',
             regex  => $re,
-        }, undef);
+        }), undef);
     }
 
     # Explicit exact rule: exact:/foo/bar
@@ -303,11 +418,11 @@ sub _compile_single_rule {
         my $val = $1;
         $val = '/' . $val unless substr($val, 0, 1) eq '/';
         my $key = $ci ? lc($val) : $val;
-        return ({
+        return ($attach_meta->({
             raw  => $line,
             type => 'exact',
             key  => $key,
-        }, undef);
+        }), undef);
     }
 
     # Glob pattern (contains * or ?)
@@ -323,12 +438,12 @@ sub _compile_single_rule {
         else {
             $re = $ci ? qr/\A$re_str\z/i : qr/\A$re_str\z/;
         }
-        return ({
+        return ($attach_meta->({
             raw    => $line,
             type   => 'glob',
             target => $target,
             regex  => $re,
-        }, undef);
+        }), undef);
     }
 
     # Path prefix rule: starts AND ends with '/' (e.g. /.git/)
@@ -337,22 +452,22 @@ sub _compile_single_rule {
         $trimmed =~ s{/+\z}{};
         my $quoted = quotemeta($trimmed);
         my $re = $ci ? qr/\A$quoted(?:\/|\z)/i : qr/\A$quoted(?:\/|\z)/;
-        return ({
+        return ($attach_meta->({
             raw    => $line,
             type   => 'prefix',
             target => 'path',
             regex  => $re,
-        }, undef);
+        }), undef);
     }
 
     # Exact path rule: starts with '/' and no wildcards
     if (substr($line, 0, 1) eq '/') {
         my $key = $ci ? lc($line) : $line;
-        return ({
+        return ($attach_meta->({
             raw  => $line,
             type => 'exact',
             key  => $key,
-        }, undef);
+        }), undef);
     }
 
     # Relative directory rule without leading '/' (e.g. __pycache__/, CVS/, _darcs/)
@@ -362,33 +477,33 @@ sub _compile_single_rule {
         $trimmed =~ s{/+\z}{};
         my $quoted = quotemeta($trimmed);
         my $re = $ci ? qr{(?:\A|/)$quoted(?:/|\z)}i : qr{(?:\A|/)$quoted(?:/|\z)};
-        return ({
+        return ($attach_meta->({
             raw    => $line,
             type   => 'prefix',
             target => 'path',
             regex  => $re,
-        }, undef);
+        }), undef);
     }
 
     # Relative multi-segment path rule without leading '/' (e.g. cgi-bin/test-cgi, uploads/up.php)
     if (index($line, '/') >= 0) {
         my $quoted = quotemeta($line);
         my $re = $ci ? qr{(?:\A|/)$quoted\z}i : qr{(?:\A|/)$quoted\z};
-        return ({
+        return ($attach_meta->({
             raw    => $line,
             type   => 'regex',
             target => 'path',
             regex  => $re,
-        }, undef);
+        }), undef);
     }
 
     # Bare filename: matches basename at any directory depth
     my $key = $ci ? lc($line) : $line;
-    return ({
+    return ($attach_meta->({
         raw  => $line,
         type => 'basename',
         key  => $key,
-    }, undef);
+    }), undef);
 }
 
 sub _glob_to_regex_str {
@@ -455,6 +570,7 @@ sub compile_rules {
     my %exact_map;
     my %prefix_map;
     my @pattern_rules;
+    my @scoped_rules;
     my @path_rules;
     my @base_pattern_rules;
     my @ua_rules;
@@ -462,6 +578,9 @@ sub compile_rules {
     my @errors;
     my %seen_raw;
     my $count = 0;
+    my $expired_count = 0;
+    my $next_expires;
+    my $now_epoch = CORE::time();
     my $line_num = 0;
 
     my $cur_source = 'local';
@@ -559,6 +678,14 @@ sub compile_rules {
             next;
         }
 
+        # Rule expiration directive: "# @expires YYYY-MM-DD" applies to the next rule line
+        if ($line =~ /\A#\s*\@expires\s+(\d{4})-(\d{2})-(\d{2})\b/i) {
+            require Time::Local;
+            my $ep = eval { Time::Local::timegm(59, 59, 23, $3, $2 - 1, $1) };
+            $next_expires = $ep if defined $ep;
+            next;
+        }
+
         # Opt-in section rule line: "# @rule <pattern>" (safe comment on legacy v3 agents)
         my $is_opt_rule = 0;
         if ($line =~ /\A#\s*\@rule\s+(.+)\z/i) {
@@ -582,6 +709,16 @@ sub compile_rules {
                 total_rules     => 0,
                 active_rules    => 0,
             };
+        }
+
+        # Skip expired temporary hotfix rules cleanly
+        if (defined $next_expires) {
+            my $exp = $next_expires;
+            $next_expires = undef;
+            if ($exp <= $now_epoch) {
+                $expired_count++;
+                next;
+            }
         }
 
         # Register the active category once it actually contains at least one rule
@@ -613,7 +750,10 @@ sub compile_rules {
         $count++;
         $cur_cat->{active_rules}++;
 
-        if ($rule->{type} eq 'basename') {
+        if (defined $rule->{method} || defined $rule->{status}) {
+            push @scoped_rules, $rule;
+        }
+        elsif ($rule->{type} eq 'basename') {
             $basename_map{$rule->{key}} //= $rule;
         }
         elsif ($rule->{type} eq 'exact') {
@@ -649,6 +789,7 @@ sub compile_rules {
         exact_map        => \%exact_map,
         prefix_map       => \%prefix_map,
         pattern_rules    => \@pattern_rules,
+        scoped_rules     => \@scoped_rules,
         path_prefilters  => _build_prefilters(\@path_rules, 80, $ci),
         base_prefilters  => _build_prefilters(\@base_pattern_rules, 80, $ci),
         ua_rules         => \@ua_rules,
@@ -657,6 +798,7 @@ sub compile_rules {
         query_prefilters => _build_prefilters(\@query_rules, 64, $ci),
         categories       => \@categories,
         count            => $count,
+        expired_count    => $expired_count,
     }, \@errors);
 }
 
@@ -745,8 +887,42 @@ sub _check_exclusions {
     return undef;
 }
 
+sub _category_disabled_for_domain {
+    my ($self, $cat, $domain) = @_;
+    return 0 unless defined $domain && $domain ne '' && ref($self->{domain_categories}) eq 'HASH';
+    my $dc = $self->{domain_categories}{lc($domain)};
+    return 0 unless ref($dc) eq 'HASH' && ref($dc->{disable}) eq 'ARRAY';
+    my $lc_cat = lc($cat // '');
+    for my $d (@{$dc->{disable}}) {
+        return 1 if defined $d && lc($d) eq $lc_cat;
+    }
+    return 0;
+}
+
+sub _hit_result {
+    my ($self, $r, $domain, $norm_path, $basename, $query_str) = @_;
+    my $cat = $r->{category} // 'custom';
+    return undef if $self->_category_disabled_for_domain($cat, $domain);
+    return {
+        matched         => 1,
+        excluded        => 0,
+        excluded_by     => undef,
+        matched_rule    => $r->{raw},
+        rule_type       => $r->{type},
+        category        => $cat,
+        shadow          => ($self->{_shadow_map}{lc($cat)} ? 1 : 0),
+        ttl             => $r->{ttl},
+        cve             => $r->{cve},
+        severity        => $r->{severity},
+        mitre           => $r->{mitre},
+        normalized_path => $norm_path,
+        basename        => $basename,
+        query           => $query_str,
+    };
+}
+
 sub explain {
-    my ($self, $raw_target, $domain, $user_agent, $pre_norm_path, $pre_basename) = @_;
+    my ($self, $raw_target, $domain, $user_agent, $pre_norm_path, $pre_basename, $method, $status) = @_;
     my ($norm_path, $basename) = defined $pre_norm_path
         ? ($pre_norm_path, defined $pre_basename ? $pre_basename : '')
         : normalize_url_path($raw_target);
@@ -779,16 +955,30 @@ sub explain {
         }
     }
 
+    # 0. Method / Status scoped rules (e.g. method:POST:/api/legacy-upload, status:404:*.php)
+    if (@{$self->{_scoped_rules}}) {
+        my $req_m = defined $method ? uc($method) : '';
+        my $req_s = defined $status ? int($status) : 0;
+        for my $r (@{$self->{_scoped_rules}}) {
+            next if defined $r->{method} && $req_m ne $r->{method};
+            next if defined $r->{status} && $req_s != $r->{status};
+            if (_rule_matches($r, $eval_path, $cmp_path, $basename, $cmp_base, $eval_ua, $eval_query)) {
+                my $res = $self->_hit_result($r, $domain, $norm_path, $basename, $query_str);
+                return $res if $res;
+            }
+        }
+    }
+
     # 1. Fast O(1) basename lookup
     if ($cmp_base ne '' && exists $self->{_basename_map}{$cmp_base}) {
-        my $r = $self->{_basename_map}{$cmp_base};
-        return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+        my $res = $self->_hit_result($self->{_basename_map}{$cmp_base}, $domain, $norm_path, $basename, $query_str);
+        return $res if $res;
     }
 
     # 2. Fast O(1) exact path lookup
     if (exists $self->{_exact_map}{$cmp_path}) {
-        my $r = $self->{_exact_map}{$cmp_path};
-        return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+        my $res = $self->_hit_result($self->{_exact_map}{$cmp_path}, $domain, $norm_path, $basename, $query_str);
+        return $res if $res;
     }
 
     # 3. Fast O(1) first-segment leading-slash prefix lookup (e.g. /.git/, /vendor/)
@@ -798,7 +988,8 @@ sub explain {
         if (exists $self->{_prefix_map}{$seg1}) {
             for my $r (@{$self->{_prefix_map}{$seg1}}) {
                 if ($eval_path =~ $r->{regex}) {
-                    return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+                    my $res = $self->_hit_result($r, $domain, $norm_path, $basename, $query_str);
+                    return $res if $res;
                 }
             }
         }
@@ -810,7 +1001,8 @@ sub explain {
             next if defined $ch->{combined} && $basename !~ $ch->{combined};
             for my $r (@{$ch->{rules}}) {
                 if ($basename =~ $r->{regex}) {
-                    return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+                    my $res = $self->_hit_result($r, $domain, $norm_path, $basename, $query_str);
+                    return $res if $res;
                 }
             }
         }
@@ -822,7 +1014,8 @@ sub explain {
             next if defined $ch->{combined} && $eval_path !~ $ch->{combined};
             for my $r (@{$ch->{rules}}) {
                 if ($eval_path =~ $r->{regex}) {
-                    return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+                    my $res = $self->_hit_result($r, $domain, $norm_path, $basename, $query_str);
+                    return $res if $res;
                 }
             }
         }
@@ -834,7 +1027,8 @@ sub explain {
             next if defined $ch->{combined} && $eval_query !~ $ch->{combined};
             for my $r (@{$ch->{rules}}) {
                 if ($eval_query =~ $r->{regex}) {
-                    return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+                    my $res = $self->_hit_result($r, $domain, $norm_path, $basename, $query_str);
+                    return $res if $res;
                 }
             }
         }
@@ -846,7 +1040,8 @@ sub explain {
             next if defined $ch->{combined} && $eval_ua !~ $ch->{combined};
             for my $r (@{$ch->{rules}}) {
                 if ($eval_ua =~ $r->{regex}) {
-                    return { matched => 1, excluded => 0, excluded_by => undef, matched_rule => $r->{raw}, rule_type => $r->{type}, category => ($r->{category} // 'custom'), normalized_path => $norm_path, basename => $basename, query => $query_str };
+                    my $res = $self->_hit_result($r, $domain, $norm_path, $basename, $query_str);
+                    return $res if $res;
                 }
             }
         }
@@ -866,29 +1061,86 @@ sub explain {
 }
 
 sub match {
-    my ($self, $raw_target, $domain, $user_agent) = @_;
-    my $res = $self->explain($raw_target, $domain, $user_agent);
+    my ($self, $raw_target, $domain, $user_agent, $method, $status) = @_;
+    my $res = $self->explain($raw_target, $domain, $user_agent, undef, undef, $method, $status);
     return undef unless $res->{matched};
     return {
         rule     => $res->{matched_rule},
         type     => $res->{rule_type},
         category => $res->{category},
+        shadow   => $res->{shadow} ? 1 : 0,
+        (defined $res->{ttl}      ? (ttl      => $res->{ttl})      : ()),
+        (defined $res->{cve}      ? (cve      => $res->{cve})      : ()),
+        (defined $res->{severity} ? (severity => $res->{severity}) : ()),
+        (defined $res->{mitre}    ? (mitre    => $res->{mitre})    : ()),
         path     => $res->{normalized_path},
         basename => $res->{basename},
     };
 }
 
 sub match_fast {
-    my ($self, $raw_target, $domain, $user_agent, $norm_path, $basename) = @_;
-    my $res = $self->explain($raw_target, $domain, $user_agent, $norm_path, $basename);
+    my ($self, $raw_target, $domain, $user_agent, $norm_path, $basename, $method, $status) = @_;
+    my $res = $self->explain($raw_target, $domain, $user_agent, $norm_path, $basename, $method, $status);
     return undef unless $res->{matched};
     return {
         rule     => $res->{matched_rule},
         type     => $res->{rule_type},
         category => $res->{category},
+        shadow   => $res->{shadow} ? 1 : 0,
+        (defined $res->{ttl}      ? (ttl      => $res->{ttl})      : ()),
+        (defined $res->{cve}      ? (cve      => $res->{cve})      : ()),
+        (defined $res->{severity} ? (severity => $res->{severity}) : ()),
+        (defined $res->{mitre}    ? (mitre    => $res->{mitre})    : ()),
         path     => $res->{normalized_path},
         basename => $res->{basename},
     };
+}
+
+sub profile_rules {
+    my ($self, $samples, $iters) = @_;
+    require Time::HiRes;
+    $iters ||= 200;
+    my @urls = (ref($samples) eq 'ARRAY' && @{$samples})
+        ? @{$samples}
+        : (
+            '/index.php',
+            '/blog/2026/how-to-secure-nginx-with-trapguard',
+            '/api/v2/products?category=hosting&page=3&sort=price',
+            '/wp-content/themes/storefront/assets/css/style.min.css',
+            '/assets/images/hero-banner-2026.webp',
+        );
+    my $ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
+    my @all_rules = (
+        @{$self->{_rules} || []},
+        @{$self->{_query_rules} || []},
+        @{$self->{_ua_rules} || []},
+        @{$self->{_scoped_rules} || []},
+    );
+    my @results;
+    for my $r (@all_rules) {
+        next unless defined $r->{regex};
+        my $t0 = Time::HiRes::time();
+        for (1 .. $iters) {
+            for my $u (@urls) {
+                if ($r->{type} eq 'user_agent') {
+                    my $ok = ($ua =~ $r->{regex});
+                }
+                else {
+                    my $ok = ($u =~ $r->{regex});
+                }
+            }
+        }
+        my $elapsed_us = (Time::HiRes::time() - $t0) * 1_000_000;
+        my $avg_us     = $elapsed_us / ($iters * scalar(@urls));
+        push @results, {
+            rule     => $r->{raw},
+            type     => $r->{type},
+            category => ($r->{category} // 'custom'),
+            avg_us   => sprintf('%.3f', $avg_us) + 0,
+        };
+    }
+    @results = sort { $b->{avg_us} <=> $a->{avg_us} } @results;
+    return \@results;
 }
 
 sub validate_rules_text {
@@ -1002,11 +1254,39 @@ sub audit_rules {
         ['/metrics',                               'Prometheus/2.50.0'],
         ['/healthz',                               'kube-probe/1.30'],
         ['/feed/rss2/',                            'Feedly/1.0'],
+        ['/oauth/callback?code=abc123&state=xyz',  'Mozilla/5.0'],
+        ['/auth/callback?provider=google',         'Mozilla/5.0'],
+        ['/saml/acs',                              'Mozilla/5.0'],
+        ['/wc-api/WC_Gateway_Stripe/',             'Stripe/1.0'],
+        ['/stripe/webhook',                        'Stripe/1.0'],
+        ['/webhooks/github',                       'GitHub-Hookshot/1.0'],
+        ['/ipn/listener',                          'PayPal IPN'],
+        ['/rest/V1/products?searchCriteria[pageSize]=20', 'Mozilla/5.0'],
+        ['/sites/default/files/logo.png',          'Mozilla/5.0'],
+        ['/media/templates/site/cassiopeia/css/template.min.css', 'Mozilla/5.0'],
+        ['/sanctum/csrf-cookie',                   'Mozilla/5.0'],
+        ['/api/v1/health',                         'Mozilla/5.0'],
     );
     for my $c (@benign_canaries) {
         my $m = $eng->match($c->[0], 'example.com', $c->[1]);
         if (defined $m) {
             push @warnings, "FALSE-POSITIVE RISK: benign request '$c->[0]' (UA='$c->[1]') matched rule '$m->{rule}'";
+        }
+    }
+
+    # Verify inline rule test annotations: "# @test-match <url>" and "# @test-safe <url>"
+    my $tln = 0;
+    for my $raw (split /\r?\n/, ($text // '')) {
+        $tln++;
+        if ($raw =~ /\A\s*#\s*\@test-match\s+(\S+)(?:\s+(.*))?\z/i) {
+            my ($turl, $tua) = ($1, $2 // 'Mozilla/5.0');
+            my $m = $eng->match($turl, 'example.com', $tua);
+            push @warnings, "Line $tln: \@test-match '$turl' did NOT match any active rule" unless defined $m;
+        }
+        elsif ($raw =~ /\A\s*#\s*\@test-safe\s+(\S+)(?:\s+(.*))?\z/i) {
+            my ($turl, $tua) = ($1, $2 // 'Mozilla/5.0');
+            my $m = $eng->match($turl, 'example.com', $tua);
+            push @warnings, "Line $tln: \@test-safe '$turl' unexpectedly matched rule '$m->{rule}'" if defined $m;
         }
     }
 

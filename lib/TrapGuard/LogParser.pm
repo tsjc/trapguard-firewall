@@ -18,18 +18,80 @@ my $RE_COMBINED = qr{\A(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"((?:\\.|[^"\\])*)"\s+
 my $RE_VHOST    = qr{\A(\S+)\s+(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"((?:\\.|[^"\\])*)"\s+(\d{3}|-)(.*)\z};
 my $RE_REQ      = qr{\A([A-Z]+)\s+(.+?)(?:\s+(HTTP/[0-9.]+))?\z};
 my $RE_UA       = qr{"(?:\\.|[^"\\])*"\s+"((?:\\.|[^"\\])*)"};
+my $RE_HAPROXY  = qr{\b([0-9A-Fa-f:.]+):\d+\s+\[([^\]]+)\]\s+\S+\s+\S+\s+-?\d+/-?\d+/-?\d+/-?\d+/-?\d+\s+(\d{3})\s+\d+\s+.*"((?:\\.|[^"\\])*)"};
+my $RE_IIS_W3C  = qr{\A(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+\S+\s+([A-Z]+)\s+(\S+)\s+(\S+)\s+\d+\s+\S+\s+([0-9A-Fa-f:.]+)\s+(\S+)\s+(?:\S+\s+)?(\d{3})\b};
+my $MAX_LINE_LEN = 65536;
 my %DOMAIN_PATH_CACHE;
 
+sub _sanitize_utf8_ctrl {
+    my ($s) = @_;
+    return '' unless defined $s;
+    # Strip NUL and C0 control bytes (keep tab/space) so invalid log bytes never poison parsers/JSON
+    $s =~ tr/\x00-\x08\x0b\x0c\x0e-\x1f\x7f//d;
+    return $s;
+}
+
 sub parse_line {
-    my ($line, $source_path) = @_;
+    my ($line, $source_path, $custom_re) = @_;
     return undef unless defined $line && $line ne '';
 
+    $line = substr($line, 0, $MAX_LINE_LEN) if length($line) > $MAX_LINE_LEN;
     $line =~ s/\r?\n\z//;
     return undef if $line eq '';
+    $line = _sanitize_utf8_ctrl($line) if $line =~ /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
-    # Native JSON access logs (NGINX JSON / Caddy JSON / Traefik JSON)
+    # Optional custom regex log-format override with named captures:
+    # (?<ip>...), (?<method>...), (?<target>...), (?<status>...), (?<ua>...), (?<domain>...)
+    if (defined $custom_re && ref($custom_re) eq 'Regexp') {
+        if ($line =~ $custom_re) {
+            my %cap = %+;
+            my $ip = TrapGuard::IP::normalize_ip($cap{ip});
+            if (defined $ip && defined $cap{target} && $cap{target} ne '') {
+                my $dom = _clean_vhost($cap{domain} // '');
+                $dom = infer_domain_from_path($source_path) if $dom eq '';
+                return {
+                    ip         => $ip,
+                    domain     => $dom,
+                    timestamp  => ($cap{ts} // $cap{timestamp} // ''),
+                    method     => uc($cap{method} // 'GET'),
+                    target     => $cap{target},
+                    protocol   => ($cap{protocol} // 'HTTP/1.1'),
+                    status     => (defined $cap{status} && $cap{status} =~ /\A\d{3}\z/) ? int($cap{status}) : 0,
+                    user_agent => ($cap{ua} // $cap{user_agent} // ''),
+                    source     => defined $source_path ? $source_path : '',
+                };
+            }
+        }
+    }
+
+    # Native JSON access logs (NGINX JSON / Caddy JSON / Traefik JSON / Envoy / OpenResty / Kong)
     if (substr($line, 0, 1) eq '{') {
         return _parse_json_line($line, $source_path);
+    }
+
+    # Skip W3C comment header lines early
+    return undef if substr($line, 0, 1) eq '#';
+
+    # IIS W3C Extended log format (YYYY-MM-DD HH:MM:SS s-ip cs-method cs-uri-stem cs-uri-query ...)
+    if ($line =~ /\A\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+/ && $line =~ $RE_IIS_W3C) {
+        my ($ts, $m, $stem, $qs, $raw_ip, $ua, $st) = ($1, $2, $3, $4, $5, $6, $7);
+        my $ip = TrapGuard::IP::normalize_ip($raw_ip);
+        if (defined $ip) {
+            my $target = (defined $qs && $qs ne '-' && $qs ne '') ? "$stem?$qs" : $stem;
+            $ua = '' if !defined $ua || $ua eq '-';
+            $ua =~ tr/+/ /;
+            return {
+                ip         => $ip,
+                domain     => infer_domain_from_path($source_path),
+                timestamp  => $ts,
+                method     => uc($m),
+                target     => $target,
+                protocol   => 'HTTP/1.1',
+                status     => int($st),
+                user_agent => $ua,
+                source     => defined $source_path ? $source_path : '',
+            };
+        }
     }
 
     my ($domain, $ip_raw, $timestamp, $request, $status, $tail);
@@ -75,6 +137,19 @@ sub parse_line {
             $request   = $req;
             $status    = $st;
             $tail      = $t;
+        }
+    }
+
+    # Format 4: HAProxy HTTP log format (syslog prefix + client_ip:port [ts] fe be/srv timers status bytes ... "METHOD /path HTTP/1.1")
+    if (!defined $ip_raw && index($line, 'haproxy') >= 0 && $line =~ $RE_HAPROXY) {
+        my ($tok_ip, $ts, $st, $req) = ($1, $2, $3, $4);
+        my $norm_h = TrapGuard::IP::normalize_ip($tok_ip);
+        if (defined $norm_h) {
+            $ip_raw    = $norm_h;
+            $timestamp = $ts;
+            $request   = $req;
+            $status    = $st;
+            $tail      = '';
         }
     }
 
@@ -156,10 +231,10 @@ sub _parse_json_line {
 
     my $req = ref($obj->{request}) eq 'HASH' ? $obj->{request} : {};
 
-    # Client IP: Caddy (request.client_ip / request.remote_ip), NGINX (remote_addr), Traefik (ClientHost / ClientAddr), Envoy (downstream_remote_address)
+    # Client IP: Caddy, NGINX, Traefik, Envoy, OpenResty/Kong
     my $raw_ip = $req->{client_ip} // $req->{remote_ip} // $obj->{remote_addr}
               // $obj->{ClientHost} // $obj->{ClientAddr} // $obj->{downstream_remote_address}
-              // $obj->{client_ip} // $obj->{ip};
+              // $obj->{client_ip} // $obj->{client_addr} // $obj->{ip};
     if (defined $raw_ip) {
         $raw_ip =~ s/:\d+\z// if $raw_ip =~ /\A\d+\.\d+\.\d+\.\d+:\d+\z/;
         $raw_ip =~ s/\A\[([^\]]+)\](?::\d+)?\z/$1/;
@@ -179,7 +254,8 @@ sub _parse_json_line {
     }
     return undef if $method eq '' || $target eq '';
 
-    my $status = $obj->{status} // $obj->{DownstreamStatus} // $obj->{OriginStatus} // 0;
+    my $resp = ref($obj->{response}) eq 'HASH' ? $obj->{response} : {};
+    my $status = $obj->{status} // $resp->{status} // $obj->{DownstreamStatus} // $obj->{OriginStatus} // 0;
     $status = ($status =~ /\A\d{3}\z/) ? int($status) : 0;
 
     my $ua = '';

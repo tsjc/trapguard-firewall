@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# cPanel /scripts/postwwwacct hook: deploys /login.php decoy safely to new accounts
+set -euo pipefail
+if [[ -x /usr/local/trapguard/bin/trapguard-honeypot ]]; then
+    /usr/local/trapguard/bin/trapguard-honeypot install >/dev/null 2>&1 || true
+fi
+if [[ -x /usr/local/bin/trapguard-ctl ]]; then
+    /usr/local/bin/trapguard-ctl reload >/dev/null 2>&1 || true
+fi

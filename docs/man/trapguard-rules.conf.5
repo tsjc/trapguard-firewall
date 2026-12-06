@@ -1,0 +1,29 @@
+.TH TRAPGUARD-RULES.CONF 5 "December 2026" "TrapGuard 6.0" "File Formats"
+.SH NAME
+trapguard-rules.conf \- declarative rule syntax for TrapGuard Firewall
+.SH SYNOPSIS
+.I /etc/trapguard/rules.conf
+,
+.I /etc/trapguard/rules.d/*.conf
+.SH SYNTAX
+.TP
+.B Basename rule
+\fB.env\fR or \fBwp-config.php.bak\fR matches at any directory depth in O(1) time.
+.TP
+.B Exact / Prefix / Glob / Regex rules
+\fBexact:/path\fR, \fB/.git/\fR, \fB*.sql.gz\fR, \fBregex:...\fR, \fBquery:regex:...\fR, \fBua:nuclei\fR.
+.TP
+.B Scoped & TTL Modifiers
+\fBttl=3600:ua:nikto\fR, \fBmethod:POST:/api/legacy-upload\fR, \fBstatus:404:*.php\fR.
+.TP
+.B Inline Metadata & Directives
+\fB# @section <slug> | <Title> | <on|off> | <Description>\fR
+.br
+\fB# @expires YYYY-MM-DD\fR (automatically retires the following rule after the date)
+.br
+\fB# @test-match <url>\fR / \fB# @test-safe <url>\fR (verified by \fBtrapguard-ctl audit-rules\fR)
+.br
+\fB/path  # cve=CVE-2025-30208 severity=critical mitre=T1190\fR
+.SH SEE ALSO
+.BR trapguard-ctl (1),
+.BR trapguardd (8)

@@ -1,0 +1,20 @@
+.TH TRAPGUARDD 8 "December 2026" "TrapGuard 6.0" "System Administration"
+.SH NAME
+trapguardd \- zero-dependency passive web-log exploit detection and firewall daemon
+.SH SYNOPSIS
+.B trapguardd
+.RB [ --foreground ]
+.RB [ --check ]
+.SH DESCRIPTION
+.B trapguardd
+passively tails Apache, NGINX, LiteSpeed, OpenLiteSpeed, Caddy, Traefik, Envoy, HAProxy, and IIS W3C web access logs with zero inline HTTP latency, matching normalized requests against compiled TRIE rule prefilters and zero-false-positive behavioral detectors before enforcing bans through the server's native firewall.
+.SH SIGNALS
+.TP
+.B SIGHUP
+Zero-downtime hot reload of configuration, rules, drop-in directories, exclusions, and allowlists.
+.TP
+.B SIGTERM, SIGINT
+Graceful shutdown saving persistent log byte-offset checkpoints to \fI/var/lib/trapguard/offsets.json\fR.
+.SH SEE ALSO
+.BR trapguard-ctl (1),
+.BR trapguard-rules.conf (5)

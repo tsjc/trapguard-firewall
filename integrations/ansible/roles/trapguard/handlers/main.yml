@@ -1,0 +1,4 @@
+---
+- name: Reload TrapGuard
+  ansible.builtin.command: /usr/local/bin/trapguard-ctl reload
+  changed_when: false

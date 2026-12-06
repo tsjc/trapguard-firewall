@@ -40,7 +40,7 @@ close $probe;
 my $web_bin = File::Spec->catfile($RealBin, '..', 'bin', 'trapguard-web');
 
 # Start a first instance just to mint the token, then reuse token file
-system("$^X $web_bin --host 127.0.0.1 --port $port >/dev/null 2>&1 &");
+system(qq{"$^X" "$web_bin" --host 127.0.0.1 --port $port >/dev/null 2>&1 &});
 my $deadline = time() + 6;
 my $up = 0;
 while (time() < $deadline) {

@@ -1,0 +1,30 @@
+<group name="trapguard,firewall,web_attack,">
+  <rule id="109000" level="0">
+    <decoded_as>trapguard</decoded_as>
+    <description>TrapGuard Firewall base event.</description>
+  </rule>
+
+  <rule id="109001" level="8">
+    <if_sid>109000</if_sid>
+    <match>BLOCKED IP</match>
+    <description>TrapGuard blocked malicious scanner/attacker $(srcip) on $(url).</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+  </rule>
+
+  <rule id="109002" level="12">
+    <if_sid>109000</if_sid>
+    <match>HONEYPOT HIT</match>
+    <description>TrapGuard decoy login honeypot triggered by $(srcip).</description>
+    <mitre>
+      <id>T1110</id>
+    </mitre>
+  </rule>
+
+  <rule id="109003" level="10">
+    <if_sid>109000</if_sid>
+    <match>circuit breaker tripped</match>
+    <description>TrapGuard ban-rate circuit breaker tripped.</description>
+  </rule>
+</group>

@@ -144,7 +144,102 @@ if ($path === '/healthz') {
 
 if ($path === '/feeds/rules.txt' || $path === '/feeds/rules.conf') {
     [$txt, $meta] = $store->getMasterRules();
+    $catsParam = trim((string)($_GET['categories'] ?? ''));
+    if ($catsParam !== '') {
+        $wanted = array_values(array_filter(explode(',', $catsParam), fn($c) => preg_match('/^[a-z0-9_\-]+$/i', trim($c))));
+        if ($wanted) {
+            $txt = Store::filterRulesByCategories($txt, $wanted);
+            sendCachedBody('text/plain; charset=utf-8', $txt, 300, true);
+        }
+    }
     sendCachedBody('text/plain; charset=utf-8', $txt, 300, true, (string)($meta['sha256'] ?? ''));
+}
+
+if ($path === '/feeds/delta.json') {
+    $since = max(0, (int)($_GET['since'] ?? 0));
+    $items = $store->exportDeltaSince($since);
+    $body  = json_encode([
+        'service' => $siteName,
+        'since'   => $since,
+        'now'     => time(),
+        'count'   => count($items),
+        'items'   => $items,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 30, true);
+}
+
+if ($path === '/feeds/cloudflare-list.csv') {
+    $ips = $store->exportActiveIps();
+    $out = $ips ? implode("\n", array_map(fn($ip) => "$ip,TrapGuard Active Threat", $ips)) . "\n" : '';
+    sendCachedBody('text/csv; charset=utf-8', $out, 60, true);
+}
+
+if ($path === '/feeds/suricata.list') {
+    $rows = $store->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
+    $lines = ["# $siteName — Suricata/Snort IP Reputation List (ip,category_id,score)"];
+    foreach ($rows as $r) {
+        $lines[] = ($r['ip'] ?? '') . ',1,' . (int)($r['risk_score'] ?? 85);
+    }
+    sendCachedBody('text/plain; charset=utf-8', implode("\n", $lines) . "\n", 60, true);
+}
+
+if ($path === '/feeds/siem-sentinel.csv') {
+    $rows = $store->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
+    $lines = ['indicator,type,confidence,tlp,description,last_seen'];
+    foreach ($rows as $r) {
+        $p = $store->publicIpRecord($r);
+        $t = str_contains($p['ip'], ':') ? 'ipv6-addr' : 'ipv4-addr';
+        $desc = str_replace('"', '""', implode('; ', $p['categories'] ?? []));
+        $lines[] = sprintf('"%s","%s",%d,"TLP:CLEAR","%s","%s"', $p['ip'], $t, (int)($p['risk_score'] ?? 80), $desc, (string)($p['last_seen'] ?? ''));
+    }
+    sendCachedBody('text/csv; charset=utf-8', implode("\n", $lines) . "\n", 60, true);
+}
+
+if ($path === '/feeds/subnets.txt') {
+    $cidrs = $store->exportHostileCidrs(12);
+    $out = "# $siteName — High-density hostile /24 subnets (>= 12 blocked IPs: " . count($cidrs) . ")\n"
+         . ($cidrs ? implode("\n", $cidrs) . "\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 120, true);
+}
+
+if ($path === '/feeds/honeypot-only.txt' || $path === '/feeds/cve-rce-only.txt' || $path === '/feeds/login-brute.txt') {
+    $rx = $path === '/feeds/honeypot-only.txt' ? '/honeypot|decoy/i'
+        : ($path === '/feeds/cve-rce-only.txt' ? '/rce|cve|webshell|injection|sqli/i' : '/login|brute|xmlrpc|auth-spray/i');
+    $rows = $store->exportByCategory($rx);
+    $ips  = array_map(fn($r) => (string)$r['ip'], $rows);
+    $out  = "# $siteName — Category Feed ($path, " . count($ips) . " IPs)\n"
+          . ($ips ? implode("\n", $ips) . "\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
+}
+
+if ($path === '/feeds/ai-agents.json') {
+    $rows = $store->exportByCategory('/ai|artex|norma|pentestgpt|hexstrike|strix|cai-agent|scanner/i');
+    $pub  = array_map(fn($r) => $store->publicIpRecord($r), $rows);
+    $body = json_encode(['service' => $siteName, 'feed' => 'ai-agents', 'count' => count($pub), 'items' => $pub], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 60, true);
+}
+
+if ($path === '/schemas/event.v1.json') {
+    $schema = json_encode([
+        '$schema'  => 'https://json-schema.org/draft/2020-12/schema',
+        '$id'      => $publicUrl . '/schemas/event.v1.json',
+        'title'    => 'TrapGuard Block Event v1',
+        'type'     => 'object',
+        'required' => ['ip', 'rule', 'action', 'ts', 'source', 'log_source_hash', 'log_excerpt'],
+        'properties' => [
+            'ip'              => ['type' => 'string'],
+            'rule'            => ['type' => 'string'],
+            'action'          => ['type' => 'string', 'enum' => ['permanent', 'temporary', 'dry_run']],
+            'ts'              => ['type' => 'integer'],
+            'path'            => ['type' => 'string'],
+            'method'          => ['type' => 'string'],
+            'status'          => ['type' => 'integer'],
+            'source'          => ['type' => 'string', 'const' => 'logwatcher'],
+            'log_source_hash' => ['type' => 'string', 'pattern' => '^[0-9a-f]{64}$'],
+            'log_excerpt'     => ['type' => 'string'],
+        ],
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/schema+json; charset=utf-8', $schema, 3600, true);
 }
 
 if ($path === '/feeds/rules.json') {
@@ -755,6 +850,21 @@ if ($path === '/api/v1/register') {
     unset($res['http_code']);
     $hdrs = !empty($res['retry_after']) ? ['Retry-After: ' . (int)$res['retry_after']] : [];
     sendJson($code, $res, false, $hdrs);
+}
+
+if ($path === '/api/v1/token/rotate') {
+    if ($method !== 'POST') sendJson(405, ['ok' => false, 'error' => 'method_not_allowed']);
+    $auth = $store->authenticateAgent(getBearerToken(), $peerIp, $agentKey, true);
+    if (!$auth['ok']) {
+        sendJson((int)($auth['http_code'] ?? 401), ['ok' => false, 'error' => $auth['error']]);
+    }
+    $rawBody = (string)file_get_contents('php://input');
+    [$sigOk, $sigErr] = $store->verifyRequestSignature($auth, $rawBody, $reqHeaders, $peerIp);
+    if (!$sigOk) sendJson(401, ['ok' => false, 'error' => $sigErr]);
+    $res = $store->rotateServerToken($auth, $peerIp);
+    $code = (int)($res['http_code'] ?? ($res['ok'] ? 200 : 400));
+    unset($res['http_code']);
+    sendJson($code, $res);
 }
 
 if ($path === '/api/v1/ping') {

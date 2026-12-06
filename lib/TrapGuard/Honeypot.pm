@@ -325,6 +325,63 @@ sub _discover_conf_docroots {
         }
     }
 
+    # Plesk (/var/www/vhosts/*/httpdocs)
+    my $plesk_root = defined $ENV{TRAPGUARD_PLESK_VHOSTS_DIR} ? $ENV{TRAPGUARD_PLESK_VHOSTS_DIR} : '/var/www/vhosts';
+    if ($plesk_root ne '' && -d $plesk_root) {
+        for my $doc (sort glob("$plesk_root/*/httpdocs")) {
+            next unless -d $doc && !-l $doc;
+            my $dom = File::Basename::basename(File::Basename::dirname($doc));
+            next if $dom eq 'default' || $dom eq 'system' || $dom eq 'chroot' || $dom eq 'fs';
+            next if $seen{$doc}++;
+            push @vhosts, { user => 'plesk', domain => $dom, docroot => $doc };
+        }
+    }
+
+    # Virtualmin (/etc/webmin/virtual-server/domains/*)
+    my $vm_dir = defined $ENV{TRAPGUARD_VIRTUALMIN_DIR} ? $ENV{TRAPGUARD_VIRTUALMIN_DIR} : '/etc/webmin/virtual-server/domains';
+    if ($vm_dir ne '' && -d $vm_dir) {
+        if (opendir my $vdh, $vm_dir) {
+            for my $f (sort grep { /^\d+$/ } readdir($vdh)) {
+                open my $vfh, '<', File::Spec->catfile($vm_dir, $f) or next;
+                my ($dom, $pub, $usr);
+                while (my $line = <$vfh>) {
+                    $dom = $1 if $line =~ /\Adom=(\S+)/;
+                    $pub = $1 if $line =~ /\Apublic_html_path=(\S+)/;
+                    $usr = $1 if $line =~ /\Auser=(\S+)/;
+                }
+                close $vfh;
+                next unless defined $pub && -d $pub && !-l $pub;
+                next if $seen{$pub}++;
+                push @vhosts, { user => ($usr // 'virtualmin'), domain => ($dom // File::Basename::basename($pub)), docroot => $pub };
+            }
+            closedir $vdh;
+        }
+    }
+
+    # aaPanel (/www/wwwroot/*) & CloudPanel (/home/*/htdocs/*)
+    my $aa_root = defined $ENV{TRAPGUARD_AAPANEL_ROOT} ? $ENV{TRAPGUARD_AAPANEL_ROOT} : '/www/wwwroot';
+    if ($aa_root ne '' && -d $aa_root) {
+        if (opendir my $adh, $aa_root) {
+            for my $dom (sort grep { !/^\./ && $_ ne 'default' } readdir($adh)) {
+                my $doc = File::Spec->catdir($aa_root, $dom);
+                next unless -d $doc && !-l $doc;
+                next if $seen{$doc}++;
+                push @vhosts, { user => 'www', domain => $dom, docroot => $doc };
+            }
+            closedir $adh;
+        }
+    }
+
+    my $clp_root = defined $ENV{TRAPGUARD_CLOUDPANEL_HOME} ? $ENV{TRAPGUARD_CLOUDPANEL_HOME} : (-d '/home/clp' ? '/home' : '');
+    if ($clp_root ne '' && -d $clp_root) {
+        for my $doc (sort glob("$clp_root/*/htdocs/*")) {
+            next unless -d $doc && !-l $doc;
+            my $dom = File::Basename::basename($doc);
+            next if $seen{$doc}++;
+            push @vhosts, { user => 'clp', domain => $dom, docroot => $doc };
+        }
+    }
+
     return \@vhosts;
 }
 

@@ -1,0 +1,42 @@
+#compdef trapguard-ctl
+
+_trapguard_ctl() {
+    local -a commands
+    commands=(
+        'status:Show daemon status, firewall backend and block counts'
+        'detect:Detect panels, web servers, firewalls and Cloudflare Real-IP'
+        'doctor:Run full health diagnostic (--fix auto-repairs)'
+        'preset:Apply one-command protection preset (safe|standard|strict|wordpress|anti-ai)'
+        'categories:List, enable or disable modular rule categories'
+        'rules:Manage custom local rules (add|remove|stats|export-pack|import-pack)'
+        'audit-rules:Lint ruleset and verify zero false-positive canaries'
+        'profile-rules:Profile per-rule regex evaluation latency in microseconds'
+        'replay:Read-only forensic simulation on an access log or .gz archive'
+        'inspect-log:Verify log-format parse rate on any access log file'
+        'explain-config:Print active protections and thresholds in plain English'
+        'diff-config:Show configuration settings changed from built-in defaults'
+        'investigate:Triage potential false positive for an IP address'
+        'blocks:List recent blocked IPs and matched rules'
+        'unban:Remove a single IP from the active firewall'
+        'unban-cidr:Bulk unban all active TrapGuard bans inside a CIDR'
+        'ban-stdin:Batch ban IPs read from stdin'
+        'allow:Whitelist an IP or CIDR (--ttl 4h --domain host)'
+        'mode:Switch between active and dry-run modes'
+        'pause:Temporarily pause blocking (15m|1h|2h|off)'
+        'backup:Save configuration, rules, exclusions and allowlist backup'
+        'restore:Restore configuration backup file'
+        'fw-dump:Export active TrapGuard firewall state as JSON'
+        'fw-restore:Restore active TrapGuard firewall state from JSON'
+        'fw-reconcile:Audit expected bans vs live kernel firewall sets'
+        'import-allow:Import existing allowlists from CSF, fail2ban or file'
+        'health:Nagios/Zabbix/Monit health probe (--quiet)'
+        'metrics:Print Prometheus metrics'
+        'bundle:Generate redacted diagnostic support bundle'
+        'rotate-token:Rotate Master server HMAC token cleanly'
+        'upgrade:Safely self-upgrade TrapGuard with SHA-256 verification'
+        'reload:Send SIGHUP for zero-downtime daemon reload'
+    )
+    _describe 'command' commands
+}
+
+_trapguard_ctl "$@"

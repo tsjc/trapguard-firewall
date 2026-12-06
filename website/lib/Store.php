@@ -3598,17 +3598,130 @@ final class Store
         });
     }
 
-    // --- Immutable Admin Audit Log & Snapshot Backup ---
+    // --- Immutable Hash-Chained Admin Audit Log & Snapshot Backup ---
     public function appendAudit(string $action, string $detail, string $actorIp): void
     {
-        $line = json_encode([
-            'ts'       => time(),
-            'iso_time' => gmdate('Y-m-d\TH:i:s\Z'),
-            'actor_ip' => $actorIp,
-            'action'   => $action,
-            'detail'   => $this->cleanStr($detail, 260),
-        ], JSON_UNESCAPED_SLASHES) . "\n";
-        $this->appendLocked($this->dataDir . '/admin_audit.jsonl', $line);
+        $file = $this->dataDir . '/admin_audit.jsonl';
+        $prevHash = str_repeat('0', 64);
+        if (is_file($file)) {
+            $lines = @file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+            if ($lines) {
+                $last = json_decode($lines[count($lines) - 1], true);
+                $prevHash = (is_array($last) && !empty($last['entry_hash']))
+                    ? (string)$last['entry_hash']
+                    : hash('sha256', $lines[count($lines) - 1]);
+            }
+        }
+        $rec = [
+            'action'    => $action,
+            'actor_ip'  => $actorIp,
+            'detail'    => $this->cleanStr($detail, 260),
+            'iso_time'  => gmdate('Y-m-d\TH:i:s\Z'),
+            'prev_hash' => $prevHash,
+            'ts'        => time(),
+        ];
+        $rec['entry_hash'] = hash('sha256', json_encode($rec, JSON_UNESCAPED_SLASHES));
+        $line = json_encode($rec, JSON_UNESCAPED_SLASHES) . "\n";
+        $this->appendLocked($file, $line);
+    }
+
+    public function rotateServerToken(array $auth, string $remoteAddr = ''): array
+    {
+        $oldHash = (string)($auth['token_hash'] ?? '');
+        if ($oldHash === '') {
+            return ['ok' => false, 'http_code' => 401, 'error' => 'per_install_token_required'];
+        }
+        return $this->withLock(function () use ($oldHash, $remoteAddr): array {
+            $tokensFile = $this->dataDir . '/tokens.json';
+            $tokens = $this->readJsonHash($tokensFile);
+            if (!isset($tokens[$oldHash]) || !is_array($tokens[$oldHash])) {
+                return ['ok' => false, 'http_code' => 404, 'error' => 'token_not_found'];
+            }
+            $oldRec = $tokens[$oldHash];
+            if (($oldRec['status'] ?? 'active') !== 'active') {
+                return ['ok' => false, 'http_code' => 403, 'error' => 'token_not_active'];
+            }
+            $newRaw    = 'tgs_' . bin2hex(random_bytes(32));
+            $newHash   = hash('sha256', $newRaw);
+            $newSecret = bin2hex(random_bytes(32));
+            $newId     = 'tok_' . substr($newHash, 0, 12);
+            $nowIso    = gmdate('Y-m-d\TH:i:s\Z');
+
+            $fresh = $oldRec;
+            $fresh['token_id']       = $newId;
+            $fresh['signing_secret'] = $newSecret;
+            $fresh['rotated_at']     = $nowIso;
+            $fresh['rotated_from']   = (string)($oldRec['token_id'] ?? '');
+
+            unset($tokens[$oldHash]);
+            $tokens[$newHash] = $fresh;
+            $this->writeJsonHash($tokensFile, $tokens);
+            $this->appendAudit('token_rotate', 'Rotated ' . ($fresh['node'] ?? '') . ': ' . $fresh['rotated_from'] . ' -> ' . $newId, $remoteAddr);
+
+            return [
+                'ok'             => true,
+                'http_code'      => 200,
+                'token'          => $newRaw,
+                'token_id'       => $newId,
+                'signing_secret' => $newSecret,
+                'trust_tier'     => (string)($fresh['trust_tier'] ?? 'probation'),
+                'node'           => (string)($fresh['node'] ?? ''),
+                'rotated_at'     => $nowIso,
+            ];
+        });
+    }
+
+    public function exportDeltaSince(int $sinceTs): array
+    {
+        $bl = $this->readJsonHash($this->dataDir . '/master_blacklist.json');
+        $items = [];
+        foreach ($bl as $ip => $rec) {
+            if (!is_array($rec) || ($rec['status'] ?? '') !== 'blocked') continue;
+            $uts = (int)($rec['last_ts'] ?? 0);
+            if ($sinceTs > 0 && $uts < $sinceTs) continue;
+            $items[] = $this->publicIpRecord($rec);
+        }
+        return $items;
+    }
+
+    public function exportByCategory(string $regex): array
+    {
+        $rows = $this->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
+        $out = [];
+        foreach ($rows as $r) {
+            $cats = implode(' ', is_array($r['categories'] ?? null) ? $r['categories'] : []);
+            $rsn  = (string)($r['last_reason'] ?? '');
+            if (preg_match($regex, $cats . ' ' . $rsn)) {
+                $out[] = $r;
+            }
+        }
+        return $out;
+    }
+
+    public static function filterRulesByCategories(string $txt, array $wanted): string
+    {
+        $want = [];
+        foreach ($wanted as $w) {
+            $s = strtolower(trim($w));
+            if ($s !== '') $want[$s] = true;
+        }
+        if (!$want) return $txt;
+        $out = ['# Filtered TrapGuard Rules (categories: ' . implode(',', array_keys($want)) . ')'];
+        $cur = 'custom';
+        foreach (preg_split('/\r?\n/', $txt) as $line) {
+            if (preg_match('/^\s*#\s*@section\s+([a-z0-9_\-]+)/i', $line, $m)) {
+                $cur = strtolower($m[1]);
+                if (isset($want[$cur])) $out[] = $line;
+                continue;
+            }
+            if (preg_match('/^\s*#\s*@end-section/i', $line)) {
+                if (isset($want[$cur])) $out[] = $line;
+                $cur = 'custom';
+                continue;
+            }
+            if (isset($want[$cur])) $out[] = $line;
+        }
+        return implode("\n", $out) . "\n";
     }
 
     public function readAuditLog(int $limit = 60): array

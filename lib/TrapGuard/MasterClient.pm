@@ -162,6 +162,30 @@ sub register_server {
     );
 }
 
+# Zero-downtime server token rotation: exchanges current valid token for a new tgs_<64hex> + HMAC secret.
+sub rotate_token {
+    my ($self) = @_;
+    return (0, 'Master reporting is not configured', {}) unless $self->{url} ne '' && $self->{api_key} ne '';
+    my $raw = JSON::PP->new->utf8->canonical->encode({
+        node     => $self->{node_name},
+        token_id => $self->{token_id},
+    });
+    my $http = HTTP::Tiny->new(timeout => $self->{timeout_sec}, verify_SSL => 0);
+    my $res  = $http->post("$self->{url}/api/v1/token/rotate", {
+        headers => $self->signed_headers($raw),
+        content => $raw,
+    });
+    my $obj = eval { JSON::PP->new->utf8->decode($res->{content} // '') };
+    if (!$res->{success} || ref($obj) ne 'HASH' || !$obj->{ok} || ($obj->{token} // '') eq '') {
+        my $err = (ref($obj) eq 'HASH' && $obj->{error}) ? $obj->{error} : "HTTP $res->{status}";
+        return (0, "Token rotation failed ($err)", {});
+    }
+    $self->{api_key}        = $obj->{token};
+    $self->{signing_secret} = $obj->{signing_secret} // $self->{signing_secret};
+    $self->{token_id}       = $obj->{token_id}       // $self->{token_id};
+    return (1, "Rotated server token cleanly (token_id=$self->{token_id})", $obj);
+}
+
 sub rules_sync_enabled {
     my ($self) = @_;
     return ($self->{rules_sync} && defined $self->{rules_url} && $self->{rules_url} ne '') ? 1 : 0;

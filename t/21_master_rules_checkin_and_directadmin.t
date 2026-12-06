@@ -32,7 +32,7 @@ my $port  = $probe->sockport;
 close $probe;
 
 my $master_bin = File::Spec->catfile($RealBin, '..', 'bin', 'trapguard-master');
-system("$^X $master_bin --host 127.0.0.1 --port $port --data-dir $master_data >/dev/null 2>&1 &");
+system(qq{"$^X" "$master_bin" --host 127.0.0.1 --port $port --data-dir "$master_data" >/dev/null 2>&1 &});
 
 my $http = HTTP::Tiny->new(timeout => 4);
 my $base = "http://127.0.0.1:$port";

@@ -1,0 +1,22 @@
+module trapguard 1.0;
+
+require {
+    type init_t;
+    type httpd_log_t;
+    type var_log_t;
+    type var_lib_t;
+    type etc_t;
+    type bin_t;
+    class file { read open getattr ioctl lock write create rename unlink };
+    class dir { read search getattr write add_name remove_name };
+    class capability { net_admin dac_read_search };
+}
+
+# Allow trapguardd to passively read web server access logs and manage state
+allow init_t httpd_log_t:dir { read search getattr };
+allow init_t httpd_log_t:file { read open getattr ioctl };
+allow init_t var_log_t:dir { read search getattr write add_name remove_name };
+allow init_t var_log_t:file { read open getattr write create rename unlink lock };
+allow init_t var_lib_t:dir { read search getattr write add_name remove_name };
+allow init_t var_lib_t:file { read open getattr write create rename unlink lock };
+allow init_t self:capability { net_admin dac_read_search };

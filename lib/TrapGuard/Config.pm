@@ -9,7 +9,7 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '1.0.0';
+our $VERSION = '6.0.0';
 
 sub default_paths {
     my $config_dir = $ENV{TRAPGUARD_CONFIG_DIR} || '/etc/trapguard';
@@ -18,16 +18,21 @@ sub default_paths {
     my $pid_file   = $ENV{TRAPGUARD_PID_FILE}   || '/run/trapguard.pid';
 
     return {
-        config_dir      => $config_dir,
-        data_dir        => $data_dir,
-        log_dir         => $log_dir,
-        pid_file        => $pid_file,
-        config_file     => File::Spec->catfile($config_dir, 'config.json'),
-        rules_file      => File::Spec->catfile($config_dir, 'rules.conf'),
-        allowlist_file  => File::Spec->catfile($config_dir, 'allowlist.conf'),
-        exclusions_file => File::Spec->catfile($config_dir, 'exclusions.conf'),
-        history_file    => File::Spec->catfile($data_dir,   'blocks.jsonl'),
-        status_file     => File::Spec->catfile($data_dir,   'status.json'),
+        config_dir        => $config_dir,
+        data_dir          => $data_dir,
+        log_dir           => $log_dir,
+        pid_file          => $pid_file,
+        config_file       => File::Spec->catfile($config_dir, 'config.json'),
+        rules_file        => File::Spec->catfile($config_dir, 'rules.conf'),
+        rules_dir         => File::Spec->catdir($config_dir,  'rules.d'),
+        allowlist_file    => File::Spec->catfile($config_dir, 'allowlist.conf'),
+        allowlist_dir     => File::Spec->catdir($config_dir,  'allowlist.d'),
+        exclusions_file   => File::Spec->catfile($config_dir, 'exclusions.conf'),
+        exclusions_dir    => File::Spec->catdir($config_dir,  'exclusions.d'),
+        hooks_dir         => File::Spec->catdir($config_dir,  'hooks.d'),
+        history_file      => File::Spec->catfile($data_dir,   'blocks.jsonl'),
+        status_file       => File::Spec->catfile($data_dir,   'status.json'),
+        offsets_file      => File::Spec->catfile($data_dir,   'offsets.json'),
         secret_file       => File::Spec->catfile($data_dir,   'ui_secret'),
         cloudflare_file   => File::Spec->catfile($data_dir,   'cloudflare_ips.conf'),
         master_queue_file => File::Spec->catfile($data_dir,   'master_queue.jsonl'),
@@ -110,6 +115,40 @@ sub defaults {
         heartbeat_url                => '',
         disabled_categories          => [],
         enabled_categories           => [],
+        shadow_categories            => [],
+        category_ttl                 => {},
+        domain_categories            => {},
+        ignore_paths                 => [],
+        ignore_user_agents           => [],
+        ban_action                   => 'drop',
+        ban_ttl_jitter_pct           => 0,
+        log_format                   => 'text',
+        custom_log_regex             => '',
+        persist_offsets              => JSON::PP::true,
+        protect_cdn_webhooks         => JSON::PP::true,
+        error_ratio_enabled          => JSON::PP::true,
+        error_ratio_min_paths        => 25,
+        error_ratio_threshold        => 90,
+        entropy_fuzz_enabled         => JSON::PP::true,
+        entropy_fuzz_threshold       => 10,
+        graphql_abuse_enabled        => JSON::PP::true,
+        graphql_abuse_threshold      => 6,
+        slowloris_408_enabled        => JSON::PP::true,
+        slowloris_408_threshold      => 15,
+        nginx_499_enabled            => JSON::PP::true,
+        nginx_499_threshold          => 25,
+        wp_flood_enabled             => JSON::PP::true,
+        wp_comment_threshold         => 10,
+        wp_ajax_threshold            => 60,
+        idor_enum_enabled            => JSON::PP::true,
+        idor_enum_threshold          => 25,
+        wp_plugin_enum_enabled       => JSON::PP::true,
+        wp_plugin_enum_threshold     => 8,
+        ipv6_subnet_burst_enabled    => JSON::PP::true,
+        disk_space_guard_pct         => 95,
+        max_rss_mib                  => 150,
+        load_governor_enabled        => JSON::PP::true,
+        hooks_enabled                => JSON::PP::true,
         honeypot_enabled        => JSON::PP::true,
         honeypot_marker         => '',
         ignore_status_codes     => [],
@@ -188,9 +227,38 @@ sub validate_config {
         push @errors, 'csf_bin must be a valid absolute path';
     }
 
-    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories allow_hostnames)) {
+    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories shadow_categories allow_hostnames ignore_paths ignore_user_agents)) {
         if (defined $cfg->{$arr_key} && ref($cfg->{$arr_key}) ne 'ARRAY') {
             push @errors, "$arr_key must be an array";
+        }
+    }
+
+    for my $hash_key (qw(category_ttl domain_categories)) {
+        if (defined $cfg->{$hash_key} && ref($cfg->{$hash_key}) ne 'HASH') {
+            push @errors, "$hash_key must be a JSON object";
+        }
+    }
+
+    my $ban_action = defined $cfg->{ban_action} ? lc($cfg->{ban_action}) : 'drop';
+    if ($ban_action ne 'drop' && $ban_action ne 'reject') {
+        push @errors, "ban_action must be 'drop' or 'reject'";
+    }
+    _check_int(\@errors, $cfg, 'ban_ttl_jitter_pct', 0, 50) if defined $cfg->{ban_ttl_jitter_pct};
+    _check_int(\@errors, $cfg, 'disk_space_guard_pct', 0, 99) if defined $cfg->{disk_space_guard_pct};
+    _check_int(\@errors, $cfg, 'max_rss_mib', 0, 16384) if defined $cfg->{max_rss_mib};
+
+    my $log_format = defined $cfg->{log_format} ? lc($cfg->{log_format}) : 'text';
+    if ($log_format !~ /\A(?:text|json|cef)\z/) {
+        push @errors, "log_format must be 'text', 'json', or 'cef'";
+    }
+
+    if (defined $cfg->{custom_log_regex} && $cfg->{custom_log_regex} ne '') {
+        if ($cfg->{custom_log_regex} =~ /\(\?\??\{/) {
+            push @errors, 'custom_log_regex must not contain embedded Perl code blocks';
+        }
+        else {
+            eval { qr/$cfg->{custom_log_regex}/ };
+            push @errors, "custom_log_regex is not a valid regex: $@" if $@;
         }
     }
 
@@ -211,8 +279,8 @@ sub validate_config {
     }
 
     my $driver = defined $cfg->{driver} ? $cfg->{driver} : 'auto';
-    if ($driver !~ /\A(?:auto|csf|imunify360|fail2ban|nftables|ufw|firewalld|iptables|noop)\z/) {
-        push @errors, "driver must be one of: auto, csf, imunify360, fail2ban, nftables, ufw, firewalld, iptables, noop";
+    if ($driver !~ /\A(?:auto|csf|imunify360|fail2ban|nftables|ipset|ufw|firewalld|pf|iptables|noop)\z/) {
+        push @errors, "driver must be one of: auto, csf, imunify360, fail2ban, nftables, ipset, ufw, firewalld, pf, iptables, noop";
     }
 
     if ($driver eq 'fail2ban' && (!defined $cfg->{f2b_jail} || $cfg->{f2b_jail} eq '')) {

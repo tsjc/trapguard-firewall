@@ -1,0 +1,56 @@
+.TH TRAPGUARD-CTL 1 "December 2026" "TrapGuard 6.0" "User Commands"
+.SH NAME
+trapguard-ctl \- command-line administration tool for TrapGuard Firewall
+.SH SYNOPSIS
+.B trapguard-ctl
+.I command
+.RI [ options ]
+.SH DESCRIPTION
+.B trapguard-ctl
+manages the TrapGuard passive web-log security daemon, modular rule categories, firewall backends (CSF, Imunify360, fail2ban, nftables, ipset, ufw, firewalld, pf, iptables), allowlists, forensic log replay, and Master threat-intelligence synchronization.
+.SH CORE COMMANDS
+.TP
+.B status [--json]
+Show daemon liveness, active firewall driver, rule count, watched logs, and block totals.
+.TP
+.B doctor [--fix] [--json]
+Run full system health diagnostics; \fB--fix\fR automatically repairs safe directory/file permissions, CSF pignore, and stale PID files.
+.TP
+.B preset <safe|standard|strict|wordpress|anti-ai>
+Apply a curated one-command protection profile.
+.TP
+.B categories [list|enable <slug>|disable <slug>] [--json]
+Toggle any of the 21 modular rule categories (12 default-ON + 9 opt-in).
+.TP
+.B rules <add|remove|stats|export-pack|import-pack>
+Manage local rules, inspect rule hit counts, or import/export rule packs into \fI/etc/trapguard/rules.d/\fR.
+.TP
+.B allow <ip|cidr> [--ttl 4h|7d] [--domain host] [comment]
+Whitelist an IP or CIDR globally or per domain, optionally with automatic expiration.
+.TP
+.B unban <ip> | unban-cidr <cidr> | panic-unban --yes
+Remove a single IP, all active bans inside a CIDR, or flush all TrapGuard bans.
+.TP
+.B replay <access.log[.gz]> [--limit N]
+100% read-only forensic simulation against live or rotated logs.
+.TP
+.B profile-rules | inspect-log <file> | explain-config | diff-config | investigate <ip>
+Diagnostics, regex latency profiling, log format inspection, and false-positive triage.
+.TP
+.B backup <file> | restore <file> | fw-dump | fw-restore | fw-reconcile | health [--quiet]
+Disaster recovery, firewall state migration, kernel reconciliation, and Nagios/Zabbix health probing.
+.SH FILES
+.I /etc/trapguard/config.json
+,
+.I /etc/trapguard/rules.conf
+,
+.I /etc/trapguard/rules.d/*.conf
+,
+.I /etc/trapguard/allowlist.conf
+,
+.I /etc/trapguard/exclusions.conf
+,
+.I /etc/trapguard/hooks.d/
+.SH SEE ALSO
+.BR trapguardd (8),
+.BR trapguard-rules.conf (5)

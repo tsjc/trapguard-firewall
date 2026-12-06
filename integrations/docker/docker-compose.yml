@@ -1,0 +1,29 @@
+services:
+  trapguard-agent:
+    build:
+      context: ../..
+      dockerfile: integrations/docker/Dockerfile
+    container_name: trapguard-agent
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - ./etc-trapguard:/etc/trapguard
+      - ./var-lib-trapguard:/var/lib/trapguard
+      - ./var-log-trapguard:/var/log/trapguard
+      - /var/log/nginx:/var/log/nginx:ro
+
+  trapguard-master:
+    build:
+      context: ../..
+      dockerfile: integrations/docker/Dockerfile
+    container_name: trapguard-master
+    restart: unless-stopped
+    profiles: ["master"]
+    entrypoint: ["/usr/bin/perl", "/usr/local/trapguard/bin/trapguard-master", "--host", "0.0.0.0", "--port", "8443", "--data-dir", "/var/lib/trapguard/master"]
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./master-data:/var/lib/trapguard/master

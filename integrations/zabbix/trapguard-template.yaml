@@ -1,0 +1,25 @@
+zabbix_export:
+  version: '6.4'
+  templates:
+    - template: 'TrapGuard Firewall Agent'
+      name: 'TrapGuard Firewall Agent'
+      groups:
+        - name: 'Templates/Security'
+      items:
+        - name: 'TrapGuard Health Status'
+          key: 'trapguard.health'
+          delay: '60s'
+          value_type: UNSIGNED
+          description: 'Exit code from trapguard-ctl health --quiet (0=OK, 1=WARN, 2=CRITICAL)'
+        - name: 'TrapGuard Watched Log Count'
+          key: 'trapguard.watched_files'
+          delay: '60s'
+          value_type: UNSIGNED
+        - name: 'TrapGuard Blocked 24h'
+          key: 'trapguard.blocked_24h'
+          delay: '60s'
+          value_type: UNSIGNED
+      triggers:
+        - name: 'TrapGuard daemon is not healthy'
+          expression: 'last(/TrapGuard Firewall Agent/trapguard.health)<>0'
+          priority: HIGH

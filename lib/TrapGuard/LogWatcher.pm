@@ -15,12 +15,74 @@ sub new {
         watch_dirs      => $opts{watch_dirs}      || [],
         watch_files     => $opts{watch_files}     || [],
         max_open_files  => $opts{max_open_files}  || 4096,
+        offsets_file    => $opts{offsets_file},
         logger          => $opts{logger}          || sub { },
         _watched        => {},   # key: "$dev:$ino" => { fh, path, dev, ino, offset, buf }
         _path_to_key    => {},   # key: $path => "$dev:$ino"
+        _saved_offsets  => {},   # key: "$dev:$ino" => { offset => N, path => $p }
+        _err_backoff    => {},   # key: $path => last_warn_epoch (max 1 warn/hour)
+        _last_poll_ts   => 0,
         _initialized    => 0,
         _warned_limit   => 0,
     }, $class;
+}
+
+sub load_offsets {
+    my ($self, $file) = @_;
+    $file ||= $self->{offsets_file};
+    return 0 unless defined $file && $file ne '' && -f $file;
+    require JSON::PP;
+    require TrapGuard::Config;
+    my $raw = eval { TrapGuard::Config::read_text_file($file) };
+    return 0 unless defined $raw && $raw ne '';
+    my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+    return 0 if $@ || ref($obj) ne 'HASH';
+    $self->{_saved_offsets} = $obj;
+    return scalar(keys %{$obj});
+}
+
+sub save_offsets {
+    my ($self, $file) = @_;
+    $file ||= $self->{offsets_file};
+    return 0 unless defined $file && $file ne '';
+    require JSON::PP;
+    require TrapGuard::Config;
+    my %out;
+    for my $key (keys %{$self->{_watched}}) {
+        my $e = $self->{_watched}{$key};
+        next unless $e;
+        $out{$key} = {
+            path   => $e->{path},
+            offset => int($e->{offset} || 0),
+            ts     => CORE::time(),
+        };
+    }
+    eval {
+        TrapGuard::Config::write_file_atomic($file, JSON::PP->new->utf8->canonical->encode(\%out) . "\n", 0640);
+    };
+    return $@ ? 0 : scalar(keys %out);
+}
+
+sub stats {
+    my ($self) = @_;
+    my @sources;
+    my $total_lines = 0;
+    for my $e (sort { ($b->{lines_seen} || 0) <=> ($a->{lines_seen} || 0) } values %{$self->{_watched}}) {
+        $total_lines += ($e->{lines_seen} || 0);
+        push @sources, {
+            path        => $e->{path},
+            offset      => int($e->{offset} || 0),
+            lines_seen  => int($e->{lines_seen} || 0),
+            last_active => int($e->{last_active} || 0),
+        };
+    }
+    splice(@sources, 25) if @sources > 25;
+    return {
+        watched_files => scalar(keys %{$self->{_watched}}),
+        last_poll_ts  => int($self->{_last_poll_ts} || 0),
+        total_lines   => $total_lines,
+        top_sources   => \@sources,
+    };
 }
 
 sub watched_count {
@@ -37,6 +99,8 @@ sub should_skip_filename {
     my ($name) = @_;
     return 1 if !defined $name || $name eq '' || substr($name, 0, 1) eq '.';
 
+    # Skip TrapGuard's own logs & state files (prevents self-watch recursion!)
+    return 1 if $name =~ /\A(?:trapguard(?:\.log)?|blocks\.jsonl|master_queue\.jsonl|offsets\.json|status\.json)\z/i;
     # Skip non-HTTP cPanel/Plesk/DirectAdmin/OLS/Apache/Nginx logs and rotated/compressed archives
     return 1 if $name =~ /(?:^|[-_.])(?:error|errors|stderr|err)(?:[-_.]|$)/i;
     return 1 if $name =~ /(?:-bytes_log|\.bytes\z|-ftp_log\b|\Aftpxferlog|\Asuphp_log|\Amodsec|\Aaudit[_.]log|\Alsrestart|\Aphp[-_.]?fpm|\Arewrite[_.]log|\Adebug[_.]log|\Amail|\Aexim|\Acron)/i;
@@ -169,13 +233,34 @@ sub _scan_dir {
 
 sub _open_file {
     my ($self, $path, $key, $dev, $ino, $seek_eof) = @_;
+    # Never watch TrapGuard's own log directory to prevent feedback loops
+    return 0 if defined $path && $path =~ m{(?:\A|/)var/log/trapguard(?:/|\z)};
+
     open my $fh, '<', $path or do {
-        $self->{logger}->('warn', "Cannot open log file $path: $!");
+        my $now = CORE::time();
+        if (($now - ($self->{_err_backoff}{$path} || 0)) >= 3600) {
+            $self->{_err_backoff}{$path} = $now;
+            $self->{logger}->('warn', "Cannot open log file $path: $! (suppressing repeat warnings for 1h)");
+        }
         return 0;
     };
     binmode($fh);
 
     my $offset = 0;
+    my @fst = stat($fh);
+    my $cur_size = @fst ? $fst[7] : 0;
+
+    # Resume from saved byte-offset checkpoint if inode matches and file hasn't shrunk
+    if (ref($self->{_saved_offsets}) eq 'HASH' && ref($self->{_saved_offsets}{$key}) eq 'HASH') {
+        my $saved = int($self->{_saved_offsets}{$key}{offset} || 0);
+        if ($saved >= 0 && $saved <= $cur_size) {
+            seek($fh, $saved, SEEK_SET);
+            $offset = $saved;
+            $seek_eof = 0;
+        }
+        delete $self->{_saved_offsets}{$key};
+    }
+
     if ($seek_eof) {
         if (seek($fh, 0, SEEK_END)) {
             $offset = tell($fh);
@@ -233,6 +318,7 @@ sub poll {
     my ($self, $callback) = @_;
     my $lines_read = 0;
     my $now  = CORE::time();
+    $self->{_last_poll_ts} = $now;
     my $tick = ++$self->{_poll_tick};
 
     # Hot/Cold Activity Tiering (non-invasive I/O optimization for 100+ domain servers):

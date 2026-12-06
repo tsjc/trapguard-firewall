@@ -1,0 +1,25 @@
+---
+- name: Check whether TrapGuard is installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/trapguard-ctl
+  register: tg_installed
+
+- name: Download and run TrapGuard universal installer
+  ansible.builtin.shell: "curl -fsSL '{{ trapguard_install_url }}' | bash -s -- --yes"
+  args:
+    executable: /bin/bash
+  when: not tg_installed.stat.exists
+
+- name: Apply configured TrapGuard protection preset
+  ansible.builtin.command: "/usr/local/bin/trapguard-ctl preset {{ trapguard_preset }}"
+  changed_when: true
+  notify: Reload TrapGuard
+
+- name: Ensure extra allowlist CIDRs are present
+  ansible.builtin.command: "/usr/local/bin/trapguard-ctl allow {{ item }} Ansible-managed"
+  loop: "{{ trapguard_extra_allowlist }}"
+  changed_when: true
+
+- name: Verify TrapGuard daemon health
+  ansible.builtin.command: "/usr/local/bin/trapguard-ctl health"
+  changed_when: false
