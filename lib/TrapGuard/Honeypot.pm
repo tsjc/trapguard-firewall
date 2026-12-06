@@ -521,8 +521,34 @@ sub deploy {
     my @skipped;
     my @all_new_files;
 
+    my %dis_users = map { lc($_) => 1 } @{$config->{disabled_users} || []};
+    my @dis_doms  = @{$config->{disabled_domains} || []};
+    my $allow_optout_file = TrapGuard::Config::to_bool($config->{allow_user_optout_file});
+
     for my $v (@{$vhosts}) {
         my $docroot = $v->{docroot};
+
+        # Skip any domain or cPanel/DirectAdmin user where TrapGuard is explicitly disabled
+        my $v_user = lc($v->{user} // '');
+        my $v_dom  = lc($v->{domain} // '');
+        if ($v_user ne '' && $dis_users{$v_user}) {
+            push @skipped, { domain => $v->{domain}, reason => "TrapGuard disabled for user '$v_user'" };
+            next;
+        }
+        if (grep { TrapGuard::Config::domain_matches_pattern($v_dom, $_) } @dis_doms) {
+            push @skipped, { domain => $v->{domain}, reason => 'TrapGuard disabled for this domain' };
+            next;
+        }
+        if ($allow_optout_file) {
+            my $m_doc  = File::Spec->catfile($docroot, '.trapguard-disable');
+            my $m_home = ($v_user ne '' && $v_user ne 'standalone')
+                ? File::Spec->catfile(($paths->{home_prefix} || '/home'), $v_user, '.trapguard-disable')
+                : '';
+            if ((-f $m_doc && !-l $m_doc) || ($m_home ne '' && -f $m_home && !-l $m_home)) {
+                push @skipped, { domain => $v->{domain}, reason => 'Opted out via .trapguard-disable marker file' };
+                next;
+            }
+        }
 
         # Security: refuse symlinked docroots (prevents shared-hosting symlink escape)
         my @dst = lstat($docroot);
@@ -657,6 +683,50 @@ sub remove {
     eval { save_manifest($paths->{manifest_file}, $manifest); };
     return ($removed, \@skipped, "Manifest write failed: $@") if $@;
     return ($removed, \@skipped, undef);
+}
+
+# Remove any previously deployed decoy files belonging to newly disabled domains or cPanel users
+sub remove_for_disabled {
+    my (%opts) = @_;
+    my $paths    = $opts{paths}  || default_paths();
+    my $config   = $opts{config} || TrapGuard::Config::load_config();
+    my $manifest = load_manifest($paths->{manifest_file});
+    my $sites    = $manifest->{sites} || {};
+    return 0 unless %{$sites};
+
+    my %dis_users = map { lc($_) => 1 } @{$config->{disabled_users} || []};
+    my @dis_doms  = @{$config->{disabled_domains} || []};
+    my $removed   = 0;
+    my @removed_files;
+
+    for my $docroot (keys %{$sites}) {
+        my $info = $sites->{$docroot} || {};
+        my $u    = lc($info->{user}   // '');
+        my $dom  = lc($info->{domain} // '');
+        my $is_dis = ($u ne '' && $dis_users{$u})
+            || (grep { TrapGuard::Config::domain_matches_pattern($dom, $_) } @dis_doms);
+        next unless $is_dis;
+
+        my @files = ref($info->{files}) eq 'ARRAY'
+            ? @{$info->{files}}
+            : (defined $info->{file} ? ($info->{file}) : ());
+        for my $file (@files) {
+            next unless defined $file && $file ne '' && -f $file && !-l $file;
+            my $content = TrapGuard::Config::read_text_file($file);
+            if ($content =~ /Staff Login|Administrator Login|Administration Login/ && $content =~ /noindex, nofollow/) {
+                if (unlink $file) {
+                    push @removed_files, $file;
+                }
+            }
+        }
+        delete $sites->{$docroot};
+        $removed++;
+    }
+    if (@removed_files && !$opts{skip_imunify_ignore}) {
+        eval { TrapGuard::Compat::imunify_ignore_remove(@removed_files); };
+    }
+    eval { save_manifest($paths->{manifest_file}, $manifest); } if $removed;
+    return $removed;
 }
 
 sub status {

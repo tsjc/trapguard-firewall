@@ -116,6 +116,9 @@ sub defaults {
         disabled_categories          => [],
         enabled_categories           => [],
         shadow_categories            => [],
+        disabled_domains             => [],
+        disabled_users               => [],
+        allow_user_optout_file       => JSON::PP::false,
         category_ttl                 => {},
         domain_categories            => {},
         ignore_paths                 => [],
@@ -227,9 +230,25 @@ sub validate_config {
         push @errors, 'csf_bin must be a valid absolute path';
     }
 
-    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories shadow_categories allow_hostnames ignore_paths ignore_user_agents)) {
+    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories shadow_categories disabled_domains disabled_users allow_hostnames ignore_paths ignore_user_agents)) {
         if (defined $cfg->{$arr_key} && ref($cfg->{$arr_key}) ne 'ARRAY') {
             push @errors, "$arr_key must be an array";
+        }
+    }
+    if (ref($cfg->{disabled_domains}) eq 'ARRAY') {
+        for my $d (@{$cfg->{disabled_domains}}) {
+            if (!defined normalize_domain_pattern($d)) {
+                push @errors, "Invalid domain pattern in disabled_domains: " . (defined $d ? $d : 'undef');
+                last;
+            }
+        }
+    }
+    if (ref($cfg->{disabled_users}) eq 'ARRAY') {
+        for my $u (@{$cfg->{disabled_users}}) {
+            if (!defined normalize_username($u)) {
+                push @errors, "Invalid username in disabled_users: " . (defined $u ? $u : 'undef');
+                last;
+            }
         }
     }
 
@@ -454,6 +473,133 @@ sub append_line_locked {
     close $fh;
     chmod($mode, $path);
     return 1;
+}
+
+sub normalize_domain_pattern {
+    my ($raw) = @_;
+    return undef unless defined $raw && !ref($raw);
+    my $d = lc($raw);
+    $d =~ s/\A\s+|\s+\z//g;
+    $d =~ s/\Ahttps?:\/\///;
+    $d =~ s/[\/?#].*\z//;
+    $d =~ s/:\d+\z//;
+    $d =~ s/\.\z//;
+    return undef if $d eq '' || length($d) > 253;
+    return $d if $d =~ /\A(?:\*\.)?[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+\z/;
+    return undef;
+}
+
+sub normalize_username {
+    my ($raw) = @_;
+    return undef unless defined $raw && !ref($raw);
+    my $u = lc($raw);
+    $u =~ s/\A\s+|\s+\z//g;
+    return $u if $u =~ /\A[a-z_][a-z0-9._\-]{0,63}\z/;
+    return undef;
+}
+
+sub domain_matches_pattern {
+    my ($domain, $pattern) = @_;
+    return 0 unless defined $domain && defined $pattern && $domain ne '' && $pattern ne '';
+    my $d = lc($domain);
+    $d =~ s/:\d+\z//;
+    $d =~ s/\.\z//;
+    my $p = lc($pattern);
+    $p =~ s/\.\z//;
+
+    if ($p =~ /\A\*\.(.+)\z/) {
+        my $base = $1;
+        return ($d eq $base || substr($d, -length(".$base")) eq ".$base") ? 1 : 0;
+    }
+    return 1 if $d eq $p;
+    # Treat www.example.com and example.com symmetrically when disabling a domain
+    my $d_bare = $d; $d_bare =~ s/\Awww\.//;
+    my $p_bare = $p; $p_bare =~ s/\Awww\.//;
+    return ($d_bare ne '' && $d_bare eq $p_bare) ? 1 : 0;
+}
+
+# Discovers cPanel & DirectAdmin accounts and their owned domains.
+# Hermetic env overrides: TRAPGUARD_USERDOMAINS_FILE, TRAPGUARD_USERDATA_DIR, TRAPGUARD_DA_USERS_DIR
+sub discover_panel_user_domains {
+    my (%opts) = @_;
+    my %by_user;
+    my %by_domain;
+
+    # 1. cPanel /etc/userdomains (authoritative map of primary, addon, parked & subdomains -> cPanel user)
+    my $udoms_file = defined $opts{userdomains_file}
+        ? $opts{userdomains_file}
+        : (defined $ENV{TRAPGUARD_USERDOMAINS_FILE} ? $ENV{TRAPGUARD_USERDOMAINS_FILE} : '/etc/userdomains');
+    if (defined $udoms_file && $udoms_file ne '' && -f $udoms_file && open(my $ufh, '<', $udoms_file)) {
+        while (my $line = <$ufh>) {
+            $line =~ s/\r?\n\z//;
+            next if $line eq '' || substr($line, 0, 1) eq '#' || substr($line, 0, 1) eq '*';
+            if ($line =~ /\A([^:\s]+):\s*([A-Za-z0-9._\-]+)\s*\z/) {
+                my ($dom, $usr) = (lc($1), lc($2));
+                next if $usr eq 'nobody' || $usr eq 'root';
+                $by_domain{$dom} ||= $usr;
+                $by_user{$usr}{$dom} = 1;
+            }
+        }
+        close $ufh;
+    }
+
+    # 2. cPanel /var/cpanel/userdata/<user>/*
+    my $ud_dir = defined $opts{userdata_dir}
+        ? $opts{userdata_dir}
+        : (defined $ENV{TRAPGUARD_USERDATA_DIR} ? $ENV{TRAPGUARD_USERDATA_DIR} : '/var/cpanel/userdata');
+    if (defined $ud_dir && $ud_dir ne '' && -d $ud_dir && opendir(my $dh, $ud_dir)) {
+        for my $usr (sort grep { !/^\./ && $_ ne 'nobody' && -d File::Spec->catdir($ud_dir, $_) } readdir($dh)) {
+            my $u = lc($usr);
+            $by_user{$u} ||= {};
+            my $pdir = File::Spec->catdir($ud_dir, $usr);
+            if (opendir my $udh, $pdir) {
+                for my $ent (readdir($udh)) {
+                    next if $ent =~ /\A\./ || $ent eq 'main' || $ent =~ /\.cache\z/ || $ent =~ /_SSL\z/;
+                    my $f = File::Spec->catfile($pdir, $ent);
+                    next unless -f $f;
+                    my $dom = lc($ent);
+                    if ($dom =~ /\./) {
+                        $by_domain{$dom} ||= $u;
+                        $by_user{$u}{$dom} = 1;
+                    }
+                }
+                closedir $udh;
+            }
+        }
+        closedir $dh;
+    }
+
+    # 3. DirectAdmin /usr/local/directadmin/data/users/<user>/domains.list
+    my $da_dir = defined $opts{da_users_dir}
+        ? $opts{da_users_dir}
+        : (defined $ENV{TRAPGUARD_DA_USERS_DIR} ? $ENV{TRAPGUARD_DA_USERS_DIR} : '/usr/local/directadmin/data/users');
+    if (defined $da_dir && $da_dir ne '' && -d $da_dir && opendir(my $ddh, $da_dir)) {
+        for my $usr (sort grep { !/^\./ && -d File::Spec->catdir($da_dir, $_) } readdir($ddh)) {
+            my $u = lc($usr);
+            my $dlist = File::Spec->catfile($da_dir, $usr, 'domains.list');
+            next unless -f $dlist;
+            $by_user{$u} ||= {};
+            if (open my $lfh, '<', $dlist) {
+                while (my $dom = <$lfh>) {
+                    $dom =~ s/\A\s+|\s+\z//g;
+                    next if $dom eq '' || $dom =~ m{[/\\]};
+                    $dom = lc($dom);
+                    $by_domain{$dom} ||= $u;
+                    $by_user{$u}{$dom} = 1;
+                }
+                close $lfh;
+            }
+        }
+        closedir $ddh;
+    }
+
+    my %users_out = map { $_ => [ sort keys %{$by_user{$_}} ] } keys %by_user;
+    return {
+        by_user   => \%users_out,
+        by_domain => \%by_domain,
+        users     => [ sort keys %users_out ],
+        domains   => [ sort keys %by_domain ],
+    };
 }
 
 sub to_bool {

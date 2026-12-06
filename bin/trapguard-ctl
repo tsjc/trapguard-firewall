@@ -1942,10 +1942,106 @@ if ($cmd eq 'health') {
     exit 0;
 }
 
+if ($cmd eq 'disable-domain' || $cmd eq 'enable-domain') {
+    die "Usage: trapguard-ctl $cmd <domain> [domain2 ...]\n" unless @ARGV;
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my %set = map { lc($_) => 1 } @{$cfg->{disabled_domains} || []};
+    my @changed;
+    for my $raw (@ARGV) {
+        my $dom = TrapGuard::Config::normalize_domain_pattern($raw);
+        die "Invalid domain or wildcard pattern: $raw\n" unless defined $dom;
+        if ($cmd eq 'disable-domain') { $set{$dom} = 1; } else { delete $set{$dom}; }
+        push @changed, $dom;
+    }
+    $cfg->{disabled_domains} = [ sort keys %set ];
+    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+    my $hp_rm = 0;
+    if ($cmd eq 'disable-domain') {
+        require TrapGuard::Honeypot;
+        $hp_rm = eval { TrapGuard::Honeypot::remove_for_disabled(config => $cfg, paths => TrapGuard::Honeypot::default_paths()) } || 0;
+    }
+    my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+    printf "%s TrapGuard for domain(s): %s.%s %s\n",
+        ($cmd eq 'disable-domain' ? 'Disabled' : 'Re-enabled'),
+        join(', ', @changed),
+        ($hp_rm ? " Removed $hp_rm decoy file(s)." : ''),
+        $rmsg;
+    exit 0;
+}
+
+if ($cmd eq 'disable-user' || $cmd eq 'enable-user') {
+    die "Usage: trapguard-ctl $cmd <cpanel_user> [user2 ...]\n" unless @ARGV;
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my %set = map { lc($_) => 1 } @{$cfg->{disabled_users} || []};
+    my @changed;
+    for my $raw (@ARGV) {
+        my $usr = TrapGuard::Config::normalize_username($raw);
+        die "Invalid account username: $raw\n" unless defined $usr;
+        if ($cmd eq 'disable-user') { $set{$usr} = 1; } else { delete $set{$usr}; }
+        push @changed, $usr;
+    }
+    $cfg->{disabled_users} = [ sort keys %set ];
+    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+    my $hp_rm = 0;
+    if ($cmd eq 'disable-user') {
+        require TrapGuard::Honeypot;
+        $hp_rm = eval { TrapGuard::Honeypot::remove_for_disabled(config => $cfg, paths => TrapGuard::Honeypot::default_paths()) } || 0;
+    }
+    my $pa = TrapGuard::Config::discover_panel_user_domains();
+    my @resolved = map { @{$pa->{by_user}{$_} || []} } @changed;
+    my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+    printf "%s TrapGuard for cPanel/panel user(s): %s%s.%s %s\n",
+        ($cmd eq 'disable-user' ? 'Disabled' : 'Re-enabled'),
+        join(', ', @changed),
+        (@resolved ? (' (covers ' . scalar(@resolved) . ' domain(s): ' . join(', ', @resolved) . ')') : ''),
+        ($hp_rm ? " Removed $hp_rm decoy file(s)." : ''),
+        $rmsg;
+    exit 0;
+}
+
+if ($cmd eq 'disabled') {
+    my $as_json = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $pa  = TrapGuard::Config::discover_panel_user_domains();
+    my @users = sort @{$cfg->{disabled_users}   || []};
+    my @doms  = sort @{$cfg->{disabled_domains} || []};
+    my %resolved;
+    for my $u (@users) {
+        $resolved{$u} = $pa->{by_user}{lc($u)} || [];
+    }
+    my $out = {
+        disabled_users         => \@users,
+        disabled_domains       => \@doms,
+        resolved_user_domains  => \%resolved,
+        allow_user_optout_file => TrapGuard::Config::to_bool($cfg->{allow_user_optout_file}) ? JSON::PP::true : JSON::PP::false,
+    };
+    if ($as_json) {
+        print JSON::PP->new->utf8->canonical->pretty->encode($out);
+        exit 0;
+    }
+    print "TrapGuard Disabled Domains & cPanel Users (Opt-Out):\n";
+    print "  User self-service (.trapguard-disable): " . (TrapGuard::Config::to_bool($cfg->{allow_user_optout_file}) ? 'ENABLED' : 'disabled') . "\n";
+    print "  Disabled Users (" . scalar(@users) . "):\n";
+    if (@users) {
+        for my $u (@users) {
+            my $ud = $resolved{$u} || [];
+            printf "    - %-20s (%d domain(s)%s)\n", $u, scalar(@{$ud}), (@{$ud} ? ': ' . join(', ', @{$ud}) : '');
+        }
+    } else { print "    (none)\n"; }
+    print "  Disabled Domains (" . scalar(@doms) . "):\n";
+    if (@doms) { print "    - $_\n" for @doms; } else { print "    (none)\n"; }
+    exit 0;
+}
+
 if ($cmd eq 'exclude-domain') {
-    my $dom = lc(shift @ARGV || '');
-    $dom =~ s/[^a-z0-9.\-_]//g;
-    die "Usage: trapguard-ctl exclude-domain <example.com>\n" unless $dom ne '';
+    my $dom = TrapGuard::Config::normalize_domain_pattern(shift @ARGV || '');
+    die "Usage: trapguard-ctl exclude-domain <example.com>\n" unless defined $dom;
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my %set = map { lc($_) => 1 } @{$cfg->{disabled_domains} || []};
+    $set{$dom} = 1;
+    $cfg->{disabled_domains} = [ sort keys %set ];
+    TrapGuard::Config::save_config($cfg, $paths->{config_file});
     my $ex = TrapGuard::Config::read_text_file($paths->{exclusions_file});
     $ex .= "\n" if $ex ne '' && substr($ex, -1) ne "\n";
     my $entry = "domain:$dom:*";
@@ -1953,7 +2049,7 @@ if ($cmd eq 'exclude-domain') {
         TrapGuard::Config::write_file_atomic($paths->{exclusions_file}, $ex . "$entry\n", 0640);
     }
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
-    print "Excluded domain $dom ($entry). $rmsg\n";
+    print "Disabled & excluded domain $dom ($entry). $rmsg\n";
     exit 0;
 }
 
@@ -2005,6 +2101,9 @@ Everyday Control:
   trapguard-ctl panic-unban --yes                   Emergency unban all TrapGuard-blocked IPs
   trapguard-ctl allow <ip|cidr> [--ttl 4h] [--domain host] [comment]  Whitelist an IP/CIDR & reload
   trapguard-ctl import-allow <csf|fail2ban|file>    Import existing allowlists from CSF/fail2ban/file
+  trapguard-ctl disable-domain|enable-domain <dom>  Disable or re-enable TrapGuard for a domain (*.wildcard ok)
+  trapguard-ctl disable-user|enable-user <user>     Disable or re-enable TrapGuard for a cPanel/DA account
+  trapguard-ctl disabled [--json]                   List all disabled domains & cPanel/DA users
   trapguard-ctl exclude-site|exclude-domain <host>  Exclude an entire staging/dev domain & reload
   trapguard-ctl pause <15m|1h|2h|off>               Temporarily pause blocking (auto-resumes!)
   trapguard-ctl mode <active|dry-run>               Switch between active blocking and log-only

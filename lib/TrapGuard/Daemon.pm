@@ -43,8 +43,12 @@ sub new {
         matched_lines   => 0,
         blocked_count   => 0,
         protected_skips => 0,
+        disabled_skips  => 0,
         rate_limited    => 0,
         cooldown_skips  => 0,
+        _disabled_domains => [],
+        _disabled_users   => {},
+        _domain_to_user   => {},
         subnet_bursts   => 0,
         login_brutes    => 0,
         auth_sprays     => 0,
@@ -284,6 +288,9 @@ sub load_all {
         $self->{_custom_log_re} = $re if defined $re;
     }
 
+    # Build per-domain & per-cPanel/DirectAdmin-user opt-out index (bypasses ALL detection layers!)
+    $self->_load_disabled_sites($cfg);
+
     $self->{ip_guard} = TrapGuard::IP->new(
         ignore_private_ips      => TrapGuard::Config::to_bool($cfg->{ignore_private_ips}),
         respect_csf_lists       => TrapGuard::Config::to_bool($cfg->{respect_csf_lists}),
@@ -409,6 +416,13 @@ sub process_line {
 
     my $entry = TrapGuard::LogParser::parse_line($line, $source_path, $self->{_custom_log_re});
     return undef unless $entry;
+
+    # Per-Domain & Per-cPanel-User Opt-Out: completely bypass TrapGuard (static rules,
+    # honeypot, method anomaly, fake-crawler & all behavioral detectors) for disabled sites/accounts!
+    if (my $dis_reason = $self->is_site_disabled($entry, $source_path)) {
+        $self->{disabled_skips}++;
+        return { ok => 1, status => 'disabled_site', domain => ($entry->{domain} // ''), reason => $dis_reason };
+    }
 
     # Track per-minute IP share for Reverse-Proxy Collapse Guard
     if (TrapGuard::Config::to_bool($self->{config}{proxy_collapse_guard})) {
@@ -1241,6 +1255,9 @@ sub write_status {
         matched_lines          => $self->{matched_lines},
         blocked_count          => $self->{blocked_count},
         protected_skips        => $self->{protected_skips},
+        disabled_skips         => $self->{disabled_skips} || 0,
+        disabled_domains_count => scalar(@{$cfg->{disabled_domains} || []}),
+        disabled_users_count   => scalar(@{$cfg->{disabled_users}   || []}),
         cooldown_skips         => $self->{cooldown_skips} || 0,
         subnet_bursts          => $self->{subnet_bursts}  || 0,
         login_brutes           => $self->{login_brutes}   || 0,
@@ -1656,6 +1673,98 @@ sub _check_ip_file_changes {
     $self->{ip_guard}->reload();
     $self->log_msg('info', 'Detected change in allowlist/CSF/Cloudflare IP files; reloaded IP protections automatically');
     return 1;
+}
+
+sub _load_disabled_sites {
+    my ($self, $cfg) = @_;
+    my %users = map { lc($_) => 1 } grep { defined && length } @{$cfg->{disabled_users} || []};
+    my @doms  = map { lc($_) } grep { defined && length } @{$cfg->{disabled_domains} || []};
+    my %seen_d = map { $_ => 1 } @doms;
+
+    # Also treat "domain:<host>:*" wildcard lines in exclusions.conf as full domain opt-outs
+    if (defined $self->{paths}{exclusions_file} && -f $self->{paths}{exclusions_file}) {
+        my $etxt = TrapGuard::Config::read_text_file($self->{paths}{exclusions_file});
+        for my $ln (split /\r?\n/, $etxt) {
+            $ln =~ s/#.*\z//;
+            $ln =~ s/\A\s+|\s+\z//g;
+            if ($ln =~ /\Adomain:([^:\s]+):\*\z/i) {
+                my $d = lc($1);
+                push @doms, $d unless $seen_d{$d}++;
+            }
+        }
+    }
+
+    my $panel = TrapGuard::Config::discover_panel_user_domains();
+    my $by_dom = $panel->{by_domain} || {};
+    my $by_usr = $panel->{by_user}   || {};
+
+    # Optional cPanel/DirectAdmin user self-service marker file (.trapguard-disable in /home/<user>/)
+    if (TrapGuard::Config::to_bool($cfg->{allow_user_optout_file})) {
+        my $home_prefix = $ENV{TRAPGUARD_HOME_PREFIX} || '/home';
+        for my $u (keys %{$by_usr}) {
+            my $mf = File::Spec->catfile($home_prefix, $u, '.trapguard-disable');
+            if (-f $mf && !-l $mf) {
+                $users{$u} = 1;
+            }
+        }
+        my $vhosts = TrapGuard::Honeypot::discover_vhosts(TrapGuard::Honeypot::default_paths(), web_roots => ($cfg->{web_roots} || []));
+        for my $v (@{$vhosts}) {
+            next unless defined $v->{docroot} && defined $v->{domain};
+            my $df = File::Spec->catfile($v->{docroot}, '.trapguard-disable');
+            if (-f $df && !-l $df) {
+                my $d = lc($v->{domain});
+                push @doms, $d unless $seen_d{$d}++;
+            }
+        }
+    }
+
+    # Expand disabled cPanel/DirectAdmin users -> every domain owned by those users
+    for my $u (keys %users) {
+        for my $d (@{$by_usr->{$u} || []}) {
+            push @doms, $d unless $seen_d{$d}++;
+        }
+    }
+
+    $self->{_disabled_domains} = \@doms;
+    $self->{_disabled_users}   = \%users;
+    $self->{_domain_to_user}   = $by_dom;
+    return 1;
+}
+
+sub is_site_disabled {
+    my ($self, $entry, $source_path) = @_;
+    my $dis_users = $self->{_disabled_users}   || {};
+    my $dis_doms  = $self->{_disabled_domains} || [];
+    return undef unless %{$dis_users} || @{$dis_doms};
+
+    my $dom = lc($entry->{domain} // '');
+    $dom =~ s/:\d+\z//;
+
+    # 1. Check cPanel/DirectAdmin user extracted directly from log path (e.g. domlogs/<user>/site.com)
+    if (%{$dis_users} && defined $source_path && $source_path ne '') {
+        my $u = lc(TrapGuard::Privacy::extract_username_from_log_path($source_path) // '');
+        return "disabled_user:$u" if $u ne '' && $dis_users->{$u};
+    }
+
+    # 2. Check domain owner from cPanel /etc/userdomains or DirectAdmin domains.list
+    if (%{$dis_users} && $dom ne '' && $dom ne 'unknown' && $dom ne 'server-default') {
+        my $owner = $self->{_domain_to_user}{$dom};
+        if (!defined $owner && $dom =~ /\Awww\.(.+)\z/) {
+            $owner = $self->{_domain_to_user}{$1};
+        }
+        return "disabled_user:$owner" if defined $owner && $dis_users->{$owner};
+    }
+
+    # 3. Check explicit disabled_domains (exact, www.-insensitive, or *.wildcard)
+    if (@{$dis_doms} && $dom ne '' && $dom ne 'unknown' && $dom ne 'server-default') {
+        for my $pat (@{$dis_doms}) {
+            if (TrapGuard::Config::domain_matches_pattern($dom, $pat)) {
+                return "disabled_domain:$pat";
+            }
+        }
+    }
+
+    return undef;
 }
 
 sub _run_hooks {

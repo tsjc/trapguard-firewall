@@ -5,7 +5,7 @@ _trapguard_ctl_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    cmds="status detect doctor validate test-url test-line blocks unban unban-cidr ban-stdin allow mode sync-cloudflare cloudflare-realip discover-logs register rotate-token sync-crawlers sync-rules checkin test-master audit-rules profile-rules benchmark categories rules replay top sync-blocklist report export-blocks lookup check-ip privacy-test why-allowed history investigate explain-config diff-config inspect-log backup restore fw-dump fw-restore fw-reconcile import-allow health metrics bundle preset pause panic-unban exclude-site exclude-domain undo test-self watch upgrade reload help"
+    cmds="status detect doctor validate test-url test-line blocks unban unban-cidr ban-stdin allow mode sync-cloudflare cloudflare-realip discover-logs register rotate-token sync-crawlers sync-rules checkin test-master audit-rules profile-rules benchmark categories rules replay top sync-blocklist report export-blocks lookup check-ip privacy-test why-allowed history investigate explain-config diff-config inspect-log backup restore fw-dump fw-restore fw-reconcile import-allow health metrics bundle preset pause panic-unban disable-domain enable-domain disable-user enable-user disabled exclude-site exclude-domain undo test-self watch upgrade reload help"
     presets="safe standard strict wordpress anti-ai"
 
     if [[ ${COMP_CWORD} -eq 1 ]]; then
