@@ -1258,6 +1258,7 @@ sub write_status {
         disabled_skips         => $self->{disabled_skips} || 0,
         disabled_domains_count => scalar(@{$cfg->{disabled_domains} || []}),
         disabled_users_count   => scalar(@{$cfg->{disabled_users}   || []}),
+        disabled_resellers_count => scalar(@{$cfg->{disabled_resellers} || []}),
         cooldown_skips         => $self->{cooldown_skips} || 0,
         subnet_bursts          => $self->{subnet_bursts}  || 0,
         login_brutes           => $self->{login_brutes}   || 0,
@@ -1695,8 +1696,17 @@ sub _load_disabled_sites {
     }
 
     my $panel = TrapGuard::Config::discover_panel_user_domains();
-    my $by_dom = $panel->{by_domain} || {};
-    my $by_usr = $panel->{by_user}   || {};
+    my $by_dom = $panel->{by_domain}   || {};
+    my $by_usr = $panel->{by_user}     || {};
+    my $by_res = $panel->{by_reseller} || {};
+
+    # Expand disabled cPanel/WHM resellers -> every cPanel account owned by that reseller
+    for my $res (map { lc($_) } grep { defined && length } @{$cfg->{disabled_resellers} || []}) {
+        $users{$res} = 1;
+        for my $acct (@{$by_res->{$res} || []}) {
+            $users{lc($acct)} = 1;
+        }
+    }
 
     # Optional cPanel/DirectAdmin user self-service marker file (.trapguard-disable in /home/<user>/)
     if (TrapGuard::Config::to_bool($cfg->{allow_user_optout_file})) {

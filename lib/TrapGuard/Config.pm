@@ -118,6 +118,7 @@ sub defaults {
         shadow_categories            => [],
         disabled_domains             => [],
         disabled_users               => [],
+        disabled_resellers           => [],
         allow_user_optout_file       => JSON::PP::false,
         category_ttl                 => {},
         domain_categories            => {},
@@ -230,7 +231,7 @@ sub validate_config {
         push @errors, 'csf_bin must be a valid absolute path';
     }
 
-    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories shadow_categories disabled_domains disabled_users allow_hostnames ignore_paths ignore_user_agents)) {
+    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories shadow_categories disabled_domains disabled_users disabled_resellers allow_hostnames ignore_paths ignore_user_agents)) {
         if (defined $cfg->{$arr_key} && ref($cfg->{$arr_key}) ne 'ARRAY') {
             push @errors, "$arr_key must be an array";
         }
@@ -243,11 +244,13 @@ sub validate_config {
             }
         }
     }
-    if (ref($cfg->{disabled_users}) eq 'ARRAY') {
-        for my $u (@{$cfg->{disabled_users}}) {
-            if (!defined normalize_username($u)) {
-                push @errors, "Invalid username in disabled_users: " . (defined $u ? $u : 'undef');
-                last;
+    for my $ukey (qw(disabled_users disabled_resellers)) {
+        if (ref($cfg->{$ukey}) eq 'ARRAY') {
+            for my $u (@{$cfg->{$ukey}}) {
+                if (!defined normalize_username($u)) {
+                    push @errors, "Invalid username in $ukey: " . (defined $u ? $u : 'undef');
+                    last;
+                }
             }
         }
     }
@@ -593,12 +596,43 @@ sub discover_panel_user_domains {
         closedir $ddh;
     }
 
-    my %users_out = map { $_ => [ sort keys %{$by_user{$_}} ] } keys %by_user;
+    # 4. cPanel /etc/trueuserowners (maps every cPanel account -> WHM Reseller owner!)
+    #    Format: "accountuser: resellername" (also includes reseller's own account)
+    my %by_reseller;
+    my %user_owner;
+    my $owners_file = defined $opts{userowners_file}
+        ? $opts{userowners_file}
+        : (defined $ENV{TRAPGUARD_USEROWNERS_FILE} ? $ENV{TRAPGUARD_USEROWNERS_FILE} : '/etc/trueuserowners');
+    if (defined $owners_file && $owners_file ne '' && -f $owners_file && open(my $ofh, '<', $owners_file)) {
+        while (my $line = <$ofh>) {
+            $line =~ s/\r?\n\z//;
+            next if $line eq '' || substr($line, 0, 1) eq '#';
+            if ($line =~ /\A([A-Za-z0-9._\-]+):\s*([A-Za-z0-9._\-]+)\s*\z/) {
+                my ($acct, $owner) = (lc($1), lc($2));
+                next if $acct eq 'nobody';
+                $user_owner{$acct} = $owner;
+                $by_reseller{$owner}{$acct} = 1;
+                # Also treat a reseller's own account as owned by itself if it exists in by_user
+                $by_reseller{$acct}{$acct} = 1 if exists $by_reseller{$acct};
+            }
+        }
+        close $ofh;
+    }
+    # Ensure every reseller also includes its own account username
+    for my $res (keys %by_reseller) {
+        $by_reseller{$res}{$res} = 1 if exists $by_user{$res} || exists $user_owner{$res};
+    }
+
+    my %users_out     = map { $_ => [ sort keys %{$by_user{$_}} ] } keys %by_user;
+    my %resellers_out = map { $_ => [ sort keys %{$by_reseller{$_}} ] } keys %by_reseller;
     return {
-        by_user   => \%users_out,
-        by_domain => \%by_domain,
-        users     => [ sort keys %users_out ],
-        domains   => [ sort keys %by_domain ],
+        by_user     => \%users_out,
+        by_domain   => \%by_domain,
+        by_reseller => \%resellers_out,
+        user_owner  => \%user_owner,
+        users       => [ sort keys %users_out ],
+        domains     => [ sort keys %by_domain ],
+        resellers   => [ sort grep { $_ ne 'root' } keys %resellers_out ],
     };
 }
 

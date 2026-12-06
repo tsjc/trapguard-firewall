@@ -23,23 +23,39 @@ my $da_dir    = File::Spec->catdir($tmp, 'da_users');
 my $home_dir  = File::Spec->catdir($tmp, 'home');
 my $bin_dir   = File::Spec->catdir($tmp, 'bin');
 my $udoms_f   = File::Spec->catfile($tmp, 'userdomains');
+my $uowners_f = File::Spec->catfile($tmp, 'trueuserowners');
 make_path($cfg_dir, $data_dir, $log_dir, $ud_dir, $da_dir, $home_dir, $bin_dir);
 
-# Simulated cPanel accounts & docroots
+# Simulated cPanel accounts & docroots (including reseller opticflux!)
 my $doc_c1_a = File::Spec->catdir($home_dir, 'clientacct', 'public_html');
 my $doc_c1_b = File::Spec->catdir($home_dir, 'clientacct', 'addon.example.org');
 my $doc_c2   = File::Spec->catdir($home_dir, 'otheracct',  'public_html');
 my $doc_self = File::Spec->catdir($home_dir, 'selfacct',   'public_html');
-make_path($doc_c1_a, $doc_c1_b, $doc_c2, $doc_self);
-make_path(File::Spec->catdir($ud_dir, 'clientacct'), File::Spec->catdir($ud_dir, 'otheracct'), File::Spec->catdir($ud_dir, 'selfacct'));
+my $doc_res1 = File::Spec->catdir($home_dir, 'ofclient1',  'public_html');
+make_path($doc_c1_a, $doc_c1_b, $doc_c2, $doc_self, $doc_res1);
+make_path(File::Spec->catdir($ud_dir, 'clientacct'), File::Spec->catdir($ud_dir, 'otheracct'), File::Spec->catdir($ud_dir, 'selfacct'), File::Spec->catdir($ud_dir, 'ofclient1'));
 
 TrapGuard::Config::write_file_atomic($udoms_f, join("\n",
     "client-main.com: clientacct",
     "addon.example.org: clientacct",
     "protected-site.com: otheracct",
     "self-service.com: selfacct",
+    "of-customer.com: ofclient1",
     "*: nobody",
 ) . "\n", 0644);
+
+TrapGuard::Config::write_file_atomic($uowners_f, join("\n",
+    "clientacct: root",
+    "otheracct: root",
+    "selfacct: root",
+    "opticflux: opticflux",
+    "ofclient1: opticflux",
+) . "\n", 0644);
+
+TrapGuard::Config::write_file_atomic(
+    File::Spec->catfile($ud_dir, 'ofclient1', 'of-customer.com'),
+    "domain: of-customer.com\ndocumentroot: $doc_res1\n", 0644,
+);
 
 TrapGuard::Config::write_file_atomic(
     File::Spec->catfile($ud_dir, 'clientacct', 'client-main.com'),
@@ -67,6 +83,7 @@ local $ENV{TRAPGUARD_DATA_DIR}         = $data_dir;
 local $ENV{TRAPGUARD_LOG_DIR}          = $log_dir;
 local $ENV{TRAPGUARD_PID_FILE}         = File::Spec->catfile($tmp, 'tg.pid');
 local $ENV{TRAPGUARD_USERDOMAINS_FILE} = $udoms_f;
+local $ENV{TRAPGUARD_USEROWNERS_FILE}  = $uowners_f;
 local $ENV{TRAPGUARD_USERDATA_DIR}     = $ud_dir;
 local $ENV{TRAPGUARD_DA_USERS_DIR}     = $da_dir;
 local $ENV{TRAPGUARD_HOME_PREFIX}      = $home_dir;
@@ -92,6 +109,7 @@ $cfg->{watch_files}       = [];
 $cfg->{honeypot_marker}   = 'tgdecoytest999';
 $cfg->{disabled_domains}  = ['optout-only.com', '*.staging.agency.com'];
 $cfg->{disabled_users}    = ['clientacct', 'dauser'];
+$cfg->{disabled_resellers} = ['opticflux'];
 TrapGuard::Config::save_config($cfg, $paths->{config_file});
 TrapGuard::Config::write_file_atomic($paths->{rules_file}, "/.env\n", 0640);
 TrapGuard::Config::write_file_atomic($paths->{allowlist_file}, "", 0640);
@@ -123,6 +141,11 @@ is($r7->{status}, 'disabled_site', 'disabled cPanel user also matched directly f
 # Disabled DirectAdmin user bypasses owned domain
 my $r8 = $d->process_line('45.9.20.17 - - [06/Dec/2026:12:00:00 +0000] "GET /.env HTTP/1.1" 404 100 "-" "Mozilla/5.0"', '/var/log/httpd/domains/da-site.net.log', $now);
 is($r8->{status}, 'disabled_site', 'disabled DirectAdmin user bypasses da-site.net');
+
+# Disabled WHM reseller (opticflux) bypasses ALL reseller-owned cPanel accounts & domains!
+my $r_res = $d->process_line('45.9.20.41 - - [06/Dec/2026:12:00:00 +0000] "GET /.env HTTP/1.1" 404 100 "-" "Mozilla/5.0"', '/etc/apache2/logs/domlogs/of-customer.com', $now);
+is($r_res->{status}, 'disabled_site', 'disabled WHM reseller opticflux bypasses customer account domain of-customer.com');
+ok(!-f File::Spec->catfile($doc_res1, 'login.php'), 'decoy not planted in disabled reseller customer docroot');
 
 # Other cPanel user remains fully protected!
 my $r9 = $d->process_line('45.9.20.18 - - [06/Dec/2026:12:00:00 +0000] "GET /.env HTTP/1.1" 404 100 "-" "Mozilla/5.0"', '/etc/apache2/logs/domlogs/protected-site.com', $now);
@@ -194,7 +217,7 @@ my $st_dis = TrapGuard::UI::handle_request(
 );
 my $html_dis = TrapGuard::UI::render_body($st_dis);
 like($html_dis, qr/TrapGuard disabled for account &#39;otheracct&#39;/, 'Admin UI disable_user POST action succeeds with CSRF');
-like($html_dis, qr/Disable TrapGuard for Specific Domains or cPanel Users/, 'Admin UI renders Disabled Domains & cPanel Users card');
+like($html_dis, qr/Disable TrapGuard for Specific Domains, cPanel Users or Resellers/, 'Admin UI renders Disabled Domains, cPanel Users & Resellers card');
 
 my $st_en = TrapGuard::UI::handle_request(
     paths       => $paths,

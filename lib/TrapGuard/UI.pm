@@ -654,6 +654,33 @@ sub handle_request {
                     };
                 }
             }
+            elsif ($action eq 'disable_reseller' || $action eq 'enable_reseller') {
+                $tab = 'allowlist';
+                my $raw = _trim($params->{reseller} // '');
+                my $res = TrapGuard::Config::normalize_username($raw);
+                if (!defined $res) {
+                    push @alerts, { type => 'danger', text => "Invalid WHM reseller username: '$raw'." };
+                }
+                else {
+                    my %set = map { lc($_) => 1 } @{$cfg->{disabled_resellers} || []};
+                    if ($action eq 'disable_reseller') { $set{$res} = 1; } else { delete $set{$res}; }
+                    $cfg->{disabled_resellers} = [ sort keys %set ];
+                    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+                    my $hp_rm = ($action eq 'disable_reseller')
+                        ? eval { TrapGuard::Honeypot::remove_for_disabled(config => $cfg, paths => TrapGuard::Honeypot::default_paths()) } || 0
+                        : 0;
+                    my $pa_now = TrapGuard::Config::discover_panel_user_domains();
+                    my $accts  = scalar(@{$pa_now->{by_reseller}{$res} || []});
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    my $extra = $hp_rm ? " Removed $hp_rm decoy file(s)." : '';
+                    push @alerts, {
+                        type => 'success',
+                        text => ($action eq 'disable_reseller'
+                            ? "TrapGuard disabled for WHM reseller '$res' ($accts account(s)).$extra $rmsg"
+                            : "TrapGuard re-enabled for WHM reseller '$res'. $rmsg"),
+                    };
+                }
+            }
             elsif ($action eq 'toggle_user_optout_file') {
                 $tab = 'allowlist';
                 my $cur = TrapGuard::Config::to_bool($cfg->{allow_user_optout_file});
@@ -1733,16 +1760,17 @@ sub _render_allowlist_tab {
     $out .= _shield_tile('Cloudflare Edges',        int($sum->{cloudflare} || 0),        TrapGuard::Config::to_bool($st->{config}{protect_cloudflare_ips}) ? 'Protected' : 'Disabled in Settings');
     $out .= '</div></div>';
 
-    # Disabled Domains & cPanel/DirectAdmin Users (Opt-Out) Card
-    my $dis_doms  = $st->{config}{disabled_domains} || [];
-    my $dis_users = $st->{config}{disabled_users}   || [];
-    my $pa        = $st->{panel_accounts} || { users => [], domains => [], by_user => {} };
+    # Disabled Domains, cPanel Users & WHM Resellers (Opt-Out) Card
+    my $dis_doms  = $st->{config}{disabled_domains}   || [];
+    my $dis_users = $st->{config}{disabled_users}     || [];
+    my $dis_res   = $st->{config}{disabled_resellers} || [];
+    my $pa        = $st->{panel_accounts} || { users => [], domains => [], resellers => [], by_user => {}, by_reseller => {} };
     my $opt_file  = TrapGuard::Config::to_bool($st->{config}{allow_user_optout_file});
 
     $out .= '<div class="tg-card tg-mb">';
     $out .= '<div class="tg-card-head"><div>'
-          . '<h3>Disable TrapGuard for Specific Domains or cPanel Users '
-          . '<span class="tg-badge tg-badge-info" style="margin-left:6px">' . scalar(@{$dis_users}) . ' user(s) &middot; ' . scalar(@{$dis_doms}) . ' domain(s)</span>'
+          . '<h3>Disable TrapGuard for Specific Domains, cPanel Users or Resellers '
+          . '<span class="tg-badge tg-badge-info" style="margin-left:6px">' . scalar(@{$dis_res}) . ' reseller(s) &middot; ' . scalar(@{$dis_users}) . ' user(s) &middot; ' . scalar(@{$dis_doms}) . ' domain(s)</span>'
           . '</h3>'
           . '<p class="tg-help">Completely bypasses all TrapGuard rules, behavioral detectors, and decoy honeypots for opted-out customers or staging sites without affecting any other hosted account.</p>'
           . '</div>'
@@ -1823,7 +1851,42 @@ sub _render_allowlist_tab {
     }
     $out .= '</div>';
 
-    $out .= '</div></div>';
+    # Disable an entire WHM Reseller (all accounts & domains owned by that reseller)
+    $out .= '<div style="margin-top:12px;"><div class="tg-card-kicker">Disable by WHM Reseller (all reseller-owned accounts &amp; domains)</div>'
+          . '<form method="post" action="' . $action_u . '" class="tg-row-form">'
+          . $hid_auth
+          . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+          . '<input type="hidden" name="tab" value="allowlist">'
+          . '<input type="hidden" name="action" value="disable_reseller">'
+          . '<input type="text" name="reseller" list="tg-hosted-resellers" placeholder="WHM reseller username (e.g. opticflux)" class="tg-input tg-grow">'
+          . '<button type="submit" class="tg-btn tg-btn-amber">Disable Reseller</button></form>';
+    if (@{$pa->{resellers} || []}) {
+        $out .= '<datalist id="tg-hosted-resellers">'
+              . join('', map {
+                  my $cnt = scalar(@{$pa->{by_reseller}{$_} || []});
+                  '<option value="' . html_escape($_) . '">' . html_escape("$_ ($cnt account" . ($cnt == 1 ? '' : 's') . ')') . '</option>'
+              } @{$pa->{resellers}})
+              . '</datalist>';
+    }
+    if (@{$dis_res}) {
+        $out .= '<div class="tg-cf-chips" style="margin-top:8px;">';
+        for my $r (@{$dis_res}) {
+            my $cnt = scalar(@{$pa->{by_reseller}{lc($r)} || []});
+            my $lbl = $cnt ? "$r ($cnt accounts)" : $r;
+            $out .= '<form method="post" action="' . $action_u . '" class="tg-inline-form" style="margin:2px;">'
+                  . $hid_auth
+                  . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+                  . '<input type="hidden" name="tab" value="allowlist">'
+                  . '<input type="hidden" name="action" value="enable_reseller">'
+                  . '<input type="hidden" name="reseller" value="' . html_escape($r) . '">'
+                  . '<button type="submit" class="tg-chip" title="Click to re-enable TrapGuard for reseller ' . html_escape($r) . '">'
+                  . html_escape($lbl) . ' &times;</button></form>';
+        }
+        $out .= '</div>';
+    }
+    $out .= '</div>';
+
+    $out .= '</div>';
 
     # Quick Add Allowlist IP
     $out .= '<div class="tg-card tg-card-compact tg-mb">';

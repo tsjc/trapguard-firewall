@@ -522,6 +522,13 @@ sub deploy {
     my @all_new_files;
 
     my %dis_users = map { lc($_) => 1 } @{$config->{disabled_users} || []};
+    if (@{$config->{disabled_resellers} || []}) {
+        my $pa = TrapGuard::Config::discover_panel_user_domains();
+        for my $res (map { lc($_) } @{$config->{disabled_resellers} || []}) {
+            $dis_users{$res} = 1;
+            $dis_users{lc($_)} = 1 for @{$pa->{by_reseller}{$res} || []};
+        }
+    }
     my @dis_doms  = @{$config->{disabled_domains} || []};
     my $allow_optout_file = TrapGuard::Config::to_bool($config->{allow_user_optout_file});
 
@@ -695,6 +702,13 @@ sub remove_for_disabled {
     return 0 unless %{$sites};
 
     my %dis_users = map { lc($_) => 1 } @{$config->{disabled_users} || []};
+    if (@{$config->{disabled_resellers} || []}) {
+        my $pa = TrapGuard::Config::discover_panel_user_domains();
+        for my $res (map { lc($_) } @{$config->{disabled_resellers} || []}) {
+            $dis_users{$res} = 1;
+            $dis_users{lc($_)} = 1 for @{$pa->{by_reseller}{$res} || []};
+        }
+    }
     my @dis_doms  = @{$config->{disabled_domains} || []};
     my $removed   = 0;
     my @removed_files;

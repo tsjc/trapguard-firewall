@@ -1999,33 +1999,85 @@ if ($cmd eq 'disable-user' || $cmd eq 'enable-user') {
     exit 0;
 }
 
+if ($cmd eq 'disable-reseller' || $cmd eq 'enable-reseller') {
+    die "Usage: trapguard-ctl $cmd <reseller_user> [reseller2 ...]\n" unless @ARGV;
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my %set = map { lc($_) => 1 } @{$cfg->{disabled_resellers} || []};
+    my @changed;
+    for my $raw (@ARGV) {
+        my $res = TrapGuard::Config::normalize_username($raw);
+        die "Invalid WHM reseller username: $raw\n" unless defined $res;
+        if ($cmd eq 'disable-reseller') { $set{$res} = 1; } else { delete $set{$res}; }
+        push @changed, $res;
+    }
+    $cfg->{disabled_resellers} = [ sort keys %set ];
+    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+    my $hp_rm = 0;
+    if ($cmd eq 'disable-reseller') {
+        require TrapGuard::Honeypot;
+        $hp_rm = eval { TrapGuard::Honeypot::remove_for_disabled(config => $cfg, paths => TrapGuard::Honeypot::default_paths()) } || 0;
+    }
+    my $pa = TrapGuard::Config::discover_panel_user_domains();
+    my (@accts, @doms);
+    for my $r (@changed) {
+        my $a = $pa->{by_reseller}{$r} || [];
+        push @accts, @{$a};
+        for my $u (@{$a}) {
+            push @doms, @{$pa->{by_user}{$u} || []};
+        }
+    }
+    my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+    printf "%s TrapGuard for WHM reseller(s): %s (covers %d account(s), %d domain(s)).%s %s\n",
+        ($cmd eq 'disable-reseller' ? 'Disabled' : 'Re-enabled'),
+        join(', ', @changed), scalar(@accts), scalar(@doms),
+        ($hp_rm ? " Removed $hp_rm decoy file(s)." : ''),
+        $rmsg;
+    exit 0;
+}
+
 if ($cmd eq 'disabled') {
     my $as_json = 0;
     GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
     my $cfg = TrapGuard::Config::load_config($paths->{config_file});
     my $pa  = TrapGuard::Config::discover_panel_user_domains();
-    my @users = sort @{$cfg->{disabled_users}   || []};
-    my @doms  = sort @{$cfg->{disabled_domains} || []};
-    my %resolved;
+    my @res   = sort @{$cfg->{disabled_resellers} || []};
+    my @users = sort @{$cfg->{disabled_users}     || []};
+    my @doms  = sort @{$cfg->{disabled_domains}   || []};
+    my (%resolved_users, %resolved_resellers);
+    for my $r (@res) {
+        my $accts = $pa->{by_reseller}{lc($r)} || [];
+        my @rdoms = map { @{$pa->{by_user}{$_} || []} } @{$accts};
+        $resolved_resellers{$r} = { accounts => $accts, domains => [ sort @rdoms ] };
+    }
     for my $u (@users) {
-        $resolved{$u} = $pa->{by_user}{lc($u)} || [];
+        $resolved_users{$u} = $pa->{by_user}{lc($u)} || [];
     }
     my $out = {
-        disabled_users         => \@users,
-        disabled_domains       => \@doms,
-        resolved_user_domains  => \%resolved,
-        allow_user_optout_file => TrapGuard::Config::to_bool($cfg->{allow_user_optout_file}) ? JSON::PP::true : JSON::PP::false,
+        disabled_resellers         => \@res,
+        disabled_users             => \@users,
+        disabled_domains           => \@doms,
+        resolved_reseller_accounts => \%resolved_resellers,
+        resolved_user_domains      => \%resolved_users,
+        allow_user_optout_file     => TrapGuard::Config::to_bool($cfg->{allow_user_optout_file}) ? JSON::PP::true : JSON::PP::false,
     };
     if ($as_json) {
         print JSON::PP->new->utf8->canonical->pretty->encode($out);
         exit 0;
     }
-    print "TrapGuard Disabled Domains & cPanel Users (Opt-Out):\n";
+    print "TrapGuard Disabled Resellers, cPanel Users & Domains (Opt-Out):\n";
     print "  User self-service (.trapguard-disable): " . (TrapGuard::Config::to_bool($cfg->{allow_user_optout_file}) ? 'ENABLED' : 'disabled') . "\n";
+    print "  Disabled Resellers (" . scalar(@res) . "):\n";
+    if (@res) {
+        for my $r (@res) {
+            my $a = $resolved_resellers{$r}{accounts} || [];
+            my $d = $resolved_resellers{$r}{domains}  || [];
+            printf "    - %-20s (%d account(s), %d domain(s))\n", $r, scalar(@{$a}), scalar(@{$d});
+        }
+    } else { print "    (none)\n"; }
     print "  Disabled Users (" . scalar(@users) . "):\n";
     if (@users) {
         for my $u (@users) {
-            my $ud = $resolved{$u} || [];
+            my $ud = $resolved_users{$u} || [];
             printf "    - %-20s (%d domain(s)%s)\n", $u, scalar(@{$ud}), (@{$ud} ? ': ' . join(', ', @{$ud}) : '');
         }
     } else { print "    (none)\n"; }
@@ -2103,7 +2155,8 @@ Everyday Control:
   trapguard-ctl import-allow <csf|fail2ban|file>    Import existing allowlists from CSF/fail2ban/file
   trapguard-ctl disable-domain|enable-domain <dom>  Disable or re-enable TrapGuard for a domain (*.wildcard ok)
   trapguard-ctl disable-user|enable-user <user>     Disable or re-enable TrapGuard for a cPanel/DA account
-  trapguard-ctl disabled [--json]                   List all disabled domains & cPanel/DA users
+  trapguard-ctl disable-reseller|enable-reseller <r> Disable or re-enable TrapGuard for an entire WHM reseller
+  trapguard-ctl disabled [--json]                   List all disabled resellers, cPanel/DA users & domains
   trapguard-ctl exclude-site|exclude-domain <host>  Exclude an entire staging/dev domain & reload
   trapguard-ctl pause <15m|1h|2h|off>               Temporarily pause blocking (auto-resumes!)
   trapguard-ctl mode <active|dry-run>               Switch between active blocking and log-only
