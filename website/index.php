@@ -571,6 +571,31 @@ if ($path === '/metrics') {
     sendCachedBody('text/plain; version=0.0.4; charset=utf-8', $out, 30, true);
 }
 
+if ($path === '/feeds/top-rules.json') {
+    $top  = $store->topRules(20);
+    $body = json_encode(['service' => $siteName, 'count' => count($top), 'rules' => $top], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 60, true);
+}
+
+if ($path === '/feeds/honeypot.xml' || $path === '/feeds/sqli.xml') {
+    $isHp = ($path === '/feeds/honeypot.xml');
+    $rows = array_slice($store->exportByCategory($isHp ? '/honeypot|decoy/i' : '/sqli|injection|query:/i'), 0, 50);
+    $esc  = fn(string $s): string => htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+    $title = $isHp ? "$siteName — Honeypot Decoy Threat Feed" : "$siteName — SQLi & Injection Threat Feed";
+    $xml  = '<?xml version="1.0" encoding="UTF-8"?>' . "\n<rss version=\"2.0\"><channel>\n"
+          . '<title>' . $esc($title) . "</title>\n"
+          . '<link>' . $esc($pubUrl) . "/</link>\n"
+          . "<description>Category-filtered real-time TrapGuard threat feed.</description>\n";
+    foreach ($rows as $r) {
+        $p = Store::publicIpRecord($r, false);
+        $xml .= '<item><title>' . $esc($p['ip'] . ' — ' . ($p['last_reason'] ?? 'probe')) . '</title>'
+              . '<link>' . $esc($pubUrl . '/ip/' . rawurlencode($p['ip'])) . '</link>'
+              . '<description>' . $esc('Path: ' . ($p['last_path'] ?? '/')) . "</description></item>\n";
+    }
+    $xml .= "</channel></rss>\n";
+    sendCachedBody('application/rss+xml; charset=utf-8', $xml, 120, true);
+}
+
 if ($path === '/feeds/recent.xml') {
     $raw = $store->queryBlacklist(['status' => 'blocked', 'limit' => 50]);
     $esc = fn(string $s): string => htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8');

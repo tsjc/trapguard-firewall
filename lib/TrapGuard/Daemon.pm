@@ -312,6 +312,7 @@ sub load_all {
         rules_file          => $paths->{rules_file},
         rules_dir           => $paths->{rules_dir},
         master_rules_file   => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        master_shadow_file  => File::Spec->catfile($paths->{data_dir}, 'master_shadow_rules.json'),
         exclusions_file     => $paths->{exclusions_file},
         exclusions_dir      => $paths->{exclusions_dir},
         disabled_categories => $cfg->{disabled_categories},
@@ -396,7 +397,7 @@ sub load_all {
         $self->{watcher}->watched_count(),
     ));
 
-    $self->write_status();
+    $self->write_status(force => 1);
     return 1;
 }
 
@@ -439,6 +440,20 @@ sub process_line {
     }
 
     if ($entry->{status} && $self->{_ignore_status}{$entry->{status}}) {
+        return undef;
+    }
+
+    # Fast static-extension short-circuit (70%+ of legitimate traffic):
+    # Skip 200/304 GET/HEAD requests for static media/fonts with no query string & standard Mozilla UA
+    # when no JA3/JA4 rules are configured.
+    if (TrapGuard::Config::to_bool($self->{config}{fast_static_skip})
+        && (($entry->{status} || 0) == 200 || ($entry->{status} || 0) == 304)
+        && (($entry->{method} // '') eq 'GET' || ($entry->{method} // '') eq 'HEAD')
+        && index($entry->{target}, '?') < 0
+        && $entry->{target} =~ /\.(?:webp|woff2?|png|jpe?g|gif|svg|ico|mp4|webm|avif|css)\z/i
+        && ($entry->{user_agent} // '') =~ /\AMozilla\/5\.0\b/
+        && !%{$self->{rules}{_ja3_map} || {}} && !%{$self->{rules}{_ja4_map} || {}})
+    {
         return undef;
     }
 
@@ -507,8 +522,8 @@ sub process_line {
         }
     }
 
-    # Fast path: check rules (path, query-string, method/status scopes, and scanner User-Agent) reusing pre-normalized path!
-    my $match = $self->{rules}->match_fast($entry->{target}, $entry->{domain}, $entry->{user_agent}, $norm_path_pre, $basename_pre, $entry->{method}, $entry->{status});
+    # Fast path: check rules (path, query-string, JA3/JA4, method/status scopes, and scanner User-Agent) reusing pre-normalized path!
+    my $match = $self->{rules}->match_fast($entry->{target}, $entry->{domain}, $entry->{user_agent}, $norm_path_pre, $basename_pre, $entry->{method}, $entry->{status}, $entry->{ja3}, $entry->{ja4});
 
     # Shadow category mode: log match cleanly without banning!
     if ($match && $match->{shadow}) {
@@ -899,8 +914,15 @@ sub _dispatch_block {
         }
     }
 
-    # Hit threshold handling (default 1 = immediate ban; honeypot and burst-scan hits always ban immediately)
+    # Hit threshold handling (supports per-category threshold override via category_threshold)
     my $threshold = int($self->{config}{hit_threshold} || 1);
+    if (defined $match->{category}
+        && ref($self->{config}{category_threshold}) eq 'HASH'
+        && defined $self->{config}{category_threshold}{$match->{category}})
+    {
+        my $ct = int($self->{config}{category_threshold}{$match->{category}});
+        $threshold = $ct if $ct >= 1 && $ct <= 100;
+    }
     if (!$opts{bypass_threshold} && $threshold > 1) {
         my $window = int($self->{config}{hit_window_sec} || 60);
         my $list = $self->{_hits}{$entry->{ip}} ||= [];
@@ -990,6 +1012,26 @@ sub _dispatch_block {
             }
             if (defined $match->{rule} && $match->{rule} ne '') {
                 $self->{_rule_counts}{$match->{rule}}++;
+            }
+            # CIDR /24 auto-promotion when >= N distinct IPs in same /24 are banned within 1 hour
+            if (TrapGuard::Config::to_bool($self->{config}{subnet_autopromote_enabled})
+                && $entry->{ip} =~ /\A(\d+\.\d+\.\d+)\.\d+\z/)
+            {
+                my $net24 = "$1.0/24";
+                my $ap = $self->{_subnet_bans}{$net24} ||= { ips => {}, promoted_at => 0 };
+                $ap->{ips}{$entry->{ip}} = $now;
+                for my $k (keys %{$ap->{ips}}) { delete $ap->{ips}{$k} if ($now - $ap->{ips}{$k}) > 3600; }
+                my $ap_thresh = int($self->{config}{subnet_autopromote_threshold} || 5);
+                if (scalar(keys %{$ap->{ips}}) >= $ap_thresh && ($now - ($ap->{promoted_at} || 0)) >= 3600) {
+                    # Safety guard: refuse /24 promotion if any protected/CDN/crawler/server IP lives in the /24
+                    my ($prot_net) = $self->{ip_guard}->is_protected("$1.1");
+                    if (!$prot_net) {
+                        $ap->{promoted_at} = $now;
+                        my $ap_ttl = int($self->{config}{subnet_autopromote_ttl} || 3600);
+                        $self->{fw}->ban_cidr($net24, ttl => $ap_ttl, rule => "subnet-autopromote:$net24");
+                        $self->log_msg('warn', "CIDR /24 Auto-Promotion: blocked $net24 for ${ap_ttl}s (" . scalar(keys %{$ap->{ips}}) . " distinct attackers in 1h)");
+                    }
+                }
             }
             $self->_run_hooks('on-ban', {
                 TG_IP     => $entry->{ip},
@@ -1207,9 +1249,18 @@ sub remove_pid {
 }
 
 sub write_status {
-    my ($self) = @_;
+    my ($self, %opts) = @_;
     my $status_file = $self->{paths}{status_file};
     return unless defined $status_file && $status_file ne '';
+
+    # Dirty-flag writer: skip redundant disk writes when counters haven't changed and last write < 30s ago
+    my $now_w = CORE::time();
+    my $sig   = join(':', $self->{processed_lines}, $self->{matched_lines}, $self->{blocked_count}, $self->{protected_skips}, $self->{disabled_skips}, $self->{cooldown_skips});
+    if (!$opts{force} && defined $self->{_last_status_sig} && $self->{_last_status_sig} eq $sig && ($now_w - ($self->{_last_status_write} || 0)) < 30) {
+        return 0;
+    }
+    $self->{_last_status_sig}   = $sig;
+    $self->{_last_status_write} = $now_w;
 
     my $cfg = $self->{config} || {};
     my $rss_mib = 0;
@@ -1282,8 +1333,9 @@ sub step {
     my ($self) = @_;
     my $now = time();
 
-    if ($self->{reload_flag}) {
+    if ($self->{reload_flag} && ($now - ($self->{_last_reload_ts} || 0)) >= 2) {
         $self->{reload_flag} = 0;
+        $self->{_last_reload_ts} = $now;
         $self->sd_notify("RELOADING=1\nSTATUS=Reloading TrapGuard configuration");
         $self->log_msg('info', 'Received SIGHUP; reloading configuration, rules, and allowlists');
         eval { $self->load_all(); };
@@ -1298,6 +1350,7 @@ sub step {
     };
 
     my $rescan_every = $self->{config}{rescan_interval_sec} || 5;
+    $rescan_every *= 3 if (-f '/var/cpanel/backups/backup.pid' || -f '/var/run/pkgacct.pid');
     if (($now - $self->{_last_rescan}) >= $rescan_every) {
         $self->{_last_rescan}    = $now;
         $self->{_last_rot_check} = $now;
@@ -1513,10 +1566,24 @@ sub _run_daily_master_sync_async {
 
 # Non-blocking, rate-limited multi-platform webhook alert
 # Auto-detects Discord, Slack, Microsoft Teams, Telegram, or Generic JSON!
+sub _in_quiet_hours {
+    my ($spec, $now) = @_;
+    return 0 unless defined $spec && $spec =~ /\A(\d{2}):(\d{2})-(\d{2}):(\d{2})\z/;
+    my ($sh, $sm, $eh, $em) = ($1, $2, $3, $4);
+    my $start = $sh * 60 + $sm;
+    my $end   = $eh * 60 + $em;
+    my @g = gmtime($now || CORE::time());
+    my $cur = $g[2] * 60 + $g[1];
+    return ($start <= $end) ? ($cur >= $start && $cur < $end ? 1 : 0) : ($cur >= $start || $cur < $end ? 1 : 0);
+}
+
 sub _send_webhook_async {
     my ($self, $event_type, $data) = @_;
     my $url = $self->{config}{webhook_url} // '';
     return 0 unless $url =~ m{\Ahttps?://\S+\z}i;
+    if ($event_type ne 'circuit_breaker' && _in_quiet_hours($self->{config}{webhook_quiet_hours}, CORE::time())) {
+        return 0;
+    }
 
     my $now = CORE::time();
     return 0 if ($now - ($self->{_last_webhook_ts}{$event_type} || 0)) < 15;

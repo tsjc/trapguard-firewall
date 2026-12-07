@@ -1631,6 +1631,12 @@ body.tp-dark .tp-table td { border-color: #1e293b; }
 body.tp-dark .tp-table tbody tr:hover { background: #1e293b; }
 body.tp-dark .tp-input, body.tp-dark .tp-select, body.tp-dark .tp-btn-outline { background: #020617; border-color: #334155; color: #f8fafc; }
 body.tp-dark .tp-muted, body.tp-dark .tp-sub, body.tp-dark .tp-dim, body.tp-dark .tp-step p { color: #94a3b8; }
+:focus-visible { outline: 2px solid var(--accent, #2563eb); outline-offset: 2px; }
+@media print {
+  header, nav, footer, .btn, .copy-btn, .search-bar, #theme-toggle { display: none !important; }
+  body { background: #ffffff !important; color: #000000 !important; }
+  .card, table { box-shadow: none !important; border: 1px solid #cbd5e1 !important; page-break-inside: avoid; }
+}
 </style>
 CSS;
     }

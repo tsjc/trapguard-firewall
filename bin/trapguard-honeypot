@@ -76,6 +76,31 @@ if ($cmd eq 'remove') {
     exit 0;
 }
 
+if ($cmd eq 'audit') {
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $res = TrapGuard::Honeypot::audit(config => $cfg, paths => $hp_paths);
+    if ($opt_json) {
+        print JSON_PP()->encode($res), "\n";
+        exit 0;
+    }
+    printf "TrapGuard Honeypot Read-Only Audit (%d discovered vhosts):\n", $res->{total};
+    printf "  Eligible for decoy: %d\n", scalar(@{$res->{eligible}});
+    printf "  Skipped (safe):     %d\n", scalar(@{$res->{skipped}});
+    printf "    + %-45s (%s)\n", $_->{domain}, $_->{docroot} for @{$res->{eligible}};
+    exit 0;
+}
+
+if ($cmd eq 'repair') {
+    my $res = TrapGuard::Honeypot::repair(paths => $hp_paths);
+    if ($opt_json) {
+        print JSON_PP()->encode($res), "\n";
+        exit 0;
+    }
+    printf "Honeypot Manifest Repair: healthy=%d pruned_missing=%d removed_altered=%d\n",
+        $res->{healthy}, $res->{pruned_missing}, $res->{removed_altered};
+    exit 0;
+}
+
 if ($cmd eq 'test') {
     # Verify marker wiring: simulate a decoy submission against the running config
     my $cfg = TrapGuard::Config::load_config($paths->{config_file});

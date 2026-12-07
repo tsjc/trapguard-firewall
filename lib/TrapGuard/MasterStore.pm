@@ -2414,6 +2414,22 @@ sub export_delta_since {
     return \@items;
 }
 
+sub top_rules {
+    my ($self, $limit) = @_;
+    $limit ||= 20;
+    my $rows = $self->query_blacklist(status => 'blocked', limit => 5000);
+    my %counts;
+    for my $r (@{$rows}) {
+        my $rule = $r->{last_reason} // '';
+        next if $rule eq '';
+        $counts{$rule}++;
+    }
+    my @out = map { { rule => $_, count => $counts{$_} } }
+              sort { $counts{$b} <=> $counts{$a} || $a cmp $b } keys %counts;
+    splice(@out, $limit) if @out > $limit;
+    return \@out;
+}
+
 sub export_by_category {
     my ($self, $pattern) = @_;
     my $rows = $self->query_blacklist(status => 'blocked', limit => 5000);

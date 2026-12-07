@@ -170,6 +170,7 @@ sub discover {
     }
 
     my $added = 0;
+    my $prune_watermark = int($self->{max_open_files} * 0.85);
     for my $path (@candidates) {
         my @st = stat($path);
         next unless @st;
@@ -177,6 +178,19 @@ sub discover {
 
         my $key = "$st[0]:$st[1]";
         next if exists $self->{_watched}{$key};
+
+        # Above 85% of max_open_files, evict dormant 0-byte cold logs so active domains stay watched!
+        if (scalar(keys %{$self->{_watched}}) >= $prune_watermark && $st[7] > 0) {
+            my $now_p = CORE::time();
+            my @evict = sort { ($self->{_watched}{$a}{last_active} || 0) <=> ($self->{_watched}{$b}{last_active} || 0) }
+                        grep {
+                            my $e = $self->{_watched}{$_};
+                            ($e->{offset} || 0) == 0 && ($e->{lines_seen} || 0) == 0 && ($now_p - ($e->{last_active} || 0)) > 120;
+                        } keys %{$self->{_watched}};
+            if (@evict) {
+                $self->_close_key($evict[0]);
+            }
+        }
 
         if (scalar(keys %{$self->{_watched}}) >= $self->{max_open_files}) {
             if (!$self->{_warned_limit}++) {
@@ -218,6 +232,8 @@ sub _scan_dir {
         }
 
         next if should_skip_filename($entry);
+        # Symlink-escape verification: skip symlinked log files pointing outside watched dir
+        next if -l $full;
         next unless -f $full && -r $full;
         # Skip per-user subdir mirrors/hardlinks when the top-level domlog exists
         next if $depth > 0 && $top_basenames->{$entry};

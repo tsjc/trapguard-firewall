@@ -3683,6 +3683,23 @@ final class Store
         return $items;
     }
 
+    public function topRules(int $limit = 20): array
+    {
+        $rows = $this->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
+        $counts = [];
+        foreach ($rows as $r) {
+            $rule = (string)($r['last_reason'] ?? '');
+            if ($rule === '') continue;
+            $counts[$rule] = ($counts[$rule] ?? 0) + 1;
+        }
+        arsort($counts);
+        $out = [];
+        foreach (array_slice($counts, 0, $limit, true) as $rule => $cnt) {
+            $out[] = ['rule' => $rule, 'count' => $cnt];
+        }
+        return $out;
+    }
+
     public function exportByCategory(string $regex): array
     {
         $rows = $this->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);

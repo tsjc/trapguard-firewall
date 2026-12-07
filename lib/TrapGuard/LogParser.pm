@@ -167,11 +167,20 @@ sub parse_line {
         return undef;
     }
 
-    # Extract User-Agent if combined log format is present
+    # Extract User-Agent and optional JA3/JA4 TLS fingerprints from combined log tail
     my $user_agent = '';
-    if (defined $tail && index($tail, '"') >= 0 && $tail =~ $RE_UA) {
-        $user_agent = $1;
-        $user_agent =~ s/\\"/"/g if index($user_agent, '\\"') >= 0;
+    my ($ja3, $ja4) = ('', '');
+    if (defined $tail && $tail ne '') {
+        if (index($tail, '"') >= 0 && $tail =~ $RE_UA) {
+            $user_agent = $1;
+            $user_agent =~ s/\\"/"/g if index($user_agent, '\\"') >= 0;
+        }
+        if ($tail =~ /\bja3=([0-9a-fA-F]{32})\b/i) {
+            $ja3 = lc($1);
+        }
+        if ($tail =~ /\bja4=([a-z0-9_]{10,64})\b/i) {
+            $ja4 = lc($1);
+        }
     }
 
     if (!defined $domain || $domain eq '') {
@@ -198,6 +207,8 @@ sub parse_line {
         protocol   => $protocol,
         status     => ($status ne '-' && length($status) == 3) ? int($status) : 0,
         user_agent => $user_agent,
+        ($ja3 ne '' ? (ja3 => $ja3) : ()),
+        ($ja4 ne '' ? (ja4 => $ja4) : ()),
         source     => defined $source_path ? $source_path : '',
     };
 }
@@ -268,6 +279,11 @@ sub _parse_json_line {
     my $dom = _clean_vhost($req->{host} // $obj->{host} // $obj->{server_name} // $obj->{RequestHost} // '');
     $dom = infer_domain_from_path($source_path) if $dom eq '';
 
+    my $ja3 = lc($obj->{ja3} // $obj->{ssl_ja3} // $obj->{tls_ja3} // '');
+    my $ja4 = lc($obj->{ja4} // $obj->{ssl_ja4} // $obj->{tls_ja4} // '');
+    $ja3 = '' unless $ja3 =~ /\A[0-9a-f]{32}\z/;
+    $ja4 = '' unless $ja4 =~ /\A[a-z0-9_]{10,64}\z/;
+
     return {
         ip         => $ip,
         domain     => $dom,
@@ -277,6 +293,8 @@ sub _parse_json_line {
         protocol   => ($req->{proto} // $obj->{RequestProtocol} // 'HTTP/1.1'),
         status     => $status,
         user_agent => $ua,
+        ($ja3 ne '' ? (ja3 => $ja3) : ()),
+        ($ja4 ne '' ? (ja4 => $ja4) : ()),
         source     => defined $source_path ? $source_path : '',
     };
 }

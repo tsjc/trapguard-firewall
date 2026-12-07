@@ -185,13 +185,29 @@ if ($cmd eq 'doctor') {
 
     print "TrapGuard Health Check (doctor)\n" unless $as_json;
 
-    # 1. Config JSON & schema
+    # 1. Config JSON, schema & typo warnings
     my $cfg = eval { TrapGuard::Config::load_config($paths->{config_file}) };
     if ($@) {
         $say->('FAIL', 'Configuration', "Invalid config.json: $@");
         exit 1;
     }
-    $say->('OK', 'Configuration', "$paths->{config_file} valid");
+    my $cwarns = TrapGuard::Config::config_warnings($cfg);
+    if (@{$cwarns}) {
+        $say->('WARN', 'Configuration', "$paths->{config_file} valid, but: " . join('; ', @{$cwarns}));
+    }
+    else {
+        $say->('OK', 'Configuration', "$paths->{config_file} valid");
+    }
+
+    # 1b. Exclusion-conflict linter
+    my $conflicts = TrapGuard::RuleEngine::audit_exclusions_conflicts(
+        TrapGuard::Config::read_text_file($paths->{rules_file}),
+        TrapGuard::Config::read_text_file($paths->{exclusions_file}),
+        TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+    );
+    if (@{$conflicts}) {
+        $say->('WARN', 'Rule Conflicts', scalar(@{$conflicts}) . ' rule(s) neutralized by exclusions: ' . $conflicts->[0]);
+    }
 
     # 2. Rules, Exclusions, Allowlist
     my $ci = TrapGuard::Config::to_bool($cfg->{case_insensitive});
@@ -221,7 +237,7 @@ if ($cmd eq 'doctor') {
         $say->('WARN', 'Daemon Process', 'Not running (start with: systemctl start trapguard)');
     }
 
-    # 4. Watched log directories / files exist & readable
+    # 4. Watched log directories / files exist, readable & freshness (stale-log check)
     my @wdirs  = @{$cfg->{watch_dirs}  || []};
     my @wfiles = @{$cfg->{watch_files} || []};
     my $ok_targets = scalar(grep { -d $_ && -r $_ } @wdirs) + scalar(grep { -f $_ && -r $_ } @wfiles);
@@ -230,6 +246,44 @@ if ($cmd eq 'doctor') {
     }
     else {
         $say->('WARN', 'Log Sources', 'No configured watch_dirs or watch_files exist on disk');
+    }
+    if (ref($st->{telemetry}{log_sources}) eq 'ARRAY' && @{$st->{telemetry}{log_sources}}) {
+        my $newest = 0;
+        for my $ls (@{$st->{telemetry}{log_sources}}) {
+            my $la = int($ls->{last_active} || 0);
+            $newest = $la if $la > $newest;
+        }
+        if ($newest > 0 && (time() - $newest) > 86400) {
+            $say->('WARN', 'Log Activity', 'All watched logs have had 0 bytes written in >24h (check watch_dirs)');
+        }
+    }
+
+    # 4b. Linux nf_conntrack saturation check & RLIMIT_NOFILE headroom check
+    if (-r '/proc/sys/net/netfilter/nf_conntrack_count' && -r '/proc/sys/net/netfilter/nf_conntrack_max') {
+        my $ct_c = int(TrapGuard::Config::read_text_file('/proc/sys/net/netfilter/nf_conntrack_count') || 0);
+        my $ct_m = int(TrapGuard::Config::read_text_file('/proc/sys/net/netfilter/nf_conntrack_max')   || 0);
+        if ($ct_m > 0) {
+            my $pct = int(($ct_c * 100) / $ct_m);
+            if ($pct >= 80) {
+                $say->('WARN', 'Kernel Conntrack', "nf_conntrack table ${pct}% full ($ct_c / $ct_m)");
+            }
+            else {
+                $say->('OK', 'Kernel Conntrack', "${pct}% used ($ct_c / $ct_m)");
+            }
+        }
+    }
+    if ($st->{running} && $st->{pid} && -r "/proc/$st->{pid}/limits") {
+        my $lim_txt = TrapGuard::Config::read_text_file("/proc/$st->{pid}/limits");
+        if ($lim_txt =~ /Max open files\s+(\d+)/i) {
+            my $soft = int($1);
+            my $mof  = int($cfg->{max_open_files} || 4096);
+            if ($soft > 0 && $mof > int($soft * 0.90)) {
+                $say->('WARN', 'FD Limit Headroom', "max_open_files ($mof) is close to RLIMIT_NOFILE soft limit ($soft)");
+            }
+            else {
+                $say->('OK', 'FD Limit Headroom', "RLIMIT_NOFILE=$soft vs max_open_files=$mof");
+            }
+        }
     }
 
     # 5. Firewall backend usability
@@ -723,8 +777,8 @@ if ($cmd eq 'audit-rules') {
 
 if ($cmd eq 'benchmark') {
     require Time::HiRes;
-    my $iters = 5000;
-    GetOptionsFromArray(\@ARGV, 'lines=i' => \$iters);
+    my ($iters, $want_pct, $as_json) = (5000, 0, 0);
+    GetOptionsFromArray(\@ARGV, 'lines=i' => \$iters, 'percentiles' => \$want_pct, 'json' => \$as_json);
     $iters = 1000 if $iters < 100;
     my $cfg = TrapGuard::Config::load_config($paths->{config_file});
     my $eng = TrapGuard::RuleEngine->new(
@@ -741,15 +795,34 @@ if ($cmd eq 'benchmark') {
     );
     my $t0 = Time::HiRes::time();
     my $hits = 0;
+    my @lat;
     for (my $i = 0; $i < $iters; $i++) {
+        my $ts0 = $want_pct ? Time::HiRes::time() : 0;
         my $e = TrapGuard::LogParser::parse_line($samples[$i % 4], 'example.com');
         $hits++ if $e && $eng->match($e->{target}, $e->{domain}, $e->{user_agent});
+        push @lat, ((Time::HiRes::time() - $ts0) * 1_000_000) if $want_pct;
     }
     my $dt  = Time::HiRes::time() - $t0;
     $dt = 0.0001 if $dt <= 0;
     my $lps = int($iters / $dt);
-    printf "TrapGuard Benchmark: %d lines against %d active rules in %.3fs -> %d lines/sec (%d matches)\n",
-        $iters, $eng->rule_count(), $dt, $lps, $hits;
+    my %pct;
+    if ($want_pct && @lat) {
+        @lat = sort { $a <=> $b } @lat;
+        my $n = scalar(@lat);
+        $pct{p50_us} = sprintf('%.2f', $lat[int($n * 0.50)]) + 0;
+        $pct{p95_us} = sprintf('%.2f', $lat[int($n * 0.95)]) + 0;
+        $pct{p99_us} = sprintf('%.2f', $lat[int($n * 0.99)]) + 0;
+    }
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode({
+            lines => $iters, rules => $eng->rule_count(), elapsed_sec => sprintf('%.4f', $dt) + 0,
+            lines_per_sec => $lps, matches => $hits, (%pct ? (latency => \%pct) : ()),
+        });
+        exit 0;
+    }
+    printf "TrapGuard Benchmark: %d lines against %d active rules in %.3fs -> %d lines/sec (%d matches)%s\n",
+        $iters, $eng->rule_count(), $dt, $lps, $hits,
+        (%pct ? sprintf(' [p50=%.2fus p95=%.2fus p99=%.2fus]', $pct{p50_us}, $pct{p95_us}, $pct{p99_us}) : '');
     exit 0;
 }
 
@@ -2102,6 +2175,72 @@ if ($cmd eq 'exclude-domain') {
     }
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "Disabled & excluded domain $dom ($entry). $rmsg\n";
+    exit 0;
+}
+
+if ($cmd eq 'verify-integrity') {
+    require Digest::SHA;
+    my $as_json = 0;
+    my $write_manifest = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json, 'record' => \$write_manifest);
+    my $base = File::Spec->catdir($RealBin, '..');
+    my $manifest_file = File::Spec->catfile($paths->{data_dir}, 'integrity_sha256.json');
+    my %cur;
+    for my $sub (qw(bin lib/TrapGuard)) {
+        my $dir = File::Spec->catdir($base, $sub);
+        next unless -d $dir && opendir(my $dh, $dir);
+        for my $f (sort grep { !/^\./ && -f File::Spec->catfile($dir, $_) } readdir($dh)) {
+            my $full = File::Spec->catfile($dir, $f);
+            $cur{"$sub/$f"} = Digest::SHA::sha256_hex(TrapGuard::Config::read_text_file($full));
+        }
+        closedir $dh;
+    }
+    if ($write_manifest || !-f $manifest_file) {
+        TrapGuard::Config::write_file_atomic($manifest_file, TrapGuard::Config::json_codec(1)->encode(\%cur), 0600);
+        my $res = { ok => JSON::PP::true, action => 'recorded', files => scalar(keys %cur), manifest => $manifest_file };
+        print($as_json ? TrapGuard::Config::json_codec(1)->encode($res) : "Recorded SHA-256 integrity manifest for $res->{files} file(s) at $manifest_file.\n");
+        exit 0;
+    }
+    my $prev = eval { TrapGuard::Config::json_codec(0)->decode(TrapGuard::Config::read_text_file($manifest_file)) } || {};
+    my (@changed, @missing, @added);
+    for my $k (sort keys %{$prev}) {
+        if (!exists $cur{$k}) { push @missing, $k; }
+        elsif ($cur{$k} ne $prev->{$k}) { push @changed, $k; }
+    }
+    for my $k (sort keys %cur) {
+        push @added, $k unless exists $prev->{$k};
+    }
+    my $ok = (!@changed && !@missing) ? 1 : 0;
+    my $res = { ok => ($ok ? JSON::PP::true : JSON::PP::false), files => scalar(keys %cur), changed => \@changed, missing => \@missing, added => \@added };
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+        exit($ok ? 0 : 1);
+    }
+    printf "TrapGuard File Integrity Check (%d files): %s\n", scalar(keys %cur), ($ok ? 'CLEAN' : 'MODIFIED');
+    print "  [CHANGED] $_\n" for @changed;
+    print "  [MISSING] $_\n" for @missing;
+    print "  [ADDED]   $_\n" for @added;
+    exit($ok ? 0 : 1);
+}
+
+if ($cmd eq 'init') {
+    my ($yes, $preset) = (0, 'standard');
+    GetOptionsFromArray(\@ARGV, 'yes|y' => \$yes, 'preset=s' => \$preset);
+    my $cfg  = eval { TrapGuard::Config::load_config($paths->{config_file}) } || TrapGuard::Config::defaults();
+    my $disc = TrapGuard::LogDiscovery::discover_log_sources();
+    my $fw   = TrapGuard::Firewall::detect(jail => ($cfg->{f2b_jail} // 'trapguard'));
+    $cfg->{watch_dirs}  = $disc->{watch_dirs}  if @{$disc->{watch_dirs} || []};
+    $cfg->{watch_files} = $disc->{watch_files} if @{$disc->{watch_files} || []};
+    $cfg->{driver}      = $fw->{chosen}        if defined $fw->{chosen} && $fw->{chosen} ne 'noop';
+    if ($preset eq 'safe') { $cfg->{dry_run} = JSON::PP::true; }
+    elsif ($preset eq 'strict') { $cfg->{dry_run} = JSON::PP::false; $cfg->{burst_scan_threshold} = 18; }
+    else { $cfg->{dry_run} = JSON::PP::false; }
+    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+    chmod 0600, $paths->{config_file};
+    my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
+    printf "TrapGuard Initialized (platform=%s, driver=%s, preset=%s, watch_dirs=%d, watch_files=%d). %s\n",
+        ($disc->{platform}{label} || 'Linux'), $cfg->{driver}, $preset,
+        scalar(@{$cfg->{watch_dirs} || []}), scalar(@{$cfg->{watch_files} || []}), $rmsg;
     exit 0;
 }
 

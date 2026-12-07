@@ -669,6 +669,27 @@ sub _build_mask {
     return $mask;
 }
 
+sub dedupe_cidrs {
+    my ($list) = @_;
+    return [] unless ref($list) eq 'ARRAY';
+    my @parsed = grep { defined } map { ref($_) eq 'HASH' ? $_ : parse_cidr($_) } @{$list};
+    # Sort broadest prefix first so narrower sub-CIDRs covered by a wider range are coalesced away
+    @parsed = sort { $a->{family} <=> $b->{family} || $a->{prefix} <=> $b->{prefix} } @parsed;
+    my @kept;
+    for my $c (@parsed) {
+        my $covered = 0;
+        for my $k (@kept) {
+            next if $k->{family} != $c->{family};
+            if (($c->{network} & $k->{mask}) eq $k->{network}) {
+                $covered = 1;
+                last;
+            }
+        }
+        push @kept, $c unless $covered;
+    }
+    return \@kept;
+}
+
 sub ip_in_cidr {
     my ($ip, $cidr) = @_;
     my ($family, $packed) = pack_ip($ip);

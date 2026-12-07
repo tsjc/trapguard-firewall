@@ -1,5 +1,20 @@
 # Changelog
 
+## v6.1.0 — 2026-12-07 ("Domain 1 Complete, Per-Domain/User/Reseller Opt-Out, Performance & Security Testing")
+
+### Per-Domain, Per-cPanel/DirectAdmin-User & WHM Reseller Opt-Out
+- **Complete Multi-Layer Opt-Out (`disabled_domains`, `disabled_users`, `disabled_resellers`, `allow_user_optout_file`):** Bypasses all detection layers (static rules, honeypot, method anomaly, fake-crawler, and all behavioral detectors) and cleans up decoy `login.php` files for exact/`www.`/wildcard domains, cPanel/DirectAdmin users (`/etc/userdomains`, `userdata`, `domains.list`), WHM resellers (`/etc/trueuserowners`), or optional user `.trapguard-disable` marker files via CLI (`disable-domain`, `disable-user`, `disable-reseller`, `disabled`) and WHM/DirectAdmin/Standalone UI.
+
+### Detection Engine, Performance & Governance
+- **Domain 1 100% Complete (50/50):** Added native **JA3 & JA4 TLS fingerprint** ingestion (`LogParser.pm`) and O(1) rule matching (`ja3:<32hex>`, `ja4:<fp>`), plus automatic **shadow-mode testing of newly downloaded Master rules** (`master_rules_shadow_sec` -> `master_shadow_rules.json`).
+- **Rule Governance & Safety:** Added per-category hit thresholds (`category_threshold`), Master rules version pinning (`master_rules_pin_sha256`), inline `!exclude:<pattern>` negation directives, built-in zero-touch ACME/AutoSSL challenge-path immunity, exclusion-conflict linting (`audit_exclusions_conflicts`), and fuzzy typo suggestions in `Config::config_warnings()`.
+- **Engine Performance & Reliability:** Added `Config::json_codec()` (auto-accelerates via `Cpanel::JSON::XS` when present, reuses `JSON::PP` singleton otherwise), fast static-extension short-circuit (`fast_static_skip`), `status.json` dirty-flag writer, cold 0-byte log eviction above 85% `max_open_files`, symlink-escape log guard, CIDR prefix coalescing (`IP::dedupe_cidrs`), 7-day stale Master queue pruning, 2s `SIGHUP` signal coalescing, cPanel backup-window rescan awareness, and webhook quiet hours (`webhook_quiet_hours`).
+
+### Firewall, Honeypot, UI, Portal & Security Testing
+- **Firewall & Honeypot:** Added graceful backend hot-fallback (e.g., fail2ban down -> nftables/iptables), automatic CIDR `/24` auto-promotion (`subnet_autopromote_enabled`), optional Cloudflare WAF API direct-push (`push_cloudflare_waf`), `honeypot_exclude_domains`, custom `/etc/trapguard/decoy.tmpl` templates, read-only docroot skip, and `trapguard-honeypot audit|repair`.
+- **CLI, UI & Portal:** Added `trapguard-ctl init`, `verify-integrity`, `benchmark --percentiles`, enhanced `doctor` checks (stale logs, `nf_conntrack` saturation, `RLIMIT_NOFILE`), `uninstall.sh --keep-data`, Dark Mode toggle & 1-click Suppress Rule & Test Webhook in Admin UI, `/feeds/top-rules.json`, `/feeds/honeypot.xml`, `/feeds/sqli.xml` (Perl + PHP parity), and print/a11y CSS in `PortalViews.php`.
+- **36 Automated TAP Test Suites (1,490+ assertions):** Added mutation fuzzing (`LogParser` + `normalize_url_path`), property-based CIDR/IPv6 tests, CVE-to-rule PoC regression suite, constant-time equality tests, and Master backup round-trip verification.
+
 ## v6.0.0 — 2026-12-06 ("Engine v6, Behavioral Suite, Kernel Drivers & Enterprise DevOps")
 
 ### Detection Engine & Rule Lifecycle (`RuleEngine.pm`, `config/rules.conf`, `IP.pm`)

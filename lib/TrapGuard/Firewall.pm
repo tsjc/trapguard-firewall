@@ -508,12 +508,40 @@ sub ban_ip {
         $msg = "Unknown firewall driver $self->{driver}";
     }
 
+    # Graceful firewall backend hot-fallback: if primary driver failed because its service/binary
+    # is down (e.g. fail2ban stopped), fall back cleanly to nftables or iptables so bans still land!
+    if (!$ok && !$self->{dry_run} && $self->{driver} ne 'noop'
+        && ($msg =~ /not\s+found|failed\s+to\s+access\s+socket|is\s+fail2ban\s+running|exited\s+127|Connection\s+refused/i))
+    {
+        if ($self->{driver} ne 'nftables' && defined $self->{nft_bin}) {
+            my ($f_ok, $f_st, $f_act, $f_msg) = $self->_ban_nftables($ip, $ban_mode);
+            if ($f_ok) {
+                ($ok, $res_status, $action, $msg) = ($f_ok, $f_st, $f_act, "hot-fallback(nftables): $f_msg");
+                $self->{logger}->('warn', "[$self->{driver}] primary driver failed; hot-fallback banned $ip via nftables");
+            }
+        }
+        elsif ($self->{driver} ne 'iptables' && defined $self->{iptables_bin}) {
+            my ($f_ok, $f_st, $f_act, $f_msg) = $self->_ban_iptables($ip, $ban_mode, $comment, $now);
+            if ($f_ok) {
+                ($ok, $res_status, $action, $msg) = ($f_ok, $f_st, $f_act, "hot-fallback(iptables): $f_msg");
+                $self->{logger}->('warn', "[$self->{driver}] primary driver failed; hot-fallback banned $ip via iptables");
+            }
+        }
+    }
+
     if ($ok && $res_status ne 'csf_allowed') {
         $self->{_cooldown}{$ip} = $now;
         # Optional: sever active keep-alive attacker sockets via conntrack when enabled
         if ($res_status eq 'blocked' && TrapGuard::Config::to_bool($self->{config}{kill_conntrack_on_ban})) {
             my $ct = find_binary('conntrack');
             $self->_run_tool($ct, '-D', '-s', $ip) if defined $ct;
+        }
+        # Optional: push confirmed attacker straight to Cloudflare WAF IP Access Rules API
+        if ($res_status eq 'blocked'
+            && ($self->{config}{cloudflare_api_token} // '') ne ''
+            && ($self->{config}{cloudflare_zone_id}   // '') ne '')
+        {
+            $self->push_cloudflare_waf($ip, "TrapGuard: $rule", async => 1);
         }
     }
     if (!$ok) {
@@ -1081,6 +1109,85 @@ sub save_nftables_rules {
     return (0, $out || "nft exited $rc") if $rc != 0;
     eval { TrapGuard::Config::write_file_atomic($out_file, "# Saved by TrapGuard\n" . $out . "\n", 0640); };
     return $@ ? (0, "Failed saving $out_file: $@") : (1, "Saved nftables table to $out_file");
+}
+
+sub ban_cidr {
+    my ($self, $cidr, %opts) = @_;
+    my $parsed = TrapGuard::IP::parse_cidr($cidr);
+    return { ok => 0, message => "Invalid CIDR '$cidr'" } unless $parsed;
+    my $ttl  = int($opts{ttl} || $self->{temp_ban_ttl} || 3600);
+    my $rule = $opts{rule} || "cidr-ban:$cidr";
+    my $now  = time();
+
+    if ($self->{dry_run} || $self->{driver} eq 'noop') {
+        return { ok => 1, status => 'dry_run', cidr => $cidr, message => "Dry-run CIDR ban $cidr" };
+    }
+    my ($ok, $msg) = (0, 'CIDR ban unsupported on driver ' . $self->{driver});
+    if ($self->{driver} eq 'csf') {
+        my ($rc, $out) = $self->_run_csf_tool('-td', $cidr, "$ttl", sanitize_comment("TrapGuard $rule"));
+        ($ok, $msg) = ($rc == 0 ? 1 : 0, $out || "csf -td $cidr");
+    }
+    elsif ($self->{driver} eq 'iptables' && defined $self->{iptables_bin}) {
+        my $bin = $parsed->{family} == 6 ? $self->{ip6tables_bin} : $self->{iptables_bin};
+        my $target = ($self->{ban_action} && $self->{ban_action} eq 'reject') ? 'REJECT' : 'DROP';
+        if (defined $bin) {
+            my ($rc, $out) = $self->_run_tool($bin, '-I', 'INPUT', '1', '-s', $cidr, '-j', $target, '-w', '5', '-m', 'comment', '--comment', sanitize_comment("TrapGuard $rule"));
+            ($ok, $msg) = ($rc == 0 ? 1 : 0, $out || "iptables CIDR $cidr");
+        }
+    }
+    elsif ($self->{driver} eq 'pf' && defined $self->{pf_bin}) {
+        my ($rc, $out) = $self->_run_tool($self->{pf_bin}, '-t', 'trapguard', '-T', 'add', $cidr);
+        ($ok, $msg) = ($rc == 0 ? 1 : 0, $out || "pfctl CIDR $cidr");
+    }
+    elsif ($self->{driver} eq 'ufw' && defined $self->{ufw_bin}) {
+        my ($rc, $out) = $self->_run_tool($self->{ufw_bin}, 'insert', '1', 'deny', 'from', $cidr, 'to', 'any');
+        ($ok, $msg) = ($rc == 0 ? 1 : 0, $out || "ufw CIDR $cidr");
+    }
+    $self->_record_event({
+        ts => $now, iso_time => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($now)),
+        ip => $cidr, domain => 'subnet', path => '/subnet-autopromote', method => '-', status => 0,
+        rule => $rule, action => 'temporary', driver => $self->{driver},
+        ban_mode => 'temporary', ttl => $ttl, csf_ok => $ok ? JSON::PP::true : JSON::PP::false,
+        message => substr($msg, 0, 300), user_agent => '',
+    });
+    return { ok => $ok, cidr => $cidr, message => $msg };
+}
+
+sub push_cloudflare_waf {
+    my ($self, $ip, $note, %opts) = @_;
+    my $tok  = $opts{api_token} // ($self->{config}{cloudflare_api_token} // '');
+    my $zone = $opts{zone_id}   // ($self->{config}{cloudflare_zone_id}   // '');
+    return { ok => 0, message => 'Cloudflare API token/zone_id not configured' } if $tok eq '' || $zone eq '';
+    return { ok => 0, message => 'Refused: Cloudflare IP cannot be pushed to Cloudflare WAF' } if TrapGuard::IP::is_cloudflare_ip($ip);
+
+    my $url = ($opts{api_base} || 'https://api.cloudflare.com/client/v4') . "/zones/$zone/firewall/access_rules/rules";
+    my $body = TrapGuard::Config::json_codec(0)->encode({
+        mode          => ($opts{mode} || 'block'),
+        configuration => { target => (index($ip, ':') >= 0 ? 'ip6' : 'ip'), value => $ip },
+        notes         => substr(($note || 'TrapGuard Firewall'), 0, 180),
+    });
+    my $do_post = sub {
+        require HTTP::Tiny;
+        my $http = HTTP::Tiny->new(timeout => 5, verify_SSL => 1);
+        return $http->post($url, {
+            headers => {
+                'Authorization' => "Bearer $tok",
+                'Content-Type'  => 'application/json',
+                'User-Agent'    => "TrapGuard/$TrapGuard::Config::VERSION",
+            },
+            content => $body,
+        });
+    };
+    if ($opts{async}) {
+        my $pid = fork();
+        return { ok => 1, async => 1 } if defined $pid && $pid > 0;
+        if (defined $pid && $pid == 0) {
+            eval { $do_post->(); };
+            POSIX::_exit(0);
+        }
+    }
+    my $res = $do_post->();
+    return { ok => ($res->{success} ? 1 : 0), status => $res->{status}, message => ($res->{reason} // '') };
 }
 
 sub unban_cidr {

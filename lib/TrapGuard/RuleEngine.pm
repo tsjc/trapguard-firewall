@@ -12,6 +12,7 @@ sub new {
         rules_file          => $opts{rules_file},
         rules_dir           => $opts{rules_dir},
         master_rules_file   => $opts{master_rules_file},
+        master_shadow_file  => $opts{master_shadow_file},
         exclusions_file     => $opts{exclusions_file},
         exclusions_dir      => $opts{exclusions_dir},
         disabled_categories => ref($opts{disabled_categories}) eq 'ARRAY' ? [ @{$opts{disabled_categories}} ] : [],
@@ -23,6 +24,8 @@ sub new {
         _basename_map       => {},
         _exact_map          => {},
         _prefix_map         => {},
+        _ja3_map            => {},
+        _ja4_map            => {},
         _rules              => [],
         _scoped_rules       => [],
         _path_prefilters    => [],
@@ -33,6 +36,7 @@ sub new {
         _query_prefilters   => [],
         _categories         => [],
         _shadow_map         => {},
+        _rule_shadow_until  => {},
         _exclusions         => [],
         _rule_count         => 0,
         _exclusion_count    => 0,
@@ -134,21 +138,47 @@ sub reload {
         disabled_categories => $self->{disabled_categories},
         enabled_categories  => $self->{enabled_categories},
     );
+    # Merge inline "!exclude:<pattern>" directives from rules.conf into exclusions
+    if (ref($compiled_rules->{inline_exclusions}) eq 'ARRAY' && @{$compiled_rules->{inline_exclusions}}) {
+        push @excl_chunks, join("\n", @{$compiled_rules->{inline_exclusions}});
+    }
     my ($compiled_excl, $e_errors) = compile_exclusions(join("\n", @excl_chunks), $self->{case_insensitive});
 
-    $self->{_basename_map}     = $compiled_rules->{basename_map};
-    $self->{_exact_map}        = $compiled_rules->{exact_map};
-    $self->{_prefix_map}       = $compiled_rules->{prefix_map};
-    $self->{_rules}            = $compiled_rules->{pattern_rules};
-    $self->{_scoped_rules}     = $compiled_rules->{scoped_rules} || [];
-    $self->{_path_prefilters}  = $compiled_rules->{path_prefilters};
-    $self->{_base_prefilters}  = $compiled_rules->{base_prefilters};
-    $self->{_ua_rules}         = $compiled_rules->{ua_rules};
-    $self->{_ua_prefilters}    = $compiled_rules->{ua_prefilters};
-    $self->{_query_rules}      = $compiled_rules->{query_rules};
-    $self->{_query_prefilters} = $compiled_rules->{query_prefilters};
-    $self->{_categories}       = $compiled_rules->{categories};
-    $self->{_shadow_map}       = { map { lc($_) => 1 } grep { defined && length } @{$self->{shadow_categories} || []} };
+    # Load optional shadow-mode timestamps for newly downloaded Master rules
+    my %shadow_rules;
+    if (defined $self->{master_shadow_file} && $self->{master_shadow_file} ne '' && -f $self->{master_shadow_file}) {
+        require JSON::PP;
+        if (open my $sfh, '<', $self->{master_shadow_file}) {
+            local $/;
+            my $raw_s = <$sfh>;
+            close $sfh;
+            my $obj = eval { JSON::PP->new->utf8->decode($raw_s // '') };
+            if (ref($obj) eq 'HASH') {
+                my $now_s = CORE::time();
+                for my $rk (keys %{$obj}) {
+                    my $until = int($obj->{$rk} || 0);
+                    $shadow_rules{lc($rk)} = $until if $until > $now_s;
+                }
+            }
+        }
+    }
+
+    $self->{_basename_map}      = $compiled_rules->{basename_map};
+    $self->{_exact_map}         = $compiled_rules->{exact_map};
+    $self->{_prefix_map}        = $compiled_rules->{prefix_map};
+    $self->{_ja3_map}           = $compiled_rules->{ja3_map} || {};
+    $self->{_ja4_map}           = $compiled_rules->{ja4_map} || {};
+    $self->{_rules}             = $compiled_rules->{pattern_rules};
+    $self->{_scoped_rules}      = $compiled_rules->{scoped_rules} || [];
+    $self->{_path_prefilters}   = $compiled_rules->{path_prefilters};
+    $self->{_base_prefilters}   = $compiled_rules->{base_prefilters};
+    $self->{_ua_rules}          = $compiled_rules->{ua_rules};
+    $self->{_ua_prefilters}     = $compiled_rules->{ua_prefilters};
+    $self->{_query_rules}       = $compiled_rules->{query_rules};
+    $self->{_query_prefilters}  = $compiled_rules->{query_prefilters};
+    $self->{_categories}        = $compiled_rules->{categories};
+    $self->{_shadow_map}        = { map { lc($_) => 1 } grep { defined && length } @{$self->{shadow_categories} || []} };
+    $self->{_rule_shadow_until} = \%shadow_rules;
     $self->{_rule_count}       = $compiled_rules->{count};
     $self->{_expired_count}    = $compiled_rules->{expired_count} || 0;
     $self->{_exclusions}       = $compiled_excl;
@@ -361,6 +391,22 @@ sub _compile_single_rule {
         return (undef, "Line $line_num: catch-all rule '$line' would match all traffic and is forbidden");
     }
 
+    # TLS JA3 / JA4 fingerprint rules: ja3:<32hex> or ja4:<fingerprint>
+    if ($line =~ /\Aja3:([0-9a-f]{32})\z/i) {
+        return ($attach_meta->({
+            raw  => $line,
+            type => 'ja3',
+            key  => lc($1),
+        }), undef);
+    }
+    if ($line =~ /\Aja4:([a-z0-9_]{10,64})\z/i) {
+        return ($attach_meta->({
+            raw  => $line,
+            type => 'ja4',
+            key  => lc($1),
+        }), undef);
+    }
+
     # User-Agent rule: ua:<glob> or ua:regex:<pattern>
     if ($line =~ /\Aua:(.+)\z/i) {
         my $pat = $1;
@@ -570,6 +616,9 @@ sub compile_rules {
     my %basename_map;
     my %exact_map;
     my %prefix_map;
+    my %ja3_map;
+    my %ja4_map;
+    my @inline_exclusions;
     my @pattern_rules;
     my @scoped_rules;
     my @path_rules;
@@ -687,6 +736,14 @@ sub compile_rules {
             next;
         }
 
+        # Inline negation exclusion directive inside custom sections: "!exclude:/my-safe-path"
+        if ($line =~ /\A!exclude:(.+)\z/i) {
+            my $ex_pat = $1;
+            $ex_pat =~ s/\A\s+|\s+\z//g;
+            push @inline_exclusions, $ex_pat if $ex_pat ne '';
+            next;
+        }
+
         # Opt-in section rule line: "# @rule <pattern>" (safe comment on legacy v3 agents)
         my $is_opt_rule = 0;
         if ($line =~ /\A#\s*\@rule\s+(.+)\z/i) {
@@ -754,6 +811,12 @@ sub compile_rules {
         if (defined $rule->{method} || defined $rule->{status}) {
             push @scoped_rules, $rule;
         }
+        elsif ($rule->{type} eq 'ja3') {
+            $ja3_map{$rule->{key}} //= $rule;
+        }
+        elsif ($rule->{type} eq 'ja4') {
+            $ja4_map{$rule->{key}} //= $rule;
+        }
         elsif ($rule->{type} eq 'basename') {
             $basename_map{$rule->{key}} //= $rule;
         }
@@ -786,10 +849,13 @@ sub compile_rules {
     my @categories = map { $cat_by_slug{$_} } @cat_order;
 
     return ({
-        basename_map     => \%basename_map,
-        exact_map        => \%exact_map,
-        prefix_map       => \%prefix_map,
-        pattern_rules    => \@pattern_rules,
+        basename_map      => \%basename_map,
+        exact_map         => \%exact_map,
+        prefix_map        => \%prefix_map,
+        ja3_map           => \%ja3_map,
+        ja4_map           => \%ja4_map,
+        inline_exclusions => \@inline_exclusions,
+        pattern_rules     => \@pattern_rules,
         scoped_rules     => \@scoped_rules,
         path_prefilters  => _build_prefilters(\@path_rules, 80, $ci),
         base_prefilters  => _build_prefilters(\@base_pattern_rules, 80, $ci),
@@ -904,6 +970,11 @@ sub _hit_result {
     my ($self, $r, $domain, $norm_path, $basename, $query_str) = @_;
     my $cat = $r->{category} // 'custom';
     return undef if $self->_category_disabled_for_domain($cat, $domain);
+    my $is_shadow = $self->{_shadow_map}{lc($cat)} ? 1 : 0;
+    if (!$is_shadow && ref($self->{_rule_shadow_until}) eq 'HASH') {
+        my $until = $self->{_rule_shadow_until}{lc($r->{raw} // '')};
+        $is_shadow = 1 if defined $until && $until > CORE::time();
+    }
     return {
         matched         => 1,
         excluded        => 0,
@@ -911,7 +982,7 @@ sub _hit_result {
         matched_rule    => $r->{raw},
         rule_type       => $r->{type},
         category        => $cat,
-        shadow          => ($self->{_shadow_map}{lc($cat)} ? 1 : 0),
+        shadow          => $is_shadow,
         ttl             => $r->{ttl},
         cve             => $r->{cve},
         severity        => $r->{severity},
@@ -923,7 +994,7 @@ sub _hit_result {
 }
 
 sub explain {
-    my ($self, $raw_target, $domain, $user_agent, $pre_norm_path, $pre_basename, $method, $status) = @_;
+    my ($self, $raw_target, $domain, $user_agent, $pre_norm_path, $pre_basename, $method, $status, $ja3, $ja4) = @_;
     my ($norm_path, $basename) = defined $pre_norm_path
         ? ($pre_norm_path, defined $pre_basename ? $pre_basename : '')
         : normalize_url_path($raw_target);
@@ -938,6 +1009,21 @@ sub explain {
     my $ci        = $self->{case_insensitive};
     my $cmp_path  = $ci ? lc($eval_path) : $eval_path;
     my $cmp_base  = $ci ? lc($basename)  : $basename;
+
+    # Built-in zero-touch ACME / AutoSSL / Sectigo / ZeroSSL challenge-path immunity
+    if ($cmp_path =~ m{\A/\.well-known/(?:acme-challenge|pki-validation)/}) {
+        return {
+            matched         => 0,
+            excluded        => 1,
+            excluded_by     => 'builtin:acme-autossl-immunity',
+            matched_rule    => undef,
+            rule_type       => undef,
+            category        => undef,
+            normalized_path => $norm_path,
+            basename        => $basename,
+            query           => $query_str,
+        };
+    }
 
     if (@{$self->{_exclusions}}) {
         my $excluded_by = $self->_check_exclusions($eval_path, $cmp_path, $basename, $cmp_base, $domain, $eval_ua, $eval_query);
@@ -954,6 +1040,16 @@ sub explain {
                 query           => $query_str,
             };
         }
+    }
+
+    # 0a. Fast O(1) TLS JA3 / JA4 fingerprint rules
+    if (defined $ja3 && $ja3 ne '' && exists $self->{_ja3_map}{lc($ja3)}) {
+        my $res = $self->_hit_result($self->{_ja3_map}{lc($ja3)}, $domain, $norm_path, $basename, $query_str);
+        return $res if $res;
+    }
+    if (defined $ja4 && $ja4 ne '' && exists $self->{_ja4_map}{lc($ja4)}) {
+        my $res = $self->_hit_result($self->{_ja4_map}{lc($ja4)}, $domain, $norm_path, $basename, $query_str);
+        return $res if $res;
     }
 
     # 0. Method / Status scoped rules (e.g. method:POST:/api/legacy-upload, status:404:*.php)
@@ -1062,8 +1158,8 @@ sub explain {
 }
 
 sub match {
-    my ($self, $raw_target, $domain, $user_agent, $method, $status) = @_;
-    my $res = $self->explain($raw_target, $domain, $user_agent, undef, undef, $method, $status);
+    my ($self, $raw_target, $domain, $user_agent, $method, $status, $ja3, $ja4) = @_;
+    my $res = $self->explain($raw_target, $domain, $user_agent, undef, undef, $method, $status, $ja3, $ja4);
     return undef unless $res->{matched};
     return {
         rule     => $res->{matched_rule},
@@ -1080,8 +1176,8 @@ sub match {
 }
 
 sub match_fast {
-    my ($self, $raw_target, $domain, $user_agent, $norm_path, $basename, $method, $status) = @_;
-    my $res = $self->explain($raw_target, $domain, $user_agent, $norm_path, $basename, $method, $status);
+    my ($self, $raw_target, $domain, $user_agent, $norm_path, $basename, $method, $status, $ja3, $ja4) = @_;
+    my $res = $self->explain($raw_target, $domain, $user_agent, $norm_path, $basename, $method, $status, $ja3, $ja4);
     return undef unless $res->{matched};
     return {
         rule     => $res->{matched_rule},
@@ -1301,6 +1397,30 @@ sub audit_rules {
         errors     => $errors,
         warnings   => \@warnings,
     };
+}
+
+sub audit_exclusions_conflicts {
+    my ($rules_text, $exclusions_text, $ci) = @_;
+    $ci = 1 unless defined $ci;
+    my $eng = __PACKAGE__->new(
+        case_insensitive => $ci,
+        rules_text       => ($rules_text // ''),
+        exclusions_text  => ($exclusions_text // ''),
+    );
+    my @conflicts;
+    for my $raw (split /\r?\n/, ($rules_text // '')) {
+        my $line = $raw;
+        $line =~ s/\A\s+|\s+\z//g;
+        next if $line eq '' || substr($line, 0, 1) eq '#' || $line =~ /\A!exclude:/i;
+        next if $line =~ /\A(?:ua:|query:|regex:|ja3:|ja4:|ttl=|method:|status:)/i;
+        next if $line =~ /[*?]/;
+        my $probe = substr($line, 0, 1) eq '/' ? $line : "/$line";
+        my $exp = $eng->explain($probe, 'example.com', 'Mozilla/5.0');
+        if ($exp->{excluded}) {
+            push @conflicts, "Rule '$line' is neutralized by exclusion '$exp->{excluded_by}'";
+        }
+    }
+    return \@conflicts;
 }
 
 1;

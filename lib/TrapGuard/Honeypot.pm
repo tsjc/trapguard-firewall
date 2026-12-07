@@ -406,6 +406,17 @@ sub decoy_html {
     my (%opts) = @_;
     my $marker = $opts{marker};
 
+    # Optional custom decoy HTML template override (/etc/trapguard/decoy.tmpl)
+    my $tmpl_file = $opts{template_file}
+        || File::Spec->catfile(($ENV{TRAPGUARD_CONFIG_DIR} || '/etc/trapguard'), 'decoy.tmpl');
+    if (defined $tmpl_file && -f $tmpl_file && !-l $tmpl_file) {
+        my $custom = TrapGuard::Config::read_text_file($tmpl_file);
+        if (defined $custom && $custom ne '' && index($custom, '{{MARKER}}') >= 0) {
+            $custom =~ s/\{\{MARKER\}\}/$marker/g;
+            return $custom;
+        }
+    }
+
     return <<"HTML";
 <!DOCTYPE html>
 <html lang="en">
@@ -529,7 +540,10 @@ sub deploy {
             $dis_users{lc($_)} = 1 for @{$pa->{by_reseller}{$res} || []};
         }
     }
-    my @dis_doms  = @{$config->{disabled_domains} || []};
+    my @dis_doms  = (
+        @{$config->{disabled_domains} || []},
+        @{$config->{honeypot_exclude_domains} || []},
+    );
     my $allow_optout_file = TrapGuard::Config::to_bool($config->{allow_user_optout_file});
 
     for my $v (@{$vhosts}) {
@@ -561,6 +575,11 @@ sub deploy {
         my @dst = lstat($docroot);
         if (!@dst || -l _) {
             push @skipped, { domain => $v->{domain}, reason => 'docroot is a symlink or inaccessible (skipped for safety)' };
+            next;
+        }
+        # Read-only mount / immutable docroot detection
+        if (!-w $docroot) {
+            push @skipped, { domain => $v->{domain}, reason => 'docroot is read-only or immutable (skipped cleanly)' };
             next;
         }
         my ($doc_uid, $doc_gid) = ($dst[4], $dst[5]);
@@ -709,7 +728,10 @@ sub remove_for_disabled {
             $dis_users{lc($_)} = 1 for @{$pa->{by_reseller}{$res} || []};
         }
     }
-    my @dis_doms  = @{$config->{disabled_domains} || []};
+    my @dis_doms  = (
+        @{$config->{disabled_domains} || []},
+        @{$config->{honeypot_exclude_domains} || []},
+    );
     my $removed   = 0;
     my @removed_files;
 
@@ -756,6 +778,88 @@ sub status {
         deployed_sites  => $count,
         sites           => $manifest->{sites},
     };
+}
+
+# Non-invasive 100% read-only audit showing eligible vs skipped docroots without planting any files
+sub audit {
+    my (%opts) = @_;
+    my $paths  = $opts{paths}  || default_paths();
+    my $config = $opts{config} || TrapGuard::Config::load_config();
+    my $vhosts = discover_vhosts($paths, web_roots => ($config->{web_roots} || []));
+
+    my %dis_users = map { lc($_) => 1 } @{$config->{disabled_users} || []};
+    if (@{$config->{disabled_resellers} || []}) {
+        my $pa = TrapGuard::Config::discover_panel_user_domains();
+        for my $res (map { lc($_) } @{$config->{disabled_resellers} || []}) {
+            $dis_users{$res} = 1;
+            $dis_users{lc($_)} = 1 for @{$pa->{by_reseller}{$res} || []};
+        }
+    }
+    my @dis_doms = (@{$config->{disabled_domains} || []}, @{$config->{honeypot_exclude_domains} || []});
+
+    my (@eligible, @skipped);
+    for my $v (@{$vhosts}) {
+        my $doc = $v->{docroot};
+        my $u   = lc($v->{user} // '');
+        my $dom = lc($v->{domain} // '');
+        if ($u ne '' && $dis_users{$u}) {
+            push @skipped, { domain => $v->{domain}, docroot => $doc, reason => "disabled user '$u'" };
+        }
+        elsif (grep { TrapGuard::Config::domain_matches_pattern($dom, $_) } @dis_doms) {
+            push @skipped, { domain => $v->{domain}, docroot => $doc, reason => 'disabled/excluded domain' };
+        }
+        elsif (!-d $doc || -l $doc) {
+            push @skipped, { domain => $v->{domain}, docroot => $doc, reason => 'symlink or missing docroot' };
+        }
+        elsif (!-w $doc) {
+            push @skipped, { domain => $v->{domain}, docroot => $doc, reason => 'read-only docroot' };
+        }
+        elsif (docroot_has_real_login($doc)) {
+            push @skipped, { domain => $v->{domain}, docroot => $doc, reason => 'real login/admin surface exists' };
+        }
+        elsif (docroot_is_wordpress($doc)) {
+            push @skipped, { domain => $v->{domain}, docroot => $doc, reason => 'WordPress site' };
+        }
+        elsif (-e File::Spec->catfile($doc, $DECOY_FILENAME)) {
+            push @skipped, { domain => $v->{domain}, docroot => $doc, reason => 'login.php already exists' };
+        }
+        else {
+            push @eligible, { domain => $v->{domain}, user => $v->{user}, docroot => $doc };
+        }
+    }
+    return {
+        total    => scalar(@{$vhosts}),
+        eligible => \@eligible,
+        skipped  => \@skipped,
+    };
+}
+
+# Verify decoy manifest integrity, prune missing/deleted entries, and report altered files
+sub repair {
+    my (%opts) = @_;
+    my $paths    = $opts{paths}  || default_paths();
+    my $manifest = load_manifest($paths->{manifest_file});
+    my $sites    = $manifest->{sites} || {};
+    my ($healthy, $pruned, $altered) = (0, 0, 0);
+
+    for my $doc (keys %{$sites}) {
+        my $info = $sites->{$doc} || {};
+        my $file = $info->{file} || (ref($info->{files}) eq 'ARRAY' ? $info->{files}[0] : '');
+        if (!defined $file || $file eq '' || !-f $file || -l $file) {
+            delete $sites->{$doc};
+            $pruned++;
+            next;
+        }
+        my $txt = TrapGuard::Config::read_text_file($file);
+        if ($txt !~ /Staff Login|Administrator Login/ || $txt !~ /noindex, nofollow/) {
+            delete $sites->{$doc};
+            $altered++;
+            next;
+        }
+        $healthy++;
+    }
+    save_manifest($paths->{manifest_file}, $manifest) if $pruned || $altered;
+    return { healthy => $healthy, pruned_missing => $pruned, removed_altered => $altered };
 }
 
 1;

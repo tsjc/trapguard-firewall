@@ -681,6 +681,47 @@ sub handle_request {
                     };
                 }
             }
+            elsif ($action eq 'test_webhook') {
+                $tab = 'settings';
+                my $wurl = _trim($cfg->{webhook_url} // '');
+                if ($wurl !~ m{\Ahttps?://\S+\z}i) {
+                    push @alerts, { type => 'warning', text => 'Configure and save a valid Webhook URL first.' };
+                }
+                else {
+                    require HTTP::Tiny;
+                    my $payload = TrapGuard::Config::json_codec(0)->encode({
+                        event   => 'test',
+                        text    => 'TrapGuard Firewall — Webhook test notification OK',
+                        content => 'TrapGuard Firewall — Webhook test notification OK',
+                        ts      => time(),
+                    });
+                    my $res = HTTP::Tiny->new(timeout => 5, verify_SSL => 1)->post($wurl, {
+                        headers => { 'Content-Type' => 'application/json', 'User-Agent' => "TrapGuard/$TrapGuard::Config::VERSION" },
+                        content => $payload,
+                    });
+                    push @alerts, {
+                        type => ($res->{success} ? 'success' : 'danger'),
+                        text => ($res->{success} ? "Webhook test succeeded (HTTP $res->{status})." : "Webhook test failed (HTTP $res->{status}: " . ($res->{reason} // 'error') . ")."),
+                    };
+                }
+            }
+            elsif ($action eq 'suppress_rule') {
+                $tab = 'activity';
+                my $rule = _trim($params->{rule} // '');
+                if ($rule eq '' || $rule =~ /[\r\n]/) {
+                    push @alerts, { type => 'warning', text => 'Invalid rule to suppress.' };
+                }
+                else {
+                    my $cur = TrapGuard::Config::read_text_file($paths->{exclusions_file});
+                    if ($cur !~ /^\Q$rule\E\s*$/m) {
+                        $cur .= "\n" if $cur ne '' && substr($cur, -1) ne "\n";
+                        $cur .= "$rule  # Suppressed from Activity row\n";
+                        TrapGuard::Config::write_file_atomic($paths->{exclusions_file}, $cur, 0640);
+                    }
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    push @alerts, { type => 'success', text => "Suppressed rule '$rule' via exclusions.conf. $rmsg" };
+                }
+            }
             elsif ($action eq 'toggle_user_optout_file') {
                 $tab = 'allowlist';
                 my $cur = TrapGuard::Config::to_bool($cfg->{allow_user_optout_file});
@@ -1208,6 +1249,7 @@ sub render_body {
     my $refresh_svg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" style="margin-right:6px" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
     $html .= '<a href="' . $refresh_href . '" class="tg-btn tg-btn-primary" onclick="event.preventDefault();window.location.href=this.href+(this.href.indexOf(\'?\')>=0?\'&\':\'?\')+\'_r=\'+Date.now();" title="Reload latest blocks now">' . $refresh_svg . 'Refresh Blocks</a>';
     $html .= '<button type="button" id="tg-auto-refresh-btn" class="tg-btn tg-btn-ghost" onclick="tgToggleAutoRefresh()" title="Toggle automatic 15-second live refresh">Auto-Refresh: OFF</button>';
+    $html .= '<button type="button" id="tg-theme-btn" class="tg-btn tg-btn-ghost" onclick="tgToggleDark()" title="Toggle Dark / Light mode">Dark Mode</button>';
     $html .= '<form method="post" action="' . $action_u . '" class="tg-inline-form">'
            . $hid_auth
            . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
@@ -1351,7 +1393,7 @@ sub render_body {
     $html .= '</div>';
 
     $html .= '</div>';
-    $html .= '<script>(function(){var k="tg_panel_autorefresh",t=null,b=document.getElementById("tg-auto-refresh-btn");function sync(){if(!b)return;var on=sessionStorage.getItem(k)==="1";b.textContent=on?"Auto-Refresh: ON (15s)":"Auto-Refresh: OFF";b.style.borderColor=on?"#10b981":"";b.style.color=on?"#6ee7b7":"";if(t){clearInterval(t);t=null;}if(on){t=setInterval(function(){if(document.activeElement&&(document.activeElement.tagName==="INPUT"||document.activeElement.tagName==="TEXTAREA"))return;window.location.reload();},15000);}}window.tgToggleAutoRefresh=function(){sessionStorage.setItem(k,sessionStorage.getItem(k)==="1"?"0":"1");sync();};sync();})();</script>';
+    $html .= '<script>(function(){var k="tg_panel_autorefresh",t=null,b=document.getElementById("tg-auto-refresh-btn");function sync(){if(!b)return;var on=sessionStorage.getItem(k)==="1";b.textContent=on?"Auto-Refresh: ON (15s)":"Auto-Refresh: OFF";b.style.borderColor=on?"#10b981":"";b.style.color=on?"#6ee7b7":"";if(t){clearInterval(t);t=null;}if(on){t=setInterval(function(){if(document.activeElement&&(document.activeElement.tagName==="INPUT"||document.activeElement.tagName==="TEXTAREA"))return;window.location.reload();},15000);}}window.tgToggleAutoRefresh=function(){sessionStorage.setItem(k,sessionStorage.getItem(k)==="1"?"0":"1");sync();};sync();var dk="tg_ui_dark",db=document.getElementById("tg-theme-btn"),wr=document.querySelector(".tg-wrap");function syncDark(){var on=localStorage.getItem(dk)==="1";if(wr)wr.classList.toggle("tg-dark",on);if(document.body)document.body.classList.toggle("tg-dark",on);if(db)db.textContent=on?"Light Mode":"Dark Mode";}window.tgToggleDark=function(){localStorage.setItem(dk,localStorage.getItem(dk)==="1"?"0":"1");syncDark();};syncDark();})();</script>';
     return $html;
 }
 
@@ -1573,6 +1615,15 @@ sub _render_activity_tab {
                       . '<input type="hidden" name="domain" value="' . html_escape($ev->{domain} // '') . '">'
                       . '<input type="hidden" name="path" value="' . html_escape($ev->{path} // '') . '">'
                       . '<button type="submit" class="tg-btn tg-btn-xs tg-btn-ghost" title="Exclude this path on this domain">Exclude Path</button></form>';
+            }
+            if (($ev->{rule} // '') ne '' && ($ev->{rule} // '') !~ /\A(?:honeypot|manual|burst-scan|login-brute|auth-spray)/i) {
+                $out .= ' <form method="post" action="' . $action_u . '" class="tg-inline-form">'
+                      . $hid_auth
+                      . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+                      . '<input type="hidden" name="tab" value="activity">'
+                      . '<input type="hidden" name="action" value="suppress_rule">'
+                      . '<input type="hidden" name="rule" value="' . html_escape($ev->{rule}) . '">'
+                      . '<button type="submit" class="tg-btn tg-btn-xs tg-btn-ghost" title="Suppress this rule globally via exclusions.conf">Suppress Rule</button></form>';
             }
         }
         else {
@@ -2862,6 +2913,15 @@ sub _styles {
   max-height: 420px;
   overflow-y: auto;
 }
+/* Dark mode support inside WHM / DirectAdmin / Standalone UI */
+.tg-dark, .tg-dark .tg-standalone-body { background: #0b1120 !important; color: #e2e8f0 !important; }
+.tg-dark .tg-card, .tg-dark .tg-metric, .tg-dark .tg-tabs, .tg-dark .tg-table-wrap, .tg-dark .tg-save-bar, .tg-dark .tg-empty { background: #0f172a !important; border-color: #1e293b !important; color: #e2e8f0 !important; }
+.tg-dark .tg-card h3, .tg-dark .tg-metric-val, .tg-dark .tg-shield-num, .tg-dark .tg-switch-text strong { color: #f8fafc !important; }
+.tg-dark .tg-table th, .tg-dark .tg-shield-tile, .tg-dark .tg-kv-box, .tg-dark .tg-switch-block { background: #1e293b !important; border-color: #334155 !important; color: #cbd5e1 !important; }
+.tg-dark .tg-table td { border-color: #1e293b !important; }
+.tg-dark .tg-table tbody tr:hover { background: #1e293b !important; }
+.tg-dark .tg-input, .tg-dark .tg-select { background: #0b1120 !important; border-color: #334155 !important; color: #f8fafc !important; }
+.tg-dark .tg-chip { background: #1e293b !important; border-color: #334155 !important; color: #cbd5e1 !important; }
 </style>
 CSS
 }

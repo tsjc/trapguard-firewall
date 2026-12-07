@@ -237,6 +237,6 @@ my @log_lines = split /\n/, $log_txt;
 my $parsed_log = eval { JSON::PP->new->utf8->decode($log_lines[-1]) };
 ok(ref($parsed_log) eq 'HASH' && defined $parsed_log->{'@timestamp'} && $parsed_log->{service} eq 'trapguardd', 'log_format=json emits valid ECS-style JSONL lines');
 my $cef = TrapGuard::Daemon::format_cef(ip => '45.9.20.11', rule => '.env', path => '/.env', method => 'GET', action => 'blocked', mitre => 'T1552.001', score => 90);
-like($cef, qr/\ACEF:0\|TrapGuard\|Firewall\|6\.0\.0\|\.env\|.*src=45\.9\.20\.11.*cs2=T1552\.001/, 'CEF syslog formatter emits valid ArcSight/QRadar/Sentinel CEF string');
+like($cef, qr/\ACEF:0\|TrapGuard\|Firewall\|\d+\.\d+\.\d+\|\.env\|.*src=45\.9\.20\.11.*cs2=T1552\.001/, 'CEF syslog formatter emits valid ArcSight/QRadar/Sentinel CEF string');
 
 done_testing();

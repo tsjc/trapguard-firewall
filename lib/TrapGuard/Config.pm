@@ -9,7 +9,19 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '6.0.0';
+our $VERSION = '6.1.0';
+
+my $_JSON_FAST;
+my $_JSON_PRETTY;
+sub json_codec {
+    my ($pretty) = @_;
+    if (!defined $_JSON_FAST) {
+        my $cls = eval { require Cpanel::JSON::XS; 'Cpanel::JSON::XS' } || 'JSON::PP';
+        $_JSON_FAST   = $cls->new->utf8->canonical;
+        $_JSON_PRETTY = $cls->new->utf8->canonical->pretty;
+    }
+    return $pretty ? $_JSON_PRETTY : $_JSON_FAST;
+}
 
 sub default_paths {
     my $config_dir = $ENV{TRAPGUARD_CONFIG_DIR} || '/etc/trapguard';
@@ -120,8 +132,19 @@ sub defaults {
         disabled_users               => [],
         disabled_resellers           => [],
         allow_user_optout_file       => JSON::PP::false,
+        honeypot_exclude_domains     => [],
         category_ttl                 => {},
+        category_threshold           => {},
         domain_categories            => {},
+        master_rules_shadow_sec      => 0,
+        master_rules_pin_sha256      => '',
+        fast_static_skip             => JSON::PP::true,
+        subnet_autopromote_enabled   => JSON::PP::false,
+        subnet_autopromote_threshold => 5,
+        subnet_autopromote_ttl       => 3600,
+        webhook_quiet_hours          => '',
+        cloudflare_api_token         => '',
+        cloudflare_zone_id           => '',
         ignore_paths                 => [],
         ignore_user_agents           => [],
         ban_action                   => 'drop',
@@ -178,7 +201,47 @@ sub defaults {
 }
 
 sub _json {
-    return JSON::PP->new->utf8->canonical->pretty;
+    return json_codec(1);
+}
+
+sub config_warnings {
+    my ($cfg) = @_;
+    return [] unless ref($cfg) eq 'HASH';
+    my $defs = defaults();
+    my @known = sort keys %{$defs};
+    my @warns;
+    for my $k (sort keys %{$cfg}) {
+        next if exists $defs->{$k};
+        my ($best, $best_d) = ('', 999);
+        for my $cand (@known) {
+            my $d = _edit_distance(lc($k), lc($cand));
+            if ($d < $best_d) { $best_d = $d; $best = $cand; }
+        }
+        my $hint = ($best_d <= 3 && $best ne '') ? " (did you mean '$best'?)" : '';
+        push @warns, "Unknown config key '$k'$hint";
+    }
+    return \@warns;
+}
+
+sub _edit_distance {
+    my ($a, $b) = @_;
+    my ($la, $lb) = (length($a), length($b));
+    return $lb if $la == 0;
+    return $la if $lb == 0;
+    my @prev = (0 .. $lb);
+    for my $i (1 .. $la) {
+        my @cur = ($i);
+        my $ca = substr($a, $i - 1, 1);
+        for my $j (1 .. $lb) {
+            my $cost = ($ca eq substr($b, $j - 1, 1)) ? 0 : 1;
+            my $m = $prev[$j] + 1;
+            $m = $cur[$j - 1] + 1 if $cur[$j - 1] + 1 < $m;
+            $m = $prev[$j - 1] + $cost if $prev[$j - 1] + $cost < $m;
+            push @cur, $m;
+        }
+        @prev = @cur;
+    }
+    return $prev[$lb];
 }
 
 sub load_config {
@@ -255,10 +318,21 @@ sub validate_config {
         }
     }
 
-    for my $hash_key (qw(category_ttl domain_categories)) {
+    for my $hash_key (qw(category_ttl category_threshold domain_categories)) {
         if (defined $cfg->{$hash_key} && ref($cfg->{$hash_key}) ne 'HASH') {
             push @errors, "$hash_key must be a JSON object";
         }
+    }
+    _check_int(\@errors, $cfg, 'master_rules_shadow_sec', 0, 604800) if defined $cfg->{master_rules_shadow_sec};
+    _check_int(\@errors, $cfg, 'subnet_autopromote_threshold', 2, 100) if defined $cfg->{subnet_autopromote_threshold};
+    _check_int(\@errors, $cfg, 'subnet_autopromote_ttl', 60, 604800) if defined $cfg->{subnet_autopromote_ttl};
+    if (defined $cfg->{master_rules_pin_sha256} && $cfg->{master_rules_pin_sha256} ne ''
+        && $cfg->{master_rules_pin_sha256} !~ /\A[0-9a-f]{64}\z/i) {
+        push @errors, 'master_rules_pin_sha256 must be a 64-character hex SHA-256 hash (or empty)';
+    }
+    if (defined $cfg->{webhook_quiet_hours} && $cfg->{webhook_quiet_hours} ne ''
+        && $cfg->{webhook_quiet_hours} !~ /\A\d{2}:\d{2}-\d{2}:\d{2}\z/) {
+        push @errors, 'webhook_quiet_hours must be HH:MM-HH:MM UTC (e.g. 00:00-06:00) or empty';
     }
 
     my $ban_action = defined $cfg->{ban_action} ? lc($cfg->{ban_action}) : 'drop';

@@ -379,6 +379,35 @@ sub serve_client {
         respond($client, 200, 'text/plain; charset=utf-8', $txt, ['Access-Control-Allow-Origin: *', 'Cache-Control: public, max-age=120']);
         return;
     }
+    if ($path eq '/feeds/top-rules.json') {
+        my $top = $store->top_rules(20);
+        my $json = TrapGuard::Config::json_codec(1)->encode({
+            service => $opt_site_name,
+            count   => scalar(@{$top}),
+            rules   => $top,
+        });
+        respond_cached($client, \%req_headers, 'application/json; charset=utf-8', $json, 60);
+        return;
+    }
+    if ($path eq '/feeds/honeypot.xml' || $path eq '/feeds/sqli.xml') {
+        my $is_hp = ($path eq '/feeds/honeypot.xml') ? 1 : 0;
+        my $rows  = $store->export_by_category($is_hp ? 'honeypot|decoy' : 'sqli|injection|query:');
+        my $esc = sub { my $s = defined $_[0] ? "$_[0]" : ''; $s =~ s/&/&amp;/g; $s =~ s/</&lt;/g; $s =~ s/>/&gt;/g; $s =~ s/"/&quot;/g; $s };
+        my $title = $is_hp ? "$opt_site_name — Honeypot Decoy Threat Feed" : "$opt_site_name — SQLi & Injection Threat Feed";
+        my @out = ('<?xml version="1.0" encoding="UTF-8"?>', '<rss version="2.0"><channel>',
+            '<title>' . $esc->($title) . '</title>',
+            '<link>' . $esc->("$opt_pub_url/") . '</link>',
+            '<description>Category-filtered real-time TrapGuard threat feed.</description>');
+        for my $r (@{$rows}[0 .. ($#{$rows} > 49 ? 49 : $#{$rows})]) {
+            my $p = TrapGuard::MasterStore::public_ip_record($r);
+            push @out, '<item><title>' . $esc->($p->{ip} . ' — ' . ($p->{last_reason} // 'probe')) . '</title>'
+                     . '<link>' . $esc->("$opt_pub_url/ip/" . $p->{ip}) . '</link>'
+                     . '<description>' . $esc->("Path: $p->{last_path}") . '</description></item>';
+        }
+        push @out, '</channel></rss>';
+        respond_cached($client, \%req_headers, 'application/rss+xml; charset=utf-8', join("\n", @out) . "\n", 120);
+        return;
+    }
     if ($path eq '/feeds/recent.xml') {
         my $rows = $store->query_blacklist(status => 'blocked', limit => 50);
         my $esc = sub { my $s = defined $_[0] ? "$_[0]" : ''; $s =~ s/&/&amp;/g; $s =~ s/</&lt;/g; $s =~ s/>/&gt;/g; $s =~ s/"/&quot;/g; $s };
