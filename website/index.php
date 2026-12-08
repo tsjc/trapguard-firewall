@@ -1264,7 +1264,7 @@ if ($path === '/feeds') {
 }
 
 if ($path === '/changelog') {
-    $clPath = dirname(__DIR__) . '/CHANGELOG.md';
+    $clPath = is_file(__DIR__ . '/data/CHANGELOG.md') ? (__DIR__ . '/data/CHANGELOG.md') : (dirname(__DIR__) . '/CHANGELOG.md');
     $clTxt  = is_file($clPath) ? (string)file_get_contents($clPath) : 'Changelog unavailable.';
     $body   = '<div class="tp-container tp-main"><div class="tp-card"><h1>TrapGuard Firewall Changelog</h1>'
             . '<pre style="white-space:pre-wrap;font-size:13px;line-height:1.55">' . htmlspecialchars($clTxt, ENT_QUOTES, 'UTF-8') . '</pre></div></div>';
