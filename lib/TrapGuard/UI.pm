@@ -604,6 +604,135 @@ sub handle_request {
                     push @alerts, { type => 'success', text => "Saved allowlist ($cnt entries). $rmsg" };
                 }
             }
+            elsif ($action eq 'disable_domain' || $action eq 'enable_domain') {
+                $tab = 'allowlist';
+                my $raw = _trim($params->{domain} // '');
+                my $dom = TrapGuard::Config::normalize_domain_pattern($raw);
+                if (!defined $dom) {
+                    push @alerts, { type => 'danger', text => "Invalid domain or wildcard pattern: '$raw' (e.g. example.com or *.staging.example.com)." };
+                }
+                else {
+                    my %set = map { lc($_) => 1 } @{$cfg->{disabled_domains} || []};
+                    if ($action eq 'disable_domain') { $set{$dom} = 1; } else { delete $set{$dom}; }
+                    $cfg->{disabled_domains} = [ sort keys %set ];
+                    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+                    my $hp_rm = ($action eq 'disable_domain')
+                        ? eval { TrapGuard::Honeypot::remove_for_disabled(config => $cfg, paths => TrapGuard::Honeypot::default_paths()) } || 0
+                        : 0;
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    my $extra = $hp_rm ? " Removed $hp_rm decoy file(s)." : '';
+                    push @alerts, {
+                        type => 'success',
+                        text => ($action eq 'disable_domain'
+                            ? "TrapGuard disabled for domain '$dom'.$extra $rmsg"
+                            : "TrapGuard re-enabled for domain '$dom'. $rmsg"),
+                    };
+                }
+            }
+            elsif ($action eq 'disable_user' || $action eq 'enable_user') {
+                $tab = 'allowlist';
+                my $raw = _trim($params->{username} // '');
+                my $usr = TrapGuard::Config::normalize_username($raw);
+                if (!defined $usr) {
+                    push @alerts, { type => 'danger', text => "Invalid cPanel / account username: '$raw'." };
+                }
+                else {
+                    my %set = map { lc($_) => 1 } @{$cfg->{disabled_users} || []};
+                    if ($action eq 'disable_user') { $set{$usr} = 1; } else { delete $set{$usr}; }
+                    $cfg->{disabled_users} = [ sort keys %set ];
+                    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+                    my $hp_rm = ($action eq 'disable_user')
+                        ? eval { TrapGuard::Honeypot::remove_for_disabled(config => $cfg, paths => TrapGuard::Honeypot::default_paths()) } || 0
+                        : 0;
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    my $extra = $hp_rm ? " Removed $hp_rm decoy file(s)." : '';
+                    push @alerts, {
+                        type => 'success',
+                        text => ($action eq 'disable_user'
+                            ? "TrapGuard disabled for account '$usr' (all domains owned by this user).$extra $rmsg"
+                            : "TrapGuard re-enabled for account '$usr'. $rmsg"),
+                    };
+                }
+            }
+            elsif ($action eq 'disable_reseller' || $action eq 'enable_reseller') {
+                $tab = 'allowlist';
+                my $raw = _trim($params->{reseller} // '');
+                my $res = TrapGuard::Config::normalize_username($raw);
+                if (!defined $res) {
+                    push @alerts, { type => 'danger', text => "Invalid WHM reseller username: '$raw'." };
+                }
+                else {
+                    my %set = map { lc($_) => 1 } @{$cfg->{disabled_resellers} || []};
+                    if ($action eq 'disable_reseller') { $set{$res} = 1; } else { delete $set{$res}; }
+                    $cfg->{disabled_resellers} = [ sort keys %set ];
+                    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+                    my $hp_rm = ($action eq 'disable_reseller')
+                        ? eval { TrapGuard::Honeypot::remove_for_disabled(config => $cfg, paths => TrapGuard::Honeypot::default_paths()) } || 0
+                        : 0;
+                    my $pa_now = TrapGuard::Config::discover_panel_user_domains();
+                    my $accts  = scalar(@{$pa_now->{by_reseller}{$res} || []});
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    my $extra = $hp_rm ? " Removed $hp_rm decoy file(s)." : '';
+                    push @alerts, {
+                        type => 'success',
+                        text => ($action eq 'disable_reseller'
+                            ? "TrapGuard disabled for WHM reseller '$res' ($accts account(s)).$extra $rmsg"
+                            : "TrapGuard re-enabled for WHM reseller '$res'. $rmsg"),
+                    };
+                }
+            }
+            elsif ($action eq 'test_webhook') {
+                $tab = 'settings';
+                my $wurl = _trim($cfg->{webhook_url} // '');
+                if ($wurl !~ m{\Ahttps?://\S+\z}i) {
+                    push @alerts, { type => 'warning', text => 'Configure and save a valid Webhook URL first.' };
+                }
+                else {
+                    require HTTP::Tiny;
+                    my $payload = TrapGuard::Config::json_codec(0)->encode({
+                        event   => 'test',
+                        text    => 'TrapGuard Firewall — Webhook test notification OK',
+                        content => 'TrapGuard Firewall — Webhook test notification OK',
+                        ts      => time(),
+                    });
+                    my $res = HTTP::Tiny->new(timeout => 5, verify_SSL => 1)->post($wurl, {
+                        headers => { 'Content-Type' => 'application/json', 'User-Agent' => "TrapGuard/$TrapGuard::Config::VERSION" },
+                        content => $payload,
+                    });
+                    push @alerts, {
+                        type => ($res->{success} ? 'success' : 'danger'),
+                        text => ($res->{success} ? "Webhook test succeeded (HTTP $res->{status})." : "Webhook test failed (HTTP $res->{status}: " . ($res->{reason} // 'error') . ")."),
+                    };
+                }
+            }
+            elsif ($action eq 'suppress_rule') {
+                $tab = 'activity';
+                my $rule = _trim($params->{rule} // '');
+                if ($rule eq '' || $rule =~ /[\r\n]/) {
+                    push @alerts, { type => 'warning', text => 'Invalid rule to suppress.' };
+                }
+                else {
+                    my $cur = TrapGuard::Config::read_text_file($paths->{exclusions_file});
+                    if ($cur !~ /^\Q$rule\E\s*$/m) {
+                        $cur .= "\n" if $cur ne '' && substr($cur, -1) ne "\n";
+                        $cur .= "$rule  # Suppressed from Activity row\n";
+                        TrapGuard::Config::write_file_atomic($paths->{exclusions_file}, $cur, 0640);
+                    }
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    push @alerts, { type => 'success', text => "Suppressed rule '$rule' via exclusions.conf. $rmsg" };
+                }
+            }
+            elsif ($action eq 'toggle_user_optout_file') {
+                $tab = 'allowlist';
+                my $cur = TrapGuard::Config::to_bool($cfg->{allow_user_optout_file});
+                $cfg->{allow_user_optout_file} = $cur ? JSON::PP::false : JSON::PP::true;
+                TrapGuard::Config::save_config($cfg, $paths->{config_file});
+                my ($rok, $rmsg) = reload_daemon($paths);
+                push @alerts, {
+                    type => 'success',
+                    text => 'cPanel/user self-service .trapguard-disable marker file ' . ($cur ? 'DISABLED' : 'ENABLED') . ". $rmsg",
+                };
+            }
             elsif ($action eq 'save_exclusions') {
                 $tab = 'allowlist';
                 my $text = $params->{exclusions_text} // '';
@@ -886,6 +1015,7 @@ sub handle_request {
         rules_text      => TrapGuard::Config::read_text_file($paths->{rules_file}),
         allowlist_text  => TrapGuard::Config::read_text_file($paths->{allowlist_file}),
         exclusions_text => TrapGuard::Config::read_text_file($paths->{exclusions_file}),
+        panel_accounts  => TrapGuard::Config::discover_panel_user_domains(),
         log_lines       => ($tab eq 'system' ? _read_log_tail($paths->{log_file}, 80) : []),
         csrf_token      => csrf_token($paths, $session_key),
         test_result     => $test_result,
@@ -1119,6 +1249,7 @@ sub render_body {
     my $refresh_svg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" style="margin-right:6px" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
     $html .= '<a href="' . $refresh_href . '" class="tg-btn tg-btn-primary" onclick="event.preventDefault();window.location.href=this.href+(this.href.indexOf(\'?\')>=0?\'&\':\'?\')+\'_r=\'+Date.now();" title="Reload latest blocks now">' . $refresh_svg . 'Refresh Blocks</a>';
     $html .= '<button type="button" id="tg-auto-refresh-btn" class="tg-btn tg-btn-ghost" onclick="tgToggleAutoRefresh()" title="Toggle automatic 15-second live refresh">Auto-Refresh: OFF</button>';
+    $html .= '<button type="button" id="tg-theme-btn" class="tg-btn tg-btn-ghost" onclick="tgToggleDark()" title="Toggle Dark / Light mode">Dark Mode</button>';
     $html .= '<form method="post" action="' . $action_u . '" class="tg-inline-form">'
            . $hid_auth
            . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
@@ -1262,7 +1393,7 @@ sub render_body {
     $html .= '</div>';
 
     $html .= '</div>';
-    $html .= '<script>(function(){var k="tg_panel_autorefresh",t=null,b=document.getElementById("tg-auto-refresh-btn");function sync(){if(!b)return;var on=sessionStorage.getItem(k)==="1";b.textContent=on?"Auto-Refresh: ON (15s)":"Auto-Refresh: OFF";b.style.borderColor=on?"#10b981":"";b.style.color=on?"#6ee7b7":"";if(t){clearInterval(t);t=null;}if(on){t=setInterval(function(){if(document.activeElement&&(document.activeElement.tagName==="INPUT"||document.activeElement.tagName==="TEXTAREA"))return;window.location.reload();},15000);}}window.tgToggleAutoRefresh=function(){sessionStorage.setItem(k,sessionStorage.getItem(k)==="1"?"0":"1");sync();};sync();})();</script>';
+    $html .= '<script>(function(){var k="tg_panel_autorefresh",t=null,b=document.getElementById("tg-auto-refresh-btn");function sync(){if(!b)return;var on=sessionStorage.getItem(k)==="1";b.textContent=on?"Auto-Refresh: ON (15s)":"Auto-Refresh: OFF";b.style.borderColor=on?"#10b981":"";b.style.color=on?"#6ee7b7":"";if(t){clearInterval(t);t=null;}if(on){t=setInterval(function(){if(document.activeElement&&(document.activeElement.tagName==="INPUT"||document.activeElement.tagName==="TEXTAREA"))return;window.location.reload();},15000);}}window.tgToggleAutoRefresh=function(){sessionStorage.setItem(k,sessionStorage.getItem(k)==="1"?"0":"1");sync();};sync();var dk="tg_ui_dark",db=document.getElementById("tg-theme-btn"),wr=document.querySelector(".tg-wrap");function syncDark(){var on=localStorage.getItem(dk)==="1";if(wr)wr.classList.toggle("tg-dark",on);if(document.body)document.body.classList.toggle("tg-dark",on);if(db)db.textContent=on?"Light Mode":"Dark Mode";}window.tgToggleDark=function(){localStorage.setItem(dk,localStorage.getItem(dk)==="1"?"0":"1");syncDark();};syncDark();})();</script>';
     return $html;
 }
 
@@ -1485,6 +1616,15 @@ sub _render_activity_tab {
                       . '<input type="hidden" name="path" value="' . html_escape($ev->{path} // '') . '">'
                       . '<button type="submit" class="tg-btn tg-btn-xs tg-btn-ghost" title="Exclude this path on this domain">Exclude Path</button></form>';
             }
+            if (($ev->{rule} // '') ne '' && ($ev->{rule} // '') !~ /\A(?:honeypot|manual|burst-scan|login-brute|auth-spray)/i) {
+                $out .= ' <form method="post" action="' . $action_u . '" class="tg-inline-form">'
+                      . $hid_auth
+                      . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+                      . '<input type="hidden" name="tab" value="activity">'
+                      . '<input type="hidden" name="action" value="suppress_rule">'
+                      . '<input type="hidden" name="rule" value="' . html_escape($ev->{rule}) . '">'
+                      . '<button type="submit" class="tg-btn tg-btn-xs tg-btn-ghost" title="Suppress this rule globally via exclusions.conf">Suppress Rule</button></form>';
+            }
         }
         else {
             $out .= '<span class="tg-muted">&mdash;</span>';
@@ -1670,6 +1810,134 @@ sub _render_allowlist_tab {
     }
     $out .= _shield_tile('Cloudflare Edges',        int($sum->{cloudflare} || 0),        TrapGuard::Config::to_bool($st->{config}{protect_cloudflare_ips}) ? 'Protected' : 'Disabled in Settings');
     $out .= '</div></div>';
+
+    # Disabled Domains, cPanel Users & WHM Resellers (Opt-Out) Card
+    my $dis_doms  = $st->{config}{disabled_domains}   || [];
+    my $dis_users = $st->{config}{disabled_users}     || [];
+    my $dis_res   = $st->{config}{disabled_resellers} || [];
+    my $pa        = $st->{panel_accounts} || { users => [], domains => [], resellers => [], by_user => {}, by_reseller => {} };
+    my $opt_file  = TrapGuard::Config::to_bool($st->{config}{allow_user_optout_file});
+
+    $out .= '<div class="tg-card tg-mb">';
+    $out .= '<div class="tg-card-head"><div>'
+          . '<h3>Disable TrapGuard for Specific Domains, cPanel Users or Resellers '
+          . '<span class="tg-badge tg-badge-info" style="margin-left:6px">' . scalar(@{$dis_res}) . ' reseller(s) &middot; ' . scalar(@{$dis_users}) . ' user(s) &middot; ' . scalar(@{$dis_doms}) . ' domain(s)</span>'
+          . '</h3>'
+          . '<p class="tg-help">Completely bypasses all TrapGuard rules, behavioral detectors, and decoy honeypots for opted-out customers or staging sites without affecting any other hosted account.</p>'
+          . '</div>'
+          . '<form method="post" action="' . $action_u . '" class="tg-inline-form">'
+          . $hid_auth
+          . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+          . '<input type="hidden" name="tab" value="allowlist">'
+          . '<input type="hidden" name="action" value="toggle_user_optout_file">'
+          . '<button type="submit" class="tg-btn ' . ($opt_file ? 'tg-btn-ok' : 'tg-btn-secondary') . '">'
+          . ($opt_file ? 'User .trapguard-disable File: ON' : 'User .trapguard-disable File: OFF')
+          . '</button></form>'
+          . '</div>';
+
+    $out .= '<div class="tg-grid-2" style="margin-bottom:12px;">';
+
+    # Disable a Domain form
+    $out .= '<div><div class="tg-card-kicker">Disable by Domain (exact or *.wildcard)</div>'
+          . '<form method="post" action="' . $action_u . '" class="tg-row-form">'
+          . $hid_auth
+          . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+          . '<input type="hidden" name="tab" value="allowlist">'
+          . '<input type="hidden" name="action" value="disable_domain">'
+          . '<input type="text" name="domain" list="tg-hosted-domains" placeholder="e.g. client-site.com or *.staging.com" class="tg-input tg-grow">'
+          . '<button type="submit" class="tg-btn tg-btn-amber">Disable Domain</button></form>';
+    if (@{$pa->{domains} || []}) {
+        $out .= '<datalist id="tg-hosted-domains">'
+              . join('', map { '<option value="' . html_escape($_) . '">' } @{$pa->{domains}})
+              . '</datalist>';
+    }
+    if (@{$dis_doms}) {
+        $out .= '<div class="tg-cf-chips" style="margin-top:8px;">';
+        for my $d (@{$dis_doms}) {
+            $out .= '<form method="post" action="' . $action_u . '" class="tg-inline-form" style="margin:2px;">'
+                  . $hid_auth
+                  . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+                  . '<input type="hidden" name="tab" value="allowlist">'
+                  . '<input type="hidden" name="action" value="enable_domain">'
+                  . '<input type="hidden" name="domain" value="' . html_escape($d) . '">'
+                  . '<button type="submit" class="tg-chip" title="Click to re-enable TrapGuard for ' . html_escape($d) . '">'
+                  . html_escape($d) . ' &times;</button></form>';
+        }
+        $out .= '</div>';
+    }
+    $out .= '</div>';
+
+    # Disable a cPanel / DirectAdmin User form
+    $out .= '<div><div class="tg-card-kicker">Disable by cPanel / DirectAdmin User (all owned domains)</div>'
+          . '<form method="post" action="' . $action_u . '" class="tg-row-form">'
+          . $hid_auth
+          . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+          . '<input type="hidden" name="tab" value="allowlist">'
+          . '<input type="hidden" name="action" value="disable_user">'
+          . '<input type="text" name="username" list="tg-hosted-users" placeholder="cPanel / account username (e.g. johndoe)" class="tg-input tg-grow">'
+          . '<button type="submit" class="tg-btn tg-btn-amber">Disable User</button></form>';
+    if (@{$pa->{users} || []}) {
+        $out .= '<datalist id="tg-hosted-users">'
+              . join('', map {
+                  my $cnt = scalar(@{$pa->{by_user}{$_} || []});
+                  '<option value="' . html_escape($_) . '">' . html_escape("$_ ($cnt domain" . ($cnt == 1 ? '' : 's') . ')') . '</option>'
+              } @{$pa->{users}})
+              . '</datalist>';
+    }
+    if (@{$dis_users}) {
+        $out .= '<div class="tg-cf-chips" style="margin-top:8px;">';
+        for my $u (@{$dis_users}) {
+            my $cnt = scalar(@{$pa->{by_user}{lc($u)} || []});
+            my $lbl = $cnt ? "$u ($cnt domains)" : $u;
+            $out .= '<form method="post" action="' . $action_u . '" class="tg-inline-form" style="margin:2px;">'
+                  . $hid_auth
+                  . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+                  . '<input type="hidden" name="tab" value="allowlist">'
+                  . '<input type="hidden" name="action" value="enable_user">'
+                  . '<input type="hidden" name="username" value="' . html_escape($u) . '">'
+                  . '<button type="submit" class="tg-chip" title="Click to re-enable TrapGuard for user ' . html_escape($u) . '">'
+                  . html_escape($lbl) . ' &times;</button></form>';
+        }
+        $out .= '</div>';
+    }
+    $out .= '</div>';
+
+    # Disable an entire WHM Reseller (all accounts & domains owned by that reseller)
+    $out .= '<div style="margin-top:12px;"><div class="tg-card-kicker">Disable by WHM Reseller (all reseller-owned accounts &amp; domains)</div>'
+          . '<form method="post" action="' . $action_u . '" class="tg-row-form">'
+          . $hid_auth
+          . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+          . '<input type="hidden" name="tab" value="allowlist">'
+          . '<input type="hidden" name="action" value="disable_reseller">'
+          . '<input type="text" name="reseller" list="tg-hosted-resellers" placeholder="WHM reseller username (e.g. opticflux)" class="tg-input tg-grow">'
+          . '<button type="submit" class="tg-btn tg-btn-amber">Disable Reseller</button></form>';
+    if (@{$pa->{resellers} || []}) {
+        $out .= '<datalist id="tg-hosted-resellers">'
+              . join('', map {
+                  my $cnt = scalar(@{$pa->{by_reseller}{$_} || []});
+                  '<option value="' . html_escape($_) . '">' . html_escape("$_ ($cnt account" . ($cnt == 1 ? '' : 's') . ')') . '</option>'
+              } @{$pa->{resellers}})
+              . '</datalist>';
+    }
+    if (@{$dis_res}) {
+        $out .= '<div class="tg-cf-chips" style="margin-top:8px;">';
+        for my $r (@{$dis_res}) {
+            my $cnt = scalar(@{$pa->{by_reseller}{lc($r)} || []});
+            my $lbl = $cnt ? "$r ($cnt accounts)" : $r;
+            $out .= '<form method="post" action="' . $action_u . '" class="tg-inline-form" style="margin:2px;">'
+                  . $hid_auth
+                  . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+                  . '<input type="hidden" name="tab" value="allowlist">'
+                  . '<input type="hidden" name="action" value="enable_reseller">'
+                  . '<input type="hidden" name="reseller" value="' . html_escape($r) . '">'
+                  . '<button type="submit" class="tg-chip" title="Click to re-enable TrapGuard for reseller ' . html_escape($r) . '">'
+                  . html_escape($lbl) . ' &times;</button></form>';
+        }
+        $out .= '</div>';
+    }
+    $out .= '</div>';
+
+    $out .= '</div>';
 
     # Quick Add Allowlist IP
     $out .= '<div class="tg-card tg-card-compact tg-mb">';
@@ -2645,6 +2913,15 @@ sub _styles {
   max-height: 420px;
   overflow-y: auto;
 }
+/* Dark mode support inside WHM / DirectAdmin / Standalone UI */
+.tg-dark, .tg-dark .tg-standalone-body { background: #0b1120 !important; color: #e2e8f0 !important; }
+.tg-dark .tg-card, .tg-dark .tg-metric, .tg-dark .tg-tabs, .tg-dark .tg-table-wrap, .tg-dark .tg-save-bar, .tg-dark .tg-empty { background: #0f172a !important; border-color: #1e293b !important; color: #e2e8f0 !important; }
+.tg-dark .tg-card h3, .tg-dark .tg-metric-val, .tg-dark .tg-shield-num, .tg-dark .tg-switch-text strong { color: #f8fafc !important; }
+.tg-dark .tg-table th, .tg-dark .tg-shield-tile, .tg-dark .tg-kv-box, .tg-dark .tg-switch-block { background: #1e293b !important; border-color: #334155 !important; color: #cbd5e1 !important; }
+.tg-dark .tg-table td { border-color: #1e293b !important; }
+.tg-dark .tg-table tbody tr:hover { background: #1e293b !important; }
+.tg-dark .tg-input, .tg-dark .tg-select { background: #0b1120 !important; border-color: #334155 !important; color: #f8fafc !important; }
+.tg-dark .tg-chip { background: #1e293b !important; border-color: #334155 !important; color: #cbd5e1 !important; }
 </style>
 CSS
 }

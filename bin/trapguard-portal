@@ -175,11 +175,106 @@ sub serve_client {
     # --- Public Machine-Readable Feeds & JSON Lookup API ---
     if ($path eq '/feeds/rules.txt' || $path eq '/feeds/rules.conf') {
         my ($txt, $meta) = $store->get_master_rules();
+        if (defined $qp->{categories} && $qp->{categories} ne '') {
+            my @want = grep { /\A[a-z0-9_\-]+\z/i } split /,/, $qp->{categories};
+            $txt = TrapGuard::MasterStore::filter_rules_by_categories($txt, \@want) if @want;
+        }
         respond($client, 200, 'text/plain; charset=utf-8', $txt, [
             'Access-Control-Allow-Origin: *',
             'Cache-Control: public, max-age=300',
             ($meta->{sha256} ? ('ETag: "' . $meta->{sha256} . '"') : ()),
         ]);
+        return;
+    }
+    if ($path eq '/feeds/delta.json') {
+        my $since = int($qp->{since} || 0);
+        my $items = $store->export_delta_since($since);
+        my $json  = JSON::PP->new->utf8->canonical->pretty->encode({
+            service => $opt_site_name,
+            since   => $since,
+            now     => time(),
+            count   => scalar(@{$items}),
+            items   => $items,
+        });
+        respond_cached($client, \%req_headers, 'application/json; charset=utf-8', $json, 30);
+        return;
+    }
+    if ($path eq '/feeds/cloudflare-list.csv') {
+        my $ips = $store->export_active_ips();
+        my $txt = join("\n", map { "$_,TrapGuard Active Threat" } @{$ips}) . (@{$ips} ? "\n" : '');
+        respond_cached($client, \%req_headers, 'text/csv; charset=utf-8', $txt, 60);
+        return;
+    }
+    if ($path eq '/feeds/suricata.list') {
+        my $rows = $store->query_blacklist(status => 'blocked', limit => 5000);
+        my $txt  = "# $opt_site_name — Suricata/Snort IP Reputation List (ip,category_id,score)\n"
+                 . join("\n", map { "$_->{ip},1," . int($_->{risk_score} || 85) } @{$rows}) . "\n";
+        respond_cached($client, \%req_headers, 'text/plain; charset=utf-8', $txt, 60);
+        return;
+    }
+    if ($path eq '/feeds/siem-sentinel.csv') {
+        my $rows = $store->query_blacklist(status => 'blocked', limit => 5000);
+        my @lines = ('indicator,type,confidence,tlp,description,last_seen');
+        for my $r (@{$rows}) {
+            my $p = TrapGuard::MasterStore::public_ip_record($r);
+            my $t = (index($p->{ip}, ':') >= 0) ? 'ipv6-addr' : 'ipv4-addr';
+            my $desc = join('; ', @{$p->{categories} || []});
+            $desc =~ s/"/""/g;
+            push @lines, sprintf('"%s","%s",%d,"TLP:CLEAR","%s","%s"', $p->{ip}, $t, int($p->{risk_score} || 80), $desc, ($p->{last_seen} // ''));
+        }
+        respond_cached($client, \%req_headers, 'text/csv; charset=utf-8', join("\n", @lines) . "\n", 60);
+        return;
+    }
+    if ($path eq '/feeds/subnets.txt') {
+        my $cidrs = $store->export_hostile_cidrs(12);
+        my $txt = "# $opt_site_name — High-density hostile /24 subnets (>= 12 blocked IPs: " . scalar(@{$cidrs}) . ")\n"
+                . (@{$cidrs} ? (join("\n", @{$cidrs}) . "\n") : '');
+        respond_cached($client, \%req_headers, 'text/plain; charset=utf-8', $txt, 120);
+        return;
+    }
+    if ($path eq '/feeds/honeypot-only.txt' || $path eq '/feeds/cve-rce-only.txt' || $path eq '/feeds/login-brute.txt') {
+        my $rx = $path eq '/feeds/honeypot-only.txt' ? 'honeypot|decoy'
+               : $path eq '/feeds/cve-rce-only.txt'  ? 'rce|cve|webshell|injection|sqli'
+               :                                       'login|brute|xmlrpc|auth-spray';
+        my $rows = $store->export_by_category($rx);
+        my $txt  = "# $opt_site_name — Category Feed ($path, " . scalar(@{$rows}) . " IPs)\n"
+                 . join("\n", map { $_->{ip} } @{$rows}) . (@{$rows} ? "\n" : '');
+        respond_cached($client, \%req_headers, 'text/plain; charset=utf-8', $txt, 60);
+        return;
+    }
+    if ($path eq '/feeds/ai-agents.json') {
+        my $rows = $store->export_by_category('ai|artex|norma|pentestgpt|hexstrike|strix|cai-agent|scanner');
+        my @pub  = map { TrapGuard::MasterStore::public_ip_record($_) } @{$rows};
+        my $json = JSON::PP->new->utf8->canonical->pretty->encode({
+            service => $opt_site_name,
+            feed    => 'ai-agents',
+            count   => scalar(@pub),
+            items   => \@pub,
+        });
+        respond_cached($client, \%req_headers, 'application/json; charset=utf-8', $json, 60);
+        return;
+    }
+    if ($path eq '/schemas/event.v1.json') {
+        my $schema = JSON::PP->new->utf8->canonical->pretty->encode({
+            '$schema'  => 'https://json-schema.org/draft/2020-12/schema',
+            '$id'      => "$opt_pub_url/schemas/event.v1.json",
+            title      => 'TrapGuard Block Event v1',
+            type       => 'object',
+            required   => ['ip', 'rule', 'action', 'ts', 'source', 'log_source_hash', 'log_excerpt'],
+            properties => {
+                ip              => { type => 'string', description => 'Normalized IPv4 or IPv6 attacker address' },
+                rule            => { type => 'string', description => 'Matched static or behavioral rule identifier' },
+                action          => { type => 'string', enum => ['permanent', 'temporary', 'dry_run'] },
+                ts              => { type => 'integer', description => 'UTC epoch timestamp' },
+                path            => { type => 'string', description => 'Privacy-sanitized request path' },
+                method          => { type => 'string' },
+                status          => { type => 'integer' },
+                source          => { type => 'string', const => 'logwatcher' },
+                log_source_hash => { type => 'string', pattern => '^[0-9a-f]{64}$' },
+                log_excerpt     => { type => 'string', description => 'Privacy-sanitized raw access-log evidence line' },
+            },
+        });
+        respond_cached($client, \%req_headers, 'application/schema+json; charset=utf-8', $schema, 3600);
         return;
     }
     if ($path eq '/feeds/rules.json') {
@@ -282,6 +377,35 @@ sub serve_client {
         my $txt = "# $opt_site_name — hostile /24 subnets (>= 3 blocked IPs: " . scalar(@{$cidrs}) . " CIDRs)\n"
                 . (@{$cidrs} ? (join("\n", @{$cidrs}) . "\n") : '');
         respond($client, 200, 'text/plain; charset=utf-8', $txt, ['Access-Control-Allow-Origin: *', 'Cache-Control: public, max-age=120']);
+        return;
+    }
+    if ($path eq '/feeds/top-rules.json') {
+        my $top = $store->top_rules(20);
+        my $json = TrapGuard::Config::json_codec(1)->encode({
+            service => $opt_site_name,
+            count   => scalar(@{$top}),
+            rules   => $top,
+        });
+        respond_cached($client, \%req_headers, 'application/json; charset=utf-8', $json, 60);
+        return;
+    }
+    if ($path eq '/feeds/honeypot.xml' || $path eq '/feeds/sqli.xml') {
+        my $is_hp = ($path eq '/feeds/honeypot.xml') ? 1 : 0;
+        my $rows  = $store->export_by_category($is_hp ? 'honeypot|decoy' : 'sqli|injection|query:');
+        my $esc = sub { my $s = defined $_[0] ? "$_[0]" : ''; $s =~ s/&/&amp;/g; $s =~ s/</&lt;/g; $s =~ s/>/&gt;/g; $s =~ s/"/&quot;/g; $s };
+        my $title = $is_hp ? "$opt_site_name — Honeypot Decoy Threat Feed" : "$opt_site_name — SQLi & Injection Threat Feed";
+        my @out = ('<?xml version="1.0" encoding="UTF-8"?>', '<rss version="2.0"><channel>',
+            '<title>' . $esc->($title) . '</title>',
+            '<link>' . $esc->("$opt_pub_url/") . '</link>',
+            '<description>Category-filtered real-time TrapGuard threat feed.</description>');
+        for my $r (@{$rows}[0 .. ($#{$rows} > 49 ? 49 : $#{$rows})]) {
+            my $p = TrapGuard::MasterStore::public_ip_record($r);
+            push @out, '<item><title>' . $esc->($p->{ip} . ' — ' . ($p->{last_reason} // 'probe')) . '</title>'
+                     . '<link>' . $esc->("$opt_pub_url/ip/" . $p->{ip}) . '</link>'
+                     . '<description>' . $esc->("Path: $p->{last_path}") . '</description></item>';
+        }
+        push @out, '</channel></rss>';
+        respond_cached($client, \%req_headers, 'application/rss+xml; charset=utf-8', join("\n", @out) . "\n", 120);
         return;
     }
     if ($path eq '/feeds/recent.xml') {

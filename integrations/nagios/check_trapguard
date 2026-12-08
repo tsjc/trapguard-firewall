@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Nagios / Icinga / Sensu monitoring plugin for TrapGuard Firewall
+# Exit codes: 0=OK, 1=WARNING, 2=CRITICAL, 3=UNKNOWN
+set -euo pipefail
+
+CTL="${TRAPGUARD_CTL:-/usr/local/bin/trapguard-ctl}"
+if [[ ! -x "$CTL" ]]; then
+    echo "UNKNOWN: trapguard-ctl not found at $CTL"
+    exit 3
+fi
+
+exec "$CTL" health

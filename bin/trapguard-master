@@ -209,6 +209,31 @@ sub serve_client {
         return;
     }
 
+    # 1c. Zero-downtime Server Token Rotation (exchanges current valid token for a new tgs_... + HMAC secret)
+    if ($path eq '/api/v1/token/rotate') {
+        if ($method ne 'POST') {
+            http_response($client, 405, 'application/json', '{"ok":false,"error":"method_not_allowed"}' . "\n");
+            return;
+        }
+        my $auth = _auth_agent($req, $peer_ip, 1);
+        if (!$auth->{ok}) {
+            http_response($client, $auth->{http_code} || 401, 'application/json',
+                JSON::PP->new->utf8->canonical->encode({ ok => JSON::PP::false, error => $auth->{error} }) . "\n");
+            return;
+        }
+        my ($sig_ok, $sig_err) = $store->verify_request_signature($auth, $req->{body}, $req->{headers}, $peer_ip);
+        if (!$sig_ok) {
+            http_response($client, 401, 'application/json',
+                JSON::PP->new->utf8->canonical->encode({ ok => JSON::PP::false, error => $sig_err }) . "\n");
+            return;
+        }
+        my $res  = $store->rotate_server_token($auth, remote_addr => $peer_ip);
+        my $code = delete $res->{http_code} || ($res->{ok} ? 200 : 400);
+        $res->{ok} = $res->{ok} ? JSON::PP::true : JSON::PP::false;
+        http_response($client, $code, 'application/json', JSON::PP->new->utf8->canonical->encode($res) . "\n");
+        return;
+    }
+
     # 2. Agent API: ping, check-in, & event ingestion (per-install token OR legacy agent_key)
     if ($path eq '/api/v1/ping') {
         my $auth = _auth_agent($req, $peer_ip, 1);

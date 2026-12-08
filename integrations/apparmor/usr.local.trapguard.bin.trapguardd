@@ -1,0 +1,38 @@
+# AppArmor confinement profile for TrapGuard Firewall daemon (Ubuntu / Debian)
+# Install: cp usr.local.trapguard.bin.trapguardd /etc/apparmor.d/ && apparmor_parser -r /etc/apparmor.d/usr.local.trapguard.bin.trapguardd
+#include <tunables/global>
+
+/usr/local/trapguard/bin/trapguardd {
+  #include <abstractions/base>
+  #include <abstractions/perl>
+  #include <abstractions/nameservice>
+
+  capability net_admin,
+  capability dac_read_search,
+
+  /usr/local/trapguard/** r,
+  /etc/trapguard/** r,
+  /etc/csf/** r,
+  /etc/imunify360/whitelist/** r,
+  /var/lib/trapguard/** rwk,
+  /var/log/trapguard/** rwk,
+  /run/trapguard.pid* rwk,
+
+  # Read-only access to web server access logs
+  /var/log/nginx/** r,
+  /var/log/apache2/** r,
+  /var/log/httpd/** r,
+  /etc/apache2/logs/** r,
+  /usr/local/lsws/logs/** r,
+
+  # Native firewall binaries
+  /usr/sbin/csf Ux,
+  /usr/sbin/nft Ux,
+  /usr/sbin/ipset Ux,
+  /usr/sbin/iptables Ux,
+  /usr/sbin/ip6tables Ux,
+  /usr/sbin/ufw Ux,
+  /usr/bin/firewall-cmd Ux,
+  /usr/bin/fail2ban-client Ux,
+  /usr/bin/imunify360-agent Ux,
+}

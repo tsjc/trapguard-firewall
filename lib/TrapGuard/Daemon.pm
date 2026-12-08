@@ -43,8 +43,12 @@ sub new {
         matched_lines   => 0,
         blocked_count   => 0,
         protected_skips => 0,
+        disabled_skips  => 0,
         rate_limited    => 0,
         cooldown_skips  => 0,
+        _disabled_domains => [],
+        _disabled_users   => {},
+        _domain_to_user   => {},
         subnet_bursts   => 0,
         login_brutes    => 0,
         auth_sprays     => 0,
@@ -55,6 +59,16 @@ sub new {
         _login_brute    => {},
         _auth_spray     => {},
         _cross_domain   => {},
+        _error_ratio    => {},
+        _entropy_fuzz   => {},
+        _graphql_abuse  => {},
+        _slowloris_408  => {},
+        _nginx_499      => {},
+        _wp_flood       => {},
+        _idor_enum      => {},
+        _wp_plugin_enum => {},
+        _custom_log_re  => undef,
+        _disk_full      => 0,
         _domain_counts  => {},
         _rule_counts    => {},
         _idle_streak    => 0,
@@ -92,17 +106,110 @@ sub new {
 
 my $MAX_LOG_BYTES = 20 * 1024 * 1024;    # Built-in 20 MiB safety cap on trapguard.log
 
+sub format_cef {
+    my (%ev) = @_;
+    my $sev  = defined $ev{severity_num} ? int($ev{severity_num}) : 7;
+    my $sig  = $ev{rule} // $ev{event} // 'trapguard';
+    my $name = $ev{title} // "TrapGuard $sig";
+    for ($sig, $name) { s/([|\\])/\\$1/g; s/[\r\n]/ /g; }
+    my @ext;
+    push @ext, "src=$ev{ip}"            if defined $ev{ip}     && $ev{ip} ne '';
+    push @ext, "request=$ev{path}"      if defined $ev{path}   && $ev{path} ne '';
+    push @ext, "requestMethod=$ev{method}" if defined $ev{method} && $ev{method} ne '';
+    push @ext, "act=$ev{action}"        if defined $ev{action} && $ev{action} ne '';
+    push @ext, "cs1=$ev{rule} cs1Label=Rule" if defined $ev{rule} && $ev{rule} ne '';
+    push @ext, "cs2=$ev{mitre} cs2Label=MITRE" if defined $ev{mitre} && $ev{mitre} ne '';
+    push @ext, "cn1=$ev{score} cn1Label=ThreatScore" if defined $ev{score};
+    push @ext, "msg=$ev{message}"       if defined $ev{message} && $ev{message} ne '';
+    return sprintf("CEF:0|TrapGuard|Firewall|%s|%s|%s|%d|%s",
+        $TrapGuard::Config::VERSION, $sig, $name, $sev, join(' ', @ext));
+}
+
+sub shannon_entropy {
+    my ($str) = @_;
+    return 0.0 unless defined $str && length($str) > 0;
+    my $len = length($str);
+    my %freq;
+    $freq{substr($str, $_, 1)}++ for 0 .. $len - 1;
+    my $ent = 0.0;
+    for my $c (values %freq) {
+        my $p = $c / $len;
+        $ent -= $p * (log($p) / log(2));
+    }
+    return $ent;
+}
+
+sub mitre_for_rule {
+    my ($rule, $type) = @_;
+    my $r = lc($rule // '');
+    my $t = lc($type // '');
+    return 'T1110.004' if $t eq 'login_brute' || $t eq 'auth_spray' || $r =~ /login-brute|xmlrpc-brute|auth-spray/;
+    return 'T1595.003' if $t eq 'burst_scan' || $t eq 'cross_domain_scan' || $t eq 'entropy_fuzz' || $t eq 'wp_plugin_enum' || $r =~ /burst-scan|entropy-fuzz/;
+    return 'T1595.002' if $t eq 'user_agent' || $r =~ /\Aua:/;
+    return 'T1190'     if $t eq 'query' || $r =~ /query:|eval-stdin|_ignition|actuator|jndi|cve/;
+    return 'T1552.001' if $r =~ /\.env|id_rsa|credentials|secret|kubeconfig|htpasswd|wp-config/;
+    return 'T1498'     if $t eq 'slowloris_408' || $t eq 'wp_flood' || $r =~ /slowloris|wp-ajax-flood|wp-comment-flood/;
+    return 'T1087'     if $t eq 'idor_enum' || $t eq 'graphql_abuse' || $r =~ /idor|graphql/;
+    return 'T1036'     if $t eq 'fake_crawler' || $r =~ /fake-crawler/;
+    return 'T1190';
+}
+
+sub score_event {
+    my ($entry, $match) = @_;
+    my $score = 50;
+    my $type  = $match->{type} // '';
+    my $rule  = $match->{rule} // '';
+    my $sev   = lc($match->{severity} // '');
+    $score = 98 if $type eq 'honeypot';
+    $score = 95 if $type eq 'query' || $rule =~ /eval-stdin|_ignition|jndi|cve/i;
+    $score = 92 if $type eq 'fake_crawler' || $type eq 'method_anomaly';
+    $score = 88 if $type eq 'login_brute' || $type eq 'auth_spray' || $type eq 'cross_domain_scan';
+    $score = 85 if $type eq 'user_agent' || $rule =~ /\.env|id_rsa|wp-config/i;
+    $score = 80 if $type eq 'burst_scan' || $type eq 'subnet_burst' || $type eq 'entropy_fuzz' || $type eq 'error_ratio';
+    $score = 78 if $type eq 'graphql_abuse' || $type eq 'idor_enum' || $type eq 'wp_plugin_enum' || $type eq 'slowloris_408' || $type eq 'wp_flood';
+    $score = 96 if $sev eq 'critical';
+    $score = 88 if $sev eq 'high' && $score < 88;
+    $score += 5 if ($entry->{status} || 0) == 404 || ($entry->{status} || 0) == 403;
+    $score = 100 if $score > 100;
+    return $score;
+}
+
 sub log_msg {
-    my ($self, $level, $msg) = @_;
+    my ($self, $level, $msg, $extra) = @_;
     my $cfg_level = ($self->{config} && $self->{config}{log_level}) || 'info';
     return if ($LOG_LEVELS{$level} // 20) < ($LOG_LEVELS{$cfg_level} // 20);
 
-    my $ts   = strftime('%Y-%m-%d %H:%M:%S', gmtime(CORE::time()));
-    my $line = sprintf("[%s UTC] [%s] %s\n", $ts, uc($level), $msg);
+    my $now  = CORE::time();
+    my $ts   = strftime('%Y-%m-%d %H:%M:%S', gmtime($now));
+    my $fmt  = lc(($self->{config} && $self->{config}{log_format}) || 'text');
+    my $line;
+    if ($fmt eq 'json') {
+        my %obj = (
+            '@timestamp' => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($now)),
+            level        => lc($level),
+            message      => $msg,
+            service      => 'trapguardd',
+            (ref($extra) eq 'HASH' ? %{$extra} : ()),
+        );
+        $line = JSON::PP->new->utf8->canonical->encode(\%obj) . "\n";
+    }
+    elsif ($fmt eq 'cef') {
+        $line = format_cef(
+            event   => lc($level),
+            title   => "TrapGuard " . uc($level),
+            message => $msg,
+            (ref($extra) eq 'HASH' ? %{$extra} : ()),
+        ) . "\n";
+    }
+    else {
+        $line = sprintf("[%s UTC] [%s] %s\n", $ts, uc($level), $msg);
+    }
 
     if ($self->{foreground}) {
         print STDERR $line;
     }
+
+    return if $self->{_disk_full} && $level ne 'error';
 
     my $log_file = $self->{paths}{log_file};
     if (defined $log_file && $log_file ne '') {
@@ -175,15 +282,26 @@ sub load_all {
     $self->{_dyn_allow_ips} = $self->_resolve_allow_hostnames($cfg->{allow_hostnames});
     $self->{_last_dns_allow} = CORE::time();
 
+    $self->{_custom_log_re} = undef;
+    if (defined $cfg->{custom_log_regex} && $cfg->{custom_log_regex} ne '' && $cfg->{custom_log_regex} !~ /\(\?\??\{/) {
+        my $re = eval { qr/$cfg->{custom_log_regex}/ };
+        $self->{_custom_log_re} = $re if defined $re;
+    }
+
+    # Build per-domain & per-cPanel/DirectAdmin-user opt-out index (bypasses ALL detection layers!)
+    $self->_load_disabled_sites($cfg);
+
     $self->{ip_guard} = TrapGuard::IP->new(
         ignore_private_ips      => TrapGuard::Config::to_bool($cfg->{ignore_private_ips}),
         respect_csf_lists       => TrapGuard::Config::to_bool($cfg->{respect_csf_lists}),
         protect_cloudflare_ips  => TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips}),
         protect_search_crawlers => defined $cfg->{protect_search_crawlers} ? TrapGuard::Config::to_bool($cfg->{protect_search_crawlers}) : 1,
+        protect_cdn_webhooks    => defined $cfg->{protect_cdn_webhooks} ? TrapGuard::Config::to_bool($cfg->{protect_cdn_webhooks}) : 1,
         cloudflare_file         => $paths->{cloudflare_file},
         crawler_file            => File::Spec->catfile($paths->{data_dir}, 'crawler_ips.conf'),
         csf_list_files          => $cfg->{csf_list_files},
         allowlist_file          => $paths->{allowlist_file},
+        allowlist_dir           => $paths->{allowlist_dir},
         extra_allowlist         => $self->{_dyn_allow_ips},
         (defined $self->{server_ip_files} ? (server_ip_files => $self->{server_ip_files}) : ()),
     );
@@ -192,10 +310,17 @@ sub load_all {
     $self->{rules} = TrapGuard::RuleEngine->new(
         case_insensitive    => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
         rules_file          => $paths->{rules_file},
+        rules_dir           => $paths->{rules_dir},
         master_rules_file   => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        master_shadow_file  => File::Spec->catfile($paths->{data_dir}, 'master_shadow_rules.json'),
         exclusions_file     => $paths->{exclusions_file},
+        exclusions_dir      => $paths->{exclusions_dir},
         disabled_categories => $cfg->{disabled_categories},
         enabled_categories  => $cfg->{enabled_categories},
+        shadow_categories   => $cfg->{shadow_categories},
+        domain_categories   => $cfg->{domain_categories},
+        ignore_paths        => $cfg->{ignore_paths},
+        ignore_user_agents  => $cfg->{ignore_user_agents},
     );
     my @mst = ($paths->{master_rules_file} && -f $paths->{master_rules_file}) ? stat($paths->{master_rules_file}) : ();
     $self->{_master_rule_mt} = @mst ? $mst[9] : 0;
@@ -242,8 +367,12 @@ sub load_all {
             watch_dirs     => $cfg->{watch_dirs},
             watch_files    => $cfg->{watch_files},
             max_open_files => $cfg->{max_open_files},
+            offsets_file   => $paths->{offsets_file},
             logger         => $logger,
         );
+        if (TrapGuard::Config::to_bool($cfg->{persist_offsets})) {
+            $self->{watcher}->load_offsets($paths->{offsets_file});
+        }
         $self->{watcher}->discover(seek_eof => 1);
     }
     else {
@@ -268,7 +397,7 @@ sub load_all {
         $self->{watcher}->watched_count(),
     ));
 
-    $self->write_status();
+    $self->write_status(force => 1);
     return 1;
 }
 
@@ -286,8 +415,36 @@ sub process_line {
         return { ok => 1, status => 'paused', remaining_sec => ($paused_until - $now) };
     }
 
-    my $entry = TrapGuard::LogParser::parse_line($line, $source_path);
+    my $entry = TrapGuard::LogParser::parse_line($line, $source_path, $self->{_custom_log_re});
+    if (!$entry && TrapGuard::Config::to_bool($self->{config}{auth_log_enabled})) {
+        my $aev = TrapGuard::LogParser::parse_auth_line($line, $source_path);
+        if ($aev) {
+            my $akey = "$aev->{proto}:$aev->{ip}";
+            my $arr  = $self->{_auth_log_hits}{$akey} ||= [];
+            @{$arr} = grep { ($now - $_) <= 120 } @{$arr};
+            push @{$arr}, $now;
+            my $lim = int($self->{config}{auth_log_threshold} || 10);
+            if (scalar(@{$arr}) >= $lim) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_auth_log_hits}{$akey};
+                $self->{matched_lines}++;
+                return $self->_dispatch_block(
+                    { ip => $aev->{ip}, domain => 'auth-' . $aev->{proto}, method => uc($aev->{proto}), target => "/$aev->{proto}-auth", status => 401, user_agent => '' },
+                    { rule => "auth-log-brute:$aev->{proto}:${cnt}/120s", type => 'auth_spray', path => "/$aev->{proto}-auth" },
+                    bypass_threshold => 1, raw_line => $line, source_path => $source_path,
+                );
+            }
+        }
+        return undef;
+    }
     return undef unless $entry;
+
+    # Per-Domain & Per-cPanel-User Opt-Out: completely bypass TrapGuard (static rules,
+    # honeypot, method anomaly, fake-crawler & all behavioral detectors) for disabled sites/accounts!
+    if (my $dis_reason = $self->is_site_disabled($entry, $source_path)) {
+        $self->{disabled_skips}++;
+        return { ok => 1, status => 'disabled_site', domain => ($entry->{domain} // ''), reason => $dis_reason };
+    }
 
     # Track per-minute IP share for Reverse-Proxy Collapse Guard
     if (TrapGuard::Config::to_bool($self->{config}{proxy_collapse_guard})) {
@@ -304,6 +461,20 @@ sub process_line {
     }
 
     if ($entry->{status} && $self->{_ignore_status}{$entry->{status}}) {
+        return undef;
+    }
+
+    # Fast static-extension short-circuit (70%+ of legitimate traffic):
+    # Skip 200/304 GET/HEAD requests for static media/fonts with no query string & standard Mozilla UA
+    # when no JA3/JA4 rules are configured.
+    if (TrapGuard::Config::to_bool($self->{config}{fast_static_skip})
+        && (($entry->{status} || 0) == 200 || ($entry->{status} || 0) == 304)
+        && (($entry->{method} // '') eq 'GET' || ($entry->{method} // '') eq 'HEAD')
+        && index($entry->{target}, '?') < 0
+        && $entry->{target} =~ /\.(?:webp|woff2?|png|jpe?g|gif|svg|ico|mp4|webm|avif|css)\z/i
+        && ($entry->{user_agent} // '') =~ /\AMozilla\/5\.0\b/
+        && !%{$self->{rules}{_ja3_map} || {}} && !%{$self->{rules}{_ja4_map} || {}})
+    {
         return undef;
     }
 
@@ -340,6 +511,9 @@ sub process_line {
         $claimed = 'Googlebot' if $entry->{user_agent} =~ /\bGooglebot\b/i && $entry->{user_agent} !~ /Googlebot-Image|AdsBot/i;
         $claimed = 'Bingbot'   if !$claimed && $entry->{user_agent} =~ /\bbingbot\b/i;
         $claimed = 'YandexBot' if !$claimed && $entry->{user_agent} =~ /\bYandexBot\b/i;
+        $claimed = 'Applebot'  if !$claimed && $entry->{user_agent} =~ /\bApplebot\b/i;
+        $claimed = 'GPTBot'    if !$claimed && $entry->{user_agent} =~ /\bGPTBot\b/i;
+        $claimed = 'ClaudeBot' if !$claimed && $entry->{user_agent} =~ /\bClaudeBot\b/i;
         if ($claimed ne '' && !TrapGuard::IP::is_search_crawler_ip($entry->{ip}, $self->{ip_guard}{crawler_file})) {
             $self->{matched_lines}++;
             return $self->_dispatch_block(
@@ -372,14 +546,57 @@ sub process_line {
         }
     }
 
-    # Fast path: check rules (path, query-string, and scanner User-Agent) reusing pre-normalized path!
-    my $match = $self->{rules}->match_fast($entry->{target}, $entry->{domain}, $entry->{user_agent}, $norm_path_pre, $basename_pre);
+    # Fast path: check rules (path, query-string, JA3/JA4, method/status scopes, and scanner User-Agent) reusing pre-normalized path!
+    my $match = $self->{rules}->match_fast($entry->{target}, $entry->{domain}, $entry->{user_agent}, $norm_path_pre, $basename_pre, $entry->{method}, $entry->{status}, $entry->{ja3}, $entry->{ja4});
+
+    # Shadow category mode: log match cleanly without banning!
+    if ($match && $match->{shadow}) {
+        $self->{matched_lines}++;
+        $self->log_msg('info', sprintf(
+            'SHADOW MATCH (category=%s) IP %s (domain=%s, path=%s, rule=%s) — logged only',
+            ($match->{category} // 'custom'), $entry->{ip}, $entry->{domain}, $match->{path}, $match->{rule},
+        ), { ip => $entry->{ip}, rule => $match->{rule}, action => 'shadow', path => $match->{path} });
+        return { ok => 1, status => 'shadow', ip => $entry->{ip}, rule => $match->{rule}, category => $match->{category} };
+    }
 
     # Behavioral zero-false-positive detectors (only evaluated when no static rule matched)
     my $is_burst = 0;
     if (!$match) {
+        # Track 4xx-to-2xx error ratio anomaly (flags IPs with >=90% 4xx across >=25 unique non-asset paths in 120s)
+        if (TrapGuard::Config::to_bool($self->{config}{error_ratio_enabled}) && $entry->{status}) {
+            my $is_static_asset = ($norm_path_pre =~ /\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm)\z/i) ? 1 : 0;
+            my $er = $self->{_error_ratio}{$entry->{ip}} ||= { err => {}, ok => 0, last_ts => $now };
+            if (($now - ($er->{last_ts} || 0)) > 120) {
+                $er->{err} = {};
+                $er->{ok}  = 0;
+            }
+            $er->{last_ts} = $now;
+            if (!$is_static_asset && $entry->{status} >= 400 && $entry->{status} < 500) {
+                $er->{err}{$norm_path_pre} = $now if scalar(keys %{$er->{err}}) < 100 || exists $er->{err}{$norm_path_pre};
+            }
+            elsif ($entry->{status} >= 200 && $entry->{status} < 400) {
+                $er->{ok}++;
+            }
+            my $min_p = int($self->{config}{error_ratio_min_paths} || 25);
+            my $err_n = scalar(keys %{$er->{err}});
+            if ($err_n >= $min_p) {
+                my $tot = $err_n + $er->{ok};
+                my $pct = $tot > 0 ? int(($err_n * 100) / $tot) : 0;
+                my $req_pct = int($self->{config}{error_ratio_threshold} || 90);
+                if ($pct >= $req_pct) {
+                    delete $self->{_error_ratio}{$entry->{ip}};
+                    $is_burst = 1;
+                    $match = {
+                        rule => "error-ratio:${pct}pct-over-${err_n}-paths",
+                        type => 'error_ratio',
+                        path => $norm_path_pre,
+                    };
+                }
+            }
+        }
+
         # 2a. Credential-Stuffing / Login & XML-RPC POST Brute-Force Detector
-        if (TrapGuard::Config::to_bool($self->{config}{login_brute_enabled})
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{login_brute_enabled})
             && ($entry->{method} // '') eq 'POST'
             && $norm_path_pre =~ m{\A(?:/[A-Za-z0-9._\-]+)?/(wp-login\.php|xmlrpc\.php|administrator/index\.php|user/login|login)\z}i)
         {
@@ -491,7 +708,286 @@ sub process_line {
                     };
                 }
             }
+
+            # IPv6 /64 prefix-level coordinated burst detector (stops IPv6 rotation floods)
+            if (!$match && TrapGuard::Config::to_bool($self->{config}{ipv6_subnet_burst_enabled})
+                && index($entry->{ip}, ':') >= 0)
+            {
+                my $p64 = TrapGuard::IP::ipv6_prefix64($entry->{ip});
+                if (defined $p64) {
+                    my $swin    = int($self->{config}{subnet_burst_window_sec} || 60);
+                    my $sthresh = int($self->{config}{subnet_burst_threshold}  || 6);
+                    my $sb = $self->{_subnet_burst}{$p64} ||= { ips => {}, last_ts => $now };
+                    $sb->{last_ts} = $now;
+                    $sb->{ips}{$entry->{ip}} = $now;
+                    my $scut = $now - $swin;
+                    for my $k (keys %{$sb->{ips}}) { delete $sb->{ips}{$k} if $sb->{ips}{$k} < $scut; }
+                    if (scalar(keys %{$sb->{ips}}) >= $sthresh) {
+                        my $cnt = scalar(keys %{$sb->{ips}});
+                        $self->{subnet_bursts}++;
+                        $is_burst = 1;
+                        $match = {
+                            rule => "burst-scan:ipv6-64-${cnt}-ips/${swin}s",
+                            type => 'subnet_burst',
+                            path => $norm_path,
+                        };
+                    }
+                }
+            }
+
+            # 2d. URL Path Shannon Entropy Fuzzing Detector (high-entropy randomized 404 wordlists; skips static hashed assets)
+            if (!$match && TrapGuard::Config::to_bool($self->{config}{entropy_fuzz_enabled})
+                && ($entry->{status} || 0) == 404
+                && length($basename_pre) >= 12
+                && $basename_pre !~ /\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm)\z/i
+                && shannon_entropy($basename_pre) >= 3.8)
+            {
+                my $ef = $self->{_entropy_fuzz}{$entry->{ip}} ||= { paths => {}, last_ts => $now };
+                $ef->{last_ts} = $now;
+                $ef->{paths}{$norm_path_pre} = $now;
+                my $cut = $now - 60;
+                for my $p (keys %{$ef->{paths}}) { delete $ef->{paths}{$p} if $ef->{paths}{$p} < $cut; }
+                my $eth = int($self->{config}{entropy_fuzz_threshold} || 10);
+                if (scalar(keys %{$ef->{paths}}) >= $eth) {
+                    my $cnt = scalar(keys %{$ef->{paths}});
+                    delete $self->{_entropy_fuzz}{$entry->{ip}};
+                    $is_burst = 1;
+                    $match = {
+                        rule => "entropy-fuzz:${cnt}-paths/60s",
+                        type => 'entropy_fuzz',
+                        path => $norm_path_pre,
+                    };
+                }
+            }
         }
+
+        # 2e. GraphQL Introspection & Batching Abuse Detector
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{graphql_abuse_enabled})
+            && $norm_path_pre =~ m{/(?:graphql|api/graphql|v\d+/graphql)\z}i
+            && (($entry->{target} // '') =~ /__schema|__type|IntrospectionQuery/i || (($entry->{method} // '') eq 'POST' && ($entry->{status} || 0) == 400)))
+        {
+            my $arr = $self->{_graphql_abuse}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            my $lim = int($self->{config}{graphql_abuse_threshold} || 6);
+            if (scalar(@{$arr}) >= $lim) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_graphql_abuse}{$entry->{ip}};
+                $is_burst = 1;
+                $match = {
+                    rule => "graphql-abuse:${cnt}-probes/60s",
+                    type => 'graphql_abuse',
+                    path => $norm_path_pre,
+                };
+            }
+        }
+
+        # 2f. Slowloris HTTP 408 Request Timeout Flood & NGINX 499 Client-Closed-Early Scanner Burst
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{slowloris_408_enabled})
+            && ($entry->{status} || 0) == 408)
+        {
+            my $arr = $self->{_slowloris_408}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            my $lim = int($self->{config}{slowloris_408_threshold} || 15);
+            if (scalar(@{$arr}) >= $lim) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_slowloris_408}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "slowloris-408:${cnt}/60s", type => 'slowloris_408', path => $norm_path_pre };
+            }
+        }
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{nginx_499_enabled})
+            && ($entry->{status} || 0) == 499)
+        {
+            my $arr = $self->{_nginx_499}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            my $lim = int($self->{config}{nginx_499_threshold} || 25);
+            if (scalar(@{$arr}) >= $lim) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_nginx_499}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "nginx-499-burst:${cnt}/60s", type => 'nginx_499', path => $norm_path_pre };
+            }
+        }
+
+        # 2g. WordPress Comment-Spam POST Burst & Admin-Ajax/WP-Cron DoS Flood
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{wp_flood_enabled})) {
+            if (($entry->{method} // '') eq 'POST' && $norm_path_pre =~ m{/wp-comments-post\.php\z}i) {
+                my $arr = $self->{_wp_flood}{"c:$entry->{ip}"} ||= [];
+                @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+                push @{$arr}, $now;
+                my $lim = int($self->{config}{wp_comment_threshold} || 10);
+                if (scalar(@{$arr}) >= $lim) {
+                    my $cnt = scalar(@{$arr});
+                    delete $self->{_wp_flood}{"c:$entry->{ip}"};
+                    $is_burst = 1;
+                    $match = { rule => "wp-comment-flood:${cnt}/60s", type => 'wp_flood', path => $norm_path_pre };
+                }
+            }
+            elsif ($norm_path_pre =~ m{/(?:wp-admin/admin-ajax\.php|wp-cron\.php)\z}i) {
+                my $arr = $self->{_wp_flood}{"a:$entry->{ip}"} ||= [];
+                @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+                push @{$arr}, $now;
+                my $lim = int($self->{config}{wp_ajax_threshold} || 60);
+                if (scalar(@{$arr}) >= $lim) {
+                    my $cnt = scalar(@{$arr});
+                    delete $self->{_wp_flood}{"a:$entry->{ip}"};
+                    $is_burst = 1;
+                    $match = { rule => "wp-ajax-flood:${cnt}/60s", type => 'wp_flood', path => $norm_path_pre };
+                }
+            }
+        }
+
+        # 2h. WordPress Plugin-Slug Enumeration Burst (/wp-content/plugins/<slug>/readme.txt)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{wp_plugin_enum_enabled})
+            && $norm_path_pre =~ m{/wp-content/plugins/([A-Za-z0-9._\-]+)/readme\.txt\z}i)
+        {
+            my $slug = lc($1);
+            my $pe = $self->{_wp_plugin_enum}{$entry->{ip}} ||= { slugs => {}, last_ts => $now };
+            $pe->{last_ts} = $now;
+            $pe->{slugs}{$slug} = $now;
+            my $cut = $now - 60;
+            for my $s (keys %{$pe->{slugs}}) { delete $pe->{slugs}{$s} if $pe->{slugs}{$s} < $cut; }
+            my $lim = int($self->{config}{wp_plugin_enum_threshold} || 8);
+            if (scalar(keys %{$pe->{slugs}}) >= $lim) {
+                my $cnt = scalar(keys %{$pe->{slugs}});
+                delete $self->{_wp_plugin_enum}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "wp-plugin-enum:${cnt}-plugins/60s", type => 'wp_plugin_enum', path => $norm_path_pre };
+            }
+        }
+
+        # 2i. Sequential Numeric ID Scraping / IDOR Enumeration Velocity Detector (skips normal pagination prefixes)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{idor_enum_enabled})
+            && $norm_path_pre =~ m{\A(/[A-Za-z0-9._/\-]+)/(\d{2,10})\z}
+            && lc($1) !~ m{(?:\A|/)(?:page|pages|p)\z})
+        {
+            my ($prefix, $num) = (lc($1), int($2));
+            my $id = $self->{_idor_enum}{$entry->{ip}} ||= { prefix => $prefix, last_num => $num, seq => 1, last_ts => $now };
+            if (($now - ($id->{last_ts} || 0)) > 60 || $id->{prefix} ne $prefix) {
+                $id->{prefix} = $prefix; $id->{last_num} = $num; $id->{seq} = 1;
+            }
+            elsif ($num == $id->{last_num} + 1 || $num == $id->{last_num} - 1) {
+                $id->{last_num} = $num;
+                $id->{seq}++;
+            }
+            else {
+                $id->{last_num} = $num;
+            }
+            $id->{last_ts} = $now;
+            my $lim = int($self->{config}{idor_enum_threshold} || 25);
+            if ($id->{seq} >= $lim) {
+                my $cnt = $id->{seq};
+                delete $self->{_idor_enum}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "idor-enum:${cnt}-ids/60s", type => 'idor_enum', path => $norm_path_pre };
+            }
+        }
+
+        # 2j. HTTP/1.0-only modern-browser UA mismatch detector (automated bots claiming Chrome 100+ over HTTP/1.0)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{http10_mismatch_enabled})
+            && ($entry->{protocol} // '') eq 'HTTP/1.0'
+            && ($entry->{user_agent} // '') =~ /(?:Chrome|Firefox)\/1\d{2}\./)
+        {
+            my $arr = $self->{_http10_bot}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 10) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_http10_bot}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "http10-bot-mismatch:${cnt}/60s", type => 'http10_bot', path => $norm_path_pre };
+            }
+        }
+
+        # 2k. HTTP 400 Bad Request / Malformed-Framing Burst Detector
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{http400_burst_enabled})
+            && ($entry->{status} || 0) == 400)
+        {
+            my $arr = $self->{_http400}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            my $lim = int($self->{config}{http400_burst_threshold} || 20);
+            if (scalar(@{$arr}) >= $lim) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_http400}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "http-400-burst:${cnt}/60s", type => 'http400_burst', path => $norm_path_pre };
+            }
+        }
+
+        # 2l. WooCommerce / Magento Checkout Card-Testing Velocity & Registration Flood Detectors
+        if (!$match && ($entry->{method} // '') eq 'POST') {
+            if (TrapGuard::Config::to_bool($self->{config}{checkout_abuse_enabled})
+                && (($entry->{target} // '') =~ /wc-ajax=checkout/i || $norm_path_pre =~ m{/(?:checkout|rest/default/V1/guest-carts)\b}i))
+            {
+                my $arr = $self->{_checkout_abuse}{$entry->{ip}} ||= [];
+                @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+                push @{$arr}, $now;
+                my $lim = int($self->{config}{checkout_abuse_threshold} || 15);
+                if (scalar(@{$arr}) >= $lim) {
+                    my $cnt = scalar(@{$arr});
+                    delete $self->{_checkout_abuse}{$entry->{ip}};
+                    $is_burst = 1;
+                    $match = { rule => "checkout-abuse:${cnt}-posts/60s", type => 'checkout_abuse', path => $norm_path_pre };
+                }
+            }
+            elsif (TrapGuard::Config::to_bool($self->{config}{signup_flood_enabled})
+                   && $norm_path_pre =~ m{/(?:wp-signup\.php|register|signup)\z}i)
+            {
+                my $arr = $self->{_signup_flood}{$entry->{ip}} ||= [];
+                @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+                push @{$arr}, $now;
+                my $lim = int($self->{config}{signup_flood_threshold} || 12);
+                if (scalar(@{$arr}) >= $lim) {
+                    my $cnt = scalar(@{$arr});
+                    delete $self->{_signup_flood}{$entry->{ip}};
+                    $is_burst = 1;
+                    $match = { rule => "signup-flood:${cnt}-posts/60s", type => 'signup_flood', path => $norm_path_pre };
+                }
+            }
+        }
+
+        # 2m. Cache-Busting Query-String DoS Detector (same path hit >=40x/10s with randomized ?cb=/?_=/?v=)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{cache_bust_enabled})
+            && ($entry->{target} // '') =~ /\?(?:[^&]*&)*(?:cb|_|nocache|rand|t|v)=([A-Za-z0-9._\-]{4,})/i)
+        {
+            my $qval = $1;
+            my $cbk  = "$entry->{ip}\0$norm_path_pre";
+            my $cb   = $self->{_cache_bust}{$cbk} ||= { vals => {}, last_ts => $now };
+            $cb->{last_ts} = $now;
+            $cb->{vals}{$qval} = $now;
+            my $cut = $now - 10;
+            for my $k (keys %{$cb->{vals}}) { delete $cb->{vals}{$k} if $cb->{vals}{$k} < $cut; }
+            my $lim = int($self->{config}{cache_bust_threshold} || 40);
+            if (scalar(keys %{$cb->{vals}}) >= $lim) {
+                my $cnt = scalar(keys %{$cb->{vals}});
+                delete $self->{_cache_bust}{$cbk};
+                $is_burst = 1;
+                $match = { rule => "cache-bust-dos:${cnt}/10s", type => 'cache_bust', path => $norm_path_pre };
+            }
+        }
+
+        # 2n. Behavioral AI-Agent Recon Sequence Fingerprint (probing >=3 of robots.txt/sitemap.xml/openapi.json/swagger.json/graphql in 15s)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{ai_recon_enabled})
+            && $norm_path_pre =~ m{\A/(robots\.txt|sitemap\.xml|openapi\.json|swagger\.json|graphql|api-docs)\z}i)
+        {
+            my $step = lc($1);
+            my $ar = $self->{_ai_recon}{$entry->{ip}} ||= { steps => {}, last_ts => $now };
+            $ar->{last_ts} = $now;
+            $ar->{steps}{$step} = $now;
+            my $cut = $now - 15;
+            for my $s (keys %{$ar->{steps}}) { delete $ar->{steps}{$s} if $ar->{steps}{$s} < $cut; }
+            if (scalar(keys %{$ar->{steps}}) >= 4) {
+                my $cnt = scalar(keys %{$ar->{steps}});
+                delete $self->{_ai_recon}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "ai-agent-recon:${cnt}-endpoints/15s", type => 'ai_agent', path => $norm_path_pre };
+            }
+        }
+
         return undef unless $match;
     }
 
@@ -509,8 +1005,8 @@ sub _dispatch_block {
     my ($self, $entry, $match, %opts) = @_;
     my $now = CORE::time();
 
-    # Check IP protections (loopback, private, server IPs, allowlist, CSF lists, Cloudflare)
-    my ($protected, $reason) = $self->{ip_guard}->is_protected($entry->{ip});
+    # Check IP protections (loopback, private, server IPs, allowlist, per-domain allowlist, CSF lists, Cloudflare, CDN/webhooks)
+    my ($protected, $reason) = $self->{ip_guard}->is_protected($entry->{ip}, $entry->{domain});
     if ($protected) {
         $self->{protected_skips}++;
         $self->log_msg('info', sprintf(
@@ -544,8 +1040,15 @@ sub _dispatch_block {
         }
     }
 
-    # Hit threshold handling (default 1 = immediate ban; honeypot and burst-scan hits always ban immediately)
+    # Hit threshold handling (supports per-category threshold override via category_threshold)
     my $threshold = int($self->{config}{hit_threshold} || 1);
+    if (defined $match->{category}
+        && ref($self->{config}{category_threshold}) eq 'HASH'
+        && defined $self->{config}{category_threshold}{$match->{category}})
+    {
+        my $ct = int($self->{config}{category_threshold}{$match->{category}});
+        $threshold = $ct if $ct >= 1 && $ct <= 100;
+    }
     if (!$opts{bypass_threshold} && $threshold > 1) {
         my $window = int($self->{config}{hit_window_sec} || 60);
         my $list = $self->{_hits}{$entry->{ip}} ||= [];
@@ -599,6 +1102,18 @@ sub _dispatch_block {
         push @{$hist}, $now unless $self->{fw}->in_cooldown($entry->{ip}, $now);
     }
 
+    # Resolve per-rule or per-category TTL override if configured
+    my $ttl_override = $match->{ttl};
+    if (!defined $ttl_override && defined $match->{category}
+        && ref($self->{config}{category_ttl}) eq 'HASH'
+        && defined $self->{config}{category_ttl}{$match->{category}})
+    {
+        $ttl_override = int($self->{config}{category_ttl}{$match->{category}});
+    }
+
+    my $threat_score = score_event($entry, $match);
+    my $mitre_id     = $match->{mitre} || mitre_for_rule($match->{rule}, $match->{type});
+
     my $res = $self->{fw}->ban_ip(
         ip         => $entry->{ip},
         domain     => $entry->{domain},
@@ -609,7 +1124,10 @@ sub _dispatch_block {
         user_agent => $entry->{user_agent},
         now        => $now,
         (defined $mode_override ? (ban_mode_override => $mode_override) : ()),
+        (defined $ttl_override  ? (ttl_override      => $ttl_override)  : ()),
     );
+    $res->{threat_score} = $threat_score;
+    $res->{mitre}        = $mitre_id;
 
     if ($res->{status} eq 'blocked' || $res->{status} eq 'dry_run') {
         if ($res->{status} eq 'blocked') {
@@ -621,25 +1139,65 @@ sub _dispatch_block {
             if (defined $match->{rule} && $match->{rule} ne '') {
                 $self->{_rule_counts}{$match->{rule}}++;
             }
-            if (TrapGuard::Config::to_bool($self->{config}{webhook_on_critical})
-                && ($match->{rule} =~ /honeypot|^query:|eval-stdin|_ignition/i))
+            # CIDR /24 auto-promotion when >= N distinct IPs in same /24 are banned within 1 hour
+            if (TrapGuard::Config::to_bool($self->{config}{subnet_autopromote_enabled})
+                && $entry->{ip} =~ /\A(\d+\.\d+\.\d+)\.\d+\z/)
             {
+                my $net24 = "$1.0/24";
+                my $ap = $self->{_subnet_bans}{$net24} ||= { ips => {}, promoted_at => 0 };
+                $ap->{ips}{$entry->{ip}} = $now;
+                for my $k (keys %{$ap->{ips}}) { delete $ap->{ips}{$k} if ($now - $ap->{ips}{$k}) > 3600; }
+                my $ap_thresh = int($self->{config}{subnet_autopromote_threshold} || 5);
+                if (scalar(keys %{$ap->{ips}}) >= $ap_thresh && ($now - ($ap->{promoted_at} || 0)) >= 3600) {
+                    # Safety guard: refuse /24 promotion if any protected/CDN/crawler/server IP lives in the /24
+                    my ($prot_net) = $self->{ip_guard}->is_protected("$1.1");
+                    if (!$prot_net) {
+                        $ap->{promoted_at} = $now;
+                        my $ap_ttl = int($self->{config}{subnet_autopromote_ttl} || 3600);
+                        $self->{fw}->ban_cidr($net24, ttl => $ap_ttl, rule => "subnet-autopromote:$net24");
+                        $self->log_msg('warn', "CIDR /24 Auto-Promotion: blocked $net24 for ${ap_ttl}s (" . scalar(keys %{$ap->{ips}}) . " distinct attackers in 1h)");
+                    }
+                }
+            }
+            $self->_run_hooks('on-ban', {
+                TG_IP     => $entry->{ip},
+                TG_RULE   => $match->{rule},
+                TG_PATH   => $match->{path},
+                TG_DRIVER => $self->{fw}->driver(),
+                TG_ACTION => $res->{action} // 'permanent',
+                TG_MITRE  => $mitre_id,
+                TG_SCORE  => $threat_score,
+            });
+            if (TrapGuard::Config::to_bool($self->{config}{webhook_on_critical})
+                && ($match->{rule} =~ /honeypot|^query:|eval-stdin|_ignition|ai-agent|artex|norma|hexstrike|pentestgpt|strix/i))
+            {
+                my $is_ai = ($match->{type} eq 'ai_agent' || $match->{rule} =~ /ai-agent|artex|norma|hexstrike|pentestgpt|strix|cai-agent/i) ? 1 : 0;
                 $self->_send_webhook_async('critical_block', {
-                    title   => "TrapGuard Critical Block: $entry->{ip}",
+                    title   => ($is_ai ? "[AI-AGENT] TrapGuard Block: $entry->{ip}" : "TrapGuard Critical Block: $entry->{ip}"),
                     ip      => $entry->{ip},
                     domain  => $entry->{domain},
                     path    => $match->{path},
                     rule    => $match->{rule},
                     driver  => $self->{fw}->driver(),
+                    mitre   => $mitre_id,
+                    score   => $threat_score,
                 });
             }
         }
         $self->log_msg('info', sprintf(
-            '%s IP %s (domain=%s, method=%s, status=%d, path=%s, rule=%s) -> %s',
+            '%s IP %s (domain=%s, method=%s, status=%d, path=%s, rule=%s, score=%d, mitre=%s) -> %s',
             $res->{status} eq 'dry_run' ? 'DRY-RUN MATCH' : 'BLOCKED',
             $entry->{ip}, $entry->{domain}, $entry->{method}, $entry->{status},
-            $match->{path}, $match->{rule}, $res->{message},
-        ));
+            $match->{path}, $match->{rule}, $threat_score, $mitre_id, $res->{message},
+        ), {
+            ip     => $entry->{ip},
+            path   => $match->{path},
+            method => $entry->{method},
+            rule   => $match->{rule},
+            action => $res->{status},
+            mitre  => $mitre_id,
+            score  => $threat_score,
+        });
         $self->write_status();
     }
     elsif ($res->{status} eq 'already_blocked') {
@@ -737,6 +1295,23 @@ sub _record_burst_error {
         for my $k (keys %{$self->{_subnet_burst} || {}}) {
             delete $self->{_subnet_burst}{$k} if ($now - ($self->{_subnet_burst}{$k}{last_ts} || 0)) > 120;
         }
+        for my $map_name (qw(_error_ratio _entropy_fuzz _wp_plugin_enum _idor_enum _cache_bust _ai_recon)) {
+            my $m = $self->{$map_name} || {};
+            for my $k (keys %{$m}) {
+                delete $m->{$k} if ($now - ($m->{$k}{last_ts} || 0)) > 180;
+            }
+            if (scalar(keys %{$m}) > 5000) {
+                my @ks = keys %{$m};
+                delete $m->{$_} for @ks[0 .. (@ks - 2501)];
+            }
+        }
+        for my $arr_map (qw(_graphql_abuse _slowloris_408 _nginx_499 _wp_flood _auth_log_hits _http10_bot _http400 _checkout_abuse _signup_flood)) {
+            my $m = $self->{$arr_map} || {};
+            for my $k (keys %{$m}) {
+                my $a = $m->{$k};
+                delete $m->{$k} if !@{$a} || ($now - $a->[-1]) > 120;
+            }
+        }
         if (scalar(keys %{$self->{_hits}}) > 10000) {
             my @ks = keys %{$self->{_hits}};
             delete $self->{_hits}{$_} for @ks[0 .. (@ks - 5001)];
@@ -774,6 +1349,12 @@ sub acquire_lock {
     }
     $self->{_lock_fh}   = $lfh;
     $self->{_lock_file} = $lock_file;
+    # Automatic stale PID cleanup after hard power loss once exclusive flock is acquired
+    if (-f $pid_file) {
+        my $old_pid = TrapGuard::Config::read_text_file($pid_file);
+        $old_pid =~ s/\D+//g;
+        unlink $pid_file if !$old_pid || ($old_pid != $$ && !kill(0, $old_pid));
+    }
     return 1;
 }
 
@@ -801,9 +1382,18 @@ sub remove_pid {
 }
 
 sub write_status {
-    my ($self) = @_;
+    my ($self, %opts) = @_;
     my $status_file = $self->{paths}{status_file};
     return unless defined $status_file && $status_file ne '';
+
+    # Dirty-flag writer: skip redundant disk writes when counters haven't changed and last write < 30s ago
+    my $now_w = CORE::time();
+    my $sig   = join(':', $self->{processed_lines}, $self->{matched_lines}, $self->{blocked_count}, $self->{protected_skips}, $self->{disabled_skips}, $self->{cooldown_skips});
+    if (!$opts{force} && defined $self->{_last_status_sig} && $self->{_last_status_sig} eq $sig && ($now_w - ($self->{_last_status_write} || 0)) < 30) {
+        return 0;
+    }
+    $self->{_last_status_sig}   = $sig;
+    $self->{_last_status_write} = $now_w;
 
     my $cfg = $self->{config} || {};
     my $rss_mib = 0;
@@ -823,12 +1413,17 @@ sub write_status {
     my $cats = $self->{rules} ? $self->{rules}->list_categories() : [];
     my $active_cats = scalar(grep { $_->{enabled} } @{$cats});
 
+    my $w_stats = $self->{watcher} ? $self->{watcher}->stats() : {};
     my $payload = {
         pid             => $$,
+        version         => $TrapGuard::Config::VERSION,
         started_at      => $self->{started_at},
         uptime_sec      => int(CORE::time() - ($self->{started_at} || CORE::time())),
         last_heartbeat  => CORE::time(),
+        watcher_last_poll => int($w_stats->{last_poll_ts} || 0),
+        log_sources     => $w_stats->{top_sources} || [],
         rss_mib         => $rss_mib,
+        disk_guard_tripped => $self->{_disk_full} ? JSON::PP::true : JSON::PP::false,
         enabled         => TrapGuard::Config::to_bool($cfg->{enabled}) ? JSON::PP::true : JSON::PP::false,
         dry_run         => TrapGuard::Config::to_bool($cfg->{dry_run}) ? JSON::PP::true : JSON::PP::false,
         paused_until    => int($cfg->{paused_until} || 0),
@@ -844,6 +1439,10 @@ sub write_status {
         matched_lines          => $self->{matched_lines},
         blocked_count          => $self->{blocked_count},
         protected_skips        => $self->{protected_skips},
+        disabled_skips         => $self->{disabled_skips} || 0,
+        disabled_domains_count => scalar(@{$cfg->{disabled_domains} || []}),
+        disabled_users_count   => scalar(@{$cfg->{disabled_users}   || []}),
+        disabled_resellers_count => scalar(@{$cfg->{disabled_resellers} || []}),
         cooldown_skips         => $self->{cooldown_skips} || 0,
         subnet_bursts          => $self->{subnet_bursts}  || 0,
         login_brutes           => $self->{login_brutes}   || 0,
@@ -867,12 +1466,14 @@ sub step {
     my ($self) = @_;
     my $now = time();
 
-    if ($self->{reload_flag}) {
+    if ($self->{reload_flag} && ($now - ($self->{_last_reload_ts} || 0)) >= 2) {
         $self->{reload_flag} = 0;
+        $self->{_last_reload_ts} = $now;
         $self->sd_notify("RELOADING=1\nSTATUS=Reloading TrapGuard configuration");
         $self->log_msg('info', 'Received SIGHUP; reloading configuration, rules, and allowlists');
         eval { $self->load_all(); };
         $self->log_msg('error', "Reload failed (continuing with previous state): $@") if $@;
+        $self->_run_hooks('on-reload', { TG_EVENT => 'reload', TG_RULES => ($self->{rules} ? $self->{rules}->rule_count() : 0) });
         $self->sd_notify("READY=1\nSTATUS=Protecting (" . $self->{watcher}->watched_count() . " watched logs)");
     }
 
@@ -882,6 +1483,7 @@ sub step {
     };
 
     my $rescan_every = $self->{config}{rescan_interval_sec} || 5;
+    $rescan_every *= 3 if (-f '/var/cpanel/backups/backup.pid' || -f '/var/run/pkgacct.pid');
     if (($now - $self->{_last_rescan}) >= $rescan_every) {
         $self->{_last_rescan}    = $now;
         $self->{_last_rot_check} = $now;
@@ -940,6 +1542,12 @@ sub step {
     if (($now - $self->{_last_status}) >= 10) {
         $self->{_last_status} = $now;
         $self->write_status();
+    }
+
+    # Periodic system health guards (disk-space watermark, soft RSS memory watchdog, load-average governor)
+    if (($now - ($self->{_last_sys_guard} || 0)) >= 60) {
+        $self->{_last_sys_guard} = $now;
+        $self->_check_system_guards();
     }
 
     # Pet systemd hardware/software watchdog every 15s (WatchdogSec=60s)
@@ -1025,9 +1633,31 @@ sub step {
     return $lines;
 }
 
+sub _system_overloaded {
+    my ($self) = @_;
+    return 0 unless TrapGuard::Config::to_bool($self->{config}{load_governor_enabled});
+    return 0 unless -r '/proc/loadavg';
+    open my $lfh, '<', '/proc/loadavg' or return 0;
+    my $line = <$lfh>;
+    close $lfh;
+    return 0 unless defined $line && $line =~ /\A(\d+(?:\.\d+)?)/;
+    my $load1 = $1 + 0;
+    my $cpus  = 2;
+    if (-r '/proc/cpuinfo' && open(my $cfh, '<', '/proc/cpuinfo')) {
+        my $n = scalar grep { /\Aprocessor\s*:/ } <$cfh>;
+        close $cfh;
+        $cpus = $n if $n >= 1;
+    }
+    return ($load1 > ($cpus * 2)) ? 1 : 0;
+}
+
 sub _run_daily_master_sync_async {
     my ($self) = @_;
     return unless $self->{master};
+    if ($self->_system_overloaded()) {
+        $self->log_msg('info', 'Load-average governor: deferring background Master sync while server load is elevated');
+        return 0;
+    }
 
     my $stats = TrapGuard::CSF::compute_stats($self->{paths}{history_file});
     my $hp    = TrapGuard::Honeypot::status(config => $self->{config}, paths => TrapGuard::Honeypot::default_paths());
@@ -1069,10 +1699,24 @@ sub _run_daily_master_sync_async {
 
 # Non-blocking, rate-limited multi-platform webhook alert
 # Auto-detects Discord, Slack, Microsoft Teams, Telegram, or Generic JSON!
+sub _in_quiet_hours {
+    my ($spec, $now) = @_;
+    return 0 unless defined $spec && $spec =~ /\A(\d{2}):(\d{2})-(\d{2}):(\d{2})\z/;
+    my ($sh, $sm, $eh, $em) = ($1, $2, $3, $4);
+    my $start = $sh * 60 + $sm;
+    my $end   = $eh * 60 + $em;
+    my @g = gmtime($now || CORE::time());
+    my $cur = $g[2] * 60 + $g[1];
+    return ($start <= $end) ? ($cur >= $start && $cur < $end ? 1 : 0) : ($cur >= $start || $cur < $end ? 1 : 0);
+}
+
 sub _send_webhook_async {
     my ($self, $event_type, $data) = @_;
     my $url = $self->{config}{webhook_url} // '';
     return 0 unless $url =~ m{\Ahttps?://\S+\z}i;
+    if ($event_type ne 'circuit_breaker' && _in_quiet_hours($self->{config}{webhook_quiet_hours}, CORE::time())) {
+        return 0;
+    }
 
     my $now = CORE::time();
     return 0 if ($now - ($self->{_last_webhook_ts}{$event_type} || 0)) < 15;
@@ -1190,6 +1834,13 @@ sub _snapshot_ip_files {
         $self->{paths}{cloudflare_file},
         @{$self->{config}{csf_list_files} || []},
     );
+    my $al_dir = $self->{paths}{allowlist_dir};
+    if (defined $al_dir && -d $al_dir && opendir(my $adh, $al_dir)) {
+        for my $f (grep { /\.conf\z/i } readdir($adh)) {
+            push @files, File::Spec->catfile($al_dir, $f);
+        }
+        closedir $adh;
+    }
     my $im_dir = $ENV{TRAPGUARD_IMUNIFY_WHITELIST_DIR} || '/etc/imunify360/whitelist';
     if (-d $im_dir && opendir(my $dh, $im_dir)) {
         for my $f (grep { /\.txt\z/i } readdir($dh)) {
@@ -1222,6 +1873,176 @@ sub _check_ip_file_changes {
     $self->{_ip_file_sigs} = $cur;
     $self->{ip_guard}->reload();
     $self->log_msg('info', 'Detected change in allowlist/CSF/Cloudflare IP files; reloaded IP protections automatically');
+    return 1;
+}
+
+sub _load_disabled_sites {
+    my ($self, $cfg) = @_;
+    my %users = map { lc($_) => 1 } grep { defined && length } @{$cfg->{disabled_users} || []};
+    my @doms  = map { lc($_) } grep { defined && length } @{$cfg->{disabled_domains} || []};
+    my %seen_d = map { $_ => 1 } @doms;
+
+    # Also treat "domain:<host>:*" wildcard lines in exclusions.conf as full domain opt-outs
+    if (defined $self->{paths}{exclusions_file} && -f $self->{paths}{exclusions_file}) {
+        my $etxt = TrapGuard::Config::read_text_file($self->{paths}{exclusions_file});
+        for my $ln (split /\r?\n/, $etxt) {
+            $ln =~ s/#.*\z//;
+            $ln =~ s/\A\s+|\s+\z//g;
+            if ($ln =~ /\Adomain:([^:\s]+):\*\z/i) {
+                my $d = lc($1);
+                push @doms, $d unless $seen_d{$d}++;
+            }
+        }
+    }
+
+    my $panel = TrapGuard::Config::discover_panel_user_domains();
+    my $by_dom = $panel->{by_domain}   || {};
+    my $by_usr = $panel->{by_user}     || {};
+    my $by_res = $panel->{by_reseller} || {};
+
+    # Expand disabled cPanel/WHM resellers -> every cPanel account owned by that reseller
+    for my $res (map { lc($_) } grep { defined && length } @{$cfg->{disabled_resellers} || []}) {
+        $users{$res} = 1;
+        for my $acct (@{$by_res->{$res} || []}) {
+            $users{lc($acct)} = 1;
+        }
+    }
+
+    # Optional cPanel/DirectAdmin user self-service marker file (.trapguard-disable in /home/<user>/)
+    if (TrapGuard::Config::to_bool($cfg->{allow_user_optout_file})) {
+        my $home_prefix = $ENV{TRAPGUARD_HOME_PREFIX} || '/home';
+        for my $u (keys %{$by_usr}) {
+            my $mf = File::Spec->catfile($home_prefix, $u, '.trapguard-disable');
+            if (-f $mf && !-l $mf) {
+                $users{$u} = 1;
+            }
+        }
+        my $vhosts = TrapGuard::Honeypot::discover_vhosts(TrapGuard::Honeypot::default_paths(), web_roots => ($cfg->{web_roots} || []));
+        for my $v (@{$vhosts}) {
+            next unless defined $v->{docroot} && defined $v->{domain};
+            my $df = File::Spec->catfile($v->{docroot}, '.trapguard-disable');
+            if (-f $df && !-l $df) {
+                my $d = lc($v->{domain});
+                push @doms, $d unless $seen_d{$d}++;
+            }
+        }
+    }
+
+    # Expand disabled cPanel/DirectAdmin users -> every domain owned by those users
+    for my $u (keys %users) {
+        for my $d (@{$by_usr->{$u} || []}) {
+            push @doms, $d unless $seen_d{$d}++;
+        }
+    }
+
+    $self->{_disabled_domains} = \@doms;
+    $self->{_disabled_users}   = \%users;
+    $self->{_domain_to_user}   = $by_dom;
+    return 1;
+}
+
+sub is_site_disabled {
+    my ($self, $entry, $source_path) = @_;
+    my $dis_users = $self->{_disabled_users}   || {};
+    my $dis_doms  = $self->{_disabled_domains} || [];
+    return undef unless %{$dis_users} || @{$dis_doms};
+
+    my $dom = lc($entry->{domain} // '');
+    $dom =~ s/:\d+\z//;
+
+    # 1. Check cPanel/DirectAdmin user extracted directly from log path (e.g. domlogs/<user>/site.com)
+    if (%{$dis_users} && defined $source_path && $source_path ne '') {
+        my $u = lc(TrapGuard::Privacy::extract_username_from_log_path($source_path) // '');
+        return "disabled_user:$u" if $u ne '' && $dis_users->{$u};
+    }
+
+    # 2. Check domain owner from cPanel /etc/userdomains or DirectAdmin domains.list
+    if (%{$dis_users} && $dom ne '' && $dom ne 'unknown' && $dom ne 'server-default') {
+        my $owner = $self->{_domain_to_user}{$dom};
+        if (!defined $owner && $dom =~ /\Awww\.(.+)\z/) {
+            $owner = $self->{_domain_to_user}{$1};
+        }
+        return "disabled_user:$owner" if defined $owner && $dis_users->{$owner};
+    }
+
+    # 3. Check explicit disabled_domains (exact, www.-insensitive, or *.wildcard)
+    if (@{$dis_doms} && $dom ne '' && $dom ne 'unknown' && $dom ne 'server-default') {
+        for my $pat (@{$dis_doms}) {
+            if (TrapGuard::Config::domain_matches_pattern($dom, $pat)) {
+                return "disabled_domain:$pat";
+            }
+        }
+    }
+
+    return undef;
+}
+
+sub _run_hooks {
+    my ($self, $event, $env_vars) = @_;
+    return 0 unless TrapGuard::Config::to_bool($self->{config}{hooks_enabled});
+    my $hdir = $self->{paths}{hooks_dir};
+    return 0 unless defined $hdir && $hdir ne '' && -d $hdir;
+    my $hook = File::Spec->catfile($hdir, $event);
+    return 0 unless -f $hook && -x $hook && !-l $hook;
+    return 0 if scalar(keys %{$self->{_webhook_pids} || {}}) >= 6;
+
+    my $pid = fork();
+    return 0 unless defined $pid;
+    if ($pid == 0) {
+        local %ENV = (
+            PATH => '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            (ref($env_vars) eq 'HASH' ? map { $_ => (defined $env_vars->{$_} ? "$env_vars->{$_}" : '') } keys %{$env_vars} : ()),
+        );
+        open(STDIN,  '<', '/dev/null');
+        open(STDOUT, '>', '/dev/null');
+        open(STDERR, '>', '/dev/null');
+        { no warnings 'exec'; exec { $hook } ($hook); }
+        POSIX::_exit(127);
+    }
+    $self->{_webhook_pids}{$pid} = CORE::time();
+    return 1;
+}
+
+sub _check_system_guards {
+    my ($self) = @_;
+    my $cfg = $self->{config} || {};
+
+    # 1. Disk-space low-watermark guard on log_dir / data_dir
+    my $max_pct = int($cfg->{disk_space_guard_pct} || 0);
+    if ($max_pct >= 50 && $max_pct <= 99) {
+        my $dir = $self->{paths}{log_dir} || '/var/log';
+        if (-d $dir && open(my $df, '-|', 'df', '-P', $dir)) {
+            my @lines = <$df>;
+            close $df;
+            if (@lines >= 2 && $lines[1] =~ /\s(\d{1,3})%\s/) {
+                my $used = int($1);
+                if ($used >= $max_pct) {
+                    if (!$self->{_disk_full}) {
+                        $self->{_disk_full} = 1;
+                        $self->log_msg('error', "Disk-space guard tripped ($dir is ${used}% full >= ${max_pct}%); pausing non-critical logs");
+                    }
+                }
+                elsif ($self->{_disk_full}) {
+                    $self->{_disk_full} = 0;
+                    $self->log_msg('info', "Disk-space guard cleared ($dir is ${used}% full)");
+                }
+            }
+        }
+    }
+
+    # 2. Soft RSS memory watchdog: flush transient behavioral maps before OOM/MemoryMax
+    my $max_rss = int($cfg->{max_rss_mib} || 0);
+    if ($max_rss >= 32 && -r '/proc/self/statm' && open(my $mfh, '<', '/proc/self/statm')) {
+        my $ml = <$mfh>;
+        close $mfh;
+        if (defined $ml && $ml =~ /\A\d+\s+(\d+)/) {
+            my $rss_mib = ($1 * 4096) / 1048576;
+            if ($rss_mib >= $max_rss) {
+                $self->{$_} = {} for qw(_burst _hits _error_ratio _entropy_fuzz _idor_enum _wp_plugin_enum _cross_domain);
+                $self->log_msg('warn', sprintf('RSS memory watchdog triggered (%.1f MiB >= %d MiB); flushed transient tracking caches', $rss_mib, $max_rss));
+            }
+        }
+    }
     return 1;
 }
 
@@ -1286,7 +2107,12 @@ sub run {
 
     $self->sd_notify("STOPPING=1\nSTATUS=Stopping cleanly");
     $self->log_msg('info', "TrapGuard daemon stopping cleanly (PID=$$)");
-    $self->{watcher}->close_all() if $self->{watcher};
+    if ($self->{watcher}) {
+        if (TrapGuard::Config::to_bool($self->{config}{persist_offsets})) {
+            $self->{watcher}->save_offsets($self->{paths}{offsets_file});
+        }
+        $self->{watcher}->close_all();
+    }
     $self->write_status();
     $self->remove_pid();
     $self->release_lock();

@@ -152,6 +152,8 @@ sub discover_log_sources {
     $add_file->('/var/log/httpd/access_log',              'Apache rpm access_log');
     $add_file->('/var/log/httpd/ssl_access_log',          'Apache rpm ssl_access_log');
     $add_file->('/usr/local/lsws/logs/access.log',        'LiteSpeed access.log');
+    $add_file->('/var/log/varnish/varnishncsa.log',       'Varnish NCSA access log');
+    $add_file->('/var/log/haproxy.log',                   'HAProxy HTTP log');
 
     my $plat = detect_platform(root => $root);
     return {

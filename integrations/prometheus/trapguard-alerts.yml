@@ -1,0 +1,38 @@
+groups:
+  - name: trapguard.rules
+    rules:
+      - alert: TrapGuardDaemonDown
+        expr: trapguard_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TrapGuard daemon is down on {{ $labels.instance }}"
+          description: "trapguardd has not reported healthy for 2 minutes. Run: trapguard-ctl doctor"
+
+      - alert: TrapGuardCircuitBreakerTripped
+        expr: trapguard_circuit_breaker_active == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TrapGuard ban-rate circuit breaker active on {{ $labels.instance }}"
+          description: "Reached max_bans_per_minute ceiling; verify for active DDoS scan or proxy misconfiguration."
+
+      - alert: TrapGuardHighMemoryUsage
+        expr: trapguard_rss_mib > 150
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TrapGuard RSS memory above 150 MiB on {{ $labels.instance }}"
+          description: "Current RSS: {{ $value }} MiB."
+
+      - alert: TrapGuardNoWatchedLogs
+        expr: trapguard_watched_files == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TrapGuard is watching 0 log files on {{ $labels.instance }}"
+          description: "Run trapguard-ctl discover-logs --apply to configure log sources."

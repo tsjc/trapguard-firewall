@@ -80,7 +80,44 @@ sub default_security_settings {
         reg_per_subnet_24h        => 5,
         ip_decay_days             => 0,
         public_api_per_min        => 60,
+        pow_difficulty            => 0,
+        lockdown_mode             => JSON::PP::false,
     };
+}
+
+sub verify_pow_challenge {
+    my ($node, $nonce, $difficulty) = @_;
+    $difficulty = int($difficulty || 0);
+    return 1 if $difficulty <= 0;
+    return 0 unless defined $node && defined $nonce && $nonce ne '';
+    my $prefix = '0' x $difficulty;
+    my $h = sha256_hex("$node:$nonce");
+    return substr($h, 0, $difficulty) eq $prefix ? 1 : 0;
+}
+
+sub solve_pow_challenge {
+    my ($node, $difficulty) = @_;
+    $difficulty = int($difficulty || 0);
+    return '' if $difficulty <= 0;
+    my $prefix = '0' x $difficulty;
+    for (my $i = 0; $i < 2_000_000; $i++) {
+        my $h = sha256_hex("$node:$i");
+        return "$i" if substr($h, 0, $difficulty) eq $prefix;
+    }
+    return '';
+}
+
+sub compute_decayed_risk_score {
+    my ($rec, $now) = @_;
+    $now ||= time();
+    my $base = defined $rec->{risk_score} ? int($rec->{risk_score}) : compute_risk_score($rec);
+    my $last = int($rec->{last_ts} || 0);
+    return $base if $last <= 0 || $last >= $now;
+    my $age_days = ($now - $last) / 86400;
+    return $base if $age_days < 30;
+    my $penalty = ($age_days >= 90) ? 40 : ($age_days >= 60 ? 25 : 10);
+    my $out = $base - $penalty;
+    return $out < 10 ? 10 : $out;
 }
 
 sub new {
@@ -202,7 +239,7 @@ sub save_security_settings {
     my $def = default_security_settings();
     my $s   = $self->get_security_settings();
 
-    for my $bk (qw(open_registration require_log_proof auto_blacklist_flooders)) {
+    for my $bk (qw(open_registration require_log_proof auto_blacklist_flooders lockdown_mode)) {
         if (exists $in->{$bk}) {
             $s->{$bk} = TrapGuard::Config::to_bool($in->{$bk}) ? JSON::PP::true : JSON::PP::false;
         }
@@ -225,6 +262,7 @@ sub save_security_settings {
         reg_per_subnet_24h        => [1, 100],
         ip_decay_days             => [0, 3650],
         public_api_per_min        => [10, 600],
+        pow_difficulty            => [0, 6],
     );
     for my $k (keys %bounds) {
         if (defined $in->{$k} && $in->{$k} =~ /\A\d+\z/) {
@@ -536,6 +574,15 @@ sub authenticate_agent {
 
             # Detect stolen/shared token sprayed across >4 distinct egress IPs in 24h
             if ($remote_addr ne '') {
+                # Optional per-token strict single-IP pinning (pinned_ip)
+                if (($t->{pinned_ip} // '') ne '' && lc($t->{pinned_ip}) ne lc($remote_addr)) {
+                    return {
+                        ok        => 0,
+                        http_code => 403,
+                        error     => 'token_ip_mismatch',
+                        reason    => "Token is pinned to $t->{pinned_ip}",
+                    };
+                }
                 my $sips   = ref($t->{source_ips_24h}) eq 'HASH' ? $t->{source_ips_24h} : {};
                 my $cutoff = $now - 86400;
                 for my $k (keys %{$sips}) { delete $sips->{$k} if ($sips->{$k} || 0) < $cutoff; }
@@ -1379,6 +1426,9 @@ sub ingest_events {
 
     return $self->_with_lock(sub {
         my $settings = $self->get_security_settings();
+        if (TrapGuard::Config::to_bool($settings->{lockdown_mode})) {
+            return { ok => 0, http_code => 503, error => 'lockdown_active', reason => 'Master is in read-only emergency lockdown mode' };
+        }
         my $bl       = _read_json_hash($self->{blacklist_file});
         my $nodes    = _read_json_hash($self->{nodes_file});
         my $tokens   = _read_json_hash($self->{tokens_file});
@@ -2296,14 +2346,183 @@ sub prune_expired_ips {
 
 sub append_audit {
     my ($self, $action, $detail, $actor_ip) = @_;
-    my $line = JSON::PP->new->utf8->canonical->encode({
-        ts       => time(),
-        iso_time => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
-        actor_ip => $actor_ip // '',
-        action   => $action // '',
-        detail   => _clean_str($detail // '', 260),
-    }) . "\n";
+    my $prev_hash = '0' x 64;
+    if (-f $self->{audit_file} && open(my $rfh, '<', $self->{audit_file})) {
+        my @all = <$rfh>;
+        close $rfh;
+        if (@all) {
+            my $last = eval { JSON::PP->new->utf8->decode($all[-1]) };
+            if (ref($last) eq 'HASH' && defined $last->{entry_hash}) {
+                $prev_hash = $last->{entry_hash};
+            }
+            else {
+                $prev_hash = sha256_hex($all[-1]);
+            }
+        }
+    }
+    my %rec = (
+        ts        => time(),
+        iso_time  => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
+        actor_ip  => $actor_ip // '',
+        action    => $action // '',
+        detail    => _clean_str($detail // '', 260),
+        prev_hash => $prev_hash,
+    );
+    my $canon = JSON::PP->new->utf8->canonical->encode(\%rec);
+    $rec{entry_hash} = sha256_hex($canon);
+    my $line = JSON::PP->new->utf8->canonical->encode(\%rec) . "\n";
     eval { TrapGuard::Config::append_line_locked($self->{audit_file}, $line, 0640); };
+}
+
+sub verify_audit_chain {
+    my ($self) = @_;
+    return { valid => 1, entries => 0, broken_at => undef } unless -f $self->{audit_file};
+    open my $fh, '<', $self->{audit_file} or return { valid => 0, entries => 0, broken_at => 0 };
+    my $json = JSON::PP->new->utf8->canonical;
+    my $prev = '0' x 64;
+    my $idx  = 0;
+    while (my $line = <$fh>) {
+        $idx++;
+        my $o = eval { $json->decode($line) };
+        if (ref($o) ne 'HASH') { close $fh; return { valid => 0, entries => $idx, broken_at => $idx }; }
+        if (defined $o->{entry_hash} && defined $o->{prev_hash}) {
+            if ($o->{prev_hash} ne $prev) {
+                close $fh;
+                return { valid => 0, entries => $idx, broken_at => $idx };
+            }
+            my %copy = %{$o};
+            my $got  = delete $copy{entry_hash};
+            my $want = sha256_hex($json->encode(\%copy));
+            if ($got ne $want) {
+                close $fh;
+                return { valid => 0, entries => $idx, broken_at => $idx };
+            }
+            $prev = $got;
+        }
+        else {
+            $prev = sha256_hex($line);
+        }
+    }
+    close $fh;
+    return { valid => 1, entries => $idx, broken_at => undef };
+}
+
+sub rotate_server_token {
+    my ($self, $auth, %opts) = @_;
+    return { ok => 0, http_code => 401, error => 'per_install_token_required' }
+        unless ref($auth) eq 'HASH' && !$auth->{legacy} && ($auth->{token_hash} // '') ne '';
+
+    return $self->_with_lock(sub {
+        my $tokens = _read_json_hash($self->{tokens_file});
+        my $old_hash = $auth->{token_hash};
+        my $old_rec  = $tokens->{$old_hash};
+        return { ok => 0, http_code => 404, error => 'token_not_found' } unless ref($old_rec) eq 'HASH';
+        return { ok => 0, http_code => 403, error => 'token_not_active' } if ($old_rec->{status} // 'active') ne 'active';
+
+        my $new_raw    = 'tgs_' . _rand_hex(32);
+        my $new_hash   = sha256_hex($new_raw);
+        my $new_secret = _rand_hex(32);
+        my $new_id     = 'tok_' . substr($new_hash, 0, 12);
+        my $now_iso    = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime());
+
+        my %fresh = %{$old_rec};
+        $fresh{token_id}       = $new_id;
+        $fresh{signing_secret} = $new_secret;
+        $fresh{rotated_at}     = $now_iso;
+        $fresh{rotated_from}   = $old_rec->{token_id} // '';
+
+        delete $tokens->{$old_hash};
+        $tokens->{$new_hash} = \%fresh;
+        _write_json_hash($self->{tokens_file}, $tokens, 0600);
+        $self->append_audit('token_rotate', "Rotated $fresh{node}: $fresh{rotated_from} -> $new_id", $opts{remote_addr} // '');
+
+        return {
+            ok             => 1,
+            http_code      => 200,
+            token          => $new_raw,
+            token_id       => $new_id,
+            signing_secret => $new_secret,
+            trust_tier     => ($fresh{trust_tier} // 'probation'),
+            node           => ($fresh{node} // ''),
+            rotated_at     => $now_iso,
+        };
+    });
+}
+
+sub export_delta_since {
+    my ($self, $since_ts) = @_;
+    $since_ts = int($since_ts || 0);
+    my $bl = _read_json_hash($self->{blacklist_file});
+    my @items;
+    for my $ip (sort keys %{$bl}) {
+        my $r = $bl->{$ip};
+        next unless ref($r) eq 'HASH' && ($r->{status} // '') eq 'blocked';
+        my $uts = int($r->{last_ts} || 0);
+        next if $since_ts > 0 && $uts < $since_ts;
+        push @items, public_ip_record($r);
+    }
+    return \@items;
+}
+
+sub top_rules {
+    my ($self, $limit) = @_;
+    $limit ||= 20;
+    my $rows = $self->query_blacklist(status => 'blocked', limit => 5000);
+    my %counts;
+    for my $r (@{$rows}) {
+        my $rule = $r->{last_reason} // '';
+        next if $rule eq '';
+        $counts{$rule}++;
+    }
+    my @out = map { { rule => $_, count => $counts{$_} } }
+              sort { $counts{$b} <=> $counts{$a} || $a cmp $b } keys %counts;
+    splice(@out, $limit) if @out > $limit;
+    return \@out;
+}
+
+sub query_cidr {
+    my ($self, $cidr_str) = @_;
+    my $parsed = TrapGuard::IP::parse_cidr($cidr_str);
+    return [] unless $parsed;
+    my $rows = $self->query_blacklist(status => 'blocked', limit => 10000);
+    my @out = grep { TrapGuard::IP::ip_in_cidr($_->{ip}, $parsed) } @{$rows};
+    return \@out;
+}
+
+sub export_by_category {
+    my ($self, $pattern) = @_;
+    my $rows = $self->query_blacklist(status => 'blocked', limit => 5000);
+    my @out;
+    for my $r (@{$rows}) {
+        my $cats = join(' ', @{$r->{categories} || []});
+        my $rsn  = $r->{last_reason} // '';
+        if ($cats =~ /$pattern/i || $rsn =~ /$pattern/i) {
+            push @out, $r;
+        }
+    }
+    return \@out;
+}
+
+sub filter_rules_by_categories {
+    my ($txt, $wanted_list) = @_;
+    return $txt unless ref($wanted_list) eq 'ARRAY' && @{$wanted_list};
+    my %want = map { lc($_) => 1 } grep { defined && length } @{$wanted_list};
+    my @out = ("# Filtered TrapGuard Rules (categories: " . join(',', sort keys %want) . ")");
+    my $cur = 'custom';
+    for my $line (split /\r?\n/, ($txt // '')) {
+        if ($line =~ /\A\s*#\s*\@section\s+([a-z0-9_\-]+)/i) {
+            $cur = lc($1);
+            push @out, $line if $want{$cur};
+            next;
+        }
+        if ($line =~ /\A\s*#\s*\@end-section/i) {
+            push @out, $line if $want{$cur};
+            $cur = 'custom';
+            next;
+        }
+        push @out, $line if $want{$cur};
+    }
+    return join("\n", @out) . "\n";
 }
 
 sub read_audit_log {

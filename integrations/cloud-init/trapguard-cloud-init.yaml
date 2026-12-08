@@ -1,0 +1,12 @@
+#cloud-config
+# Instant VPS hardening with TrapGuard Firewall (AWS, Hetzner, DigitalOcean, Vultr, Linode)
+package_update: true
+packages:
+  - curl
+  - perl
+  - nftables
+
+runcmd:
+  - curl -fsSL https://trapguardfirewall.com/install.sh | bash -s -- --yes
+  - /usr/local/bin/trapguard-ctl preset standard
+  - /usr/local/bin/trapguard-ctl doctor --fix

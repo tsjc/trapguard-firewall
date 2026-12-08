@@ -47,6 +47,7 @@ sub new {
     my $dpaths = TrapGuard::Config::default_paths();
 
     return bless {
+        config           => $cfg,
         enabled          => TrapGuard::Config::to_bool($cfg->{master_enabled}),
         auto_register    => TrapGuard::Config::to_bool($cfg->{master_auto_register}),
         rules_sync       => TrapGuard::Config::to_bool($cfg->{master_rules_sync}),
@@ -162,6 +163,30 @@ sub register_server {
     );
 }
 
+# Zero-downtime server token rotation: exchanges current valid token for a new tgs_<64hex> + HMAC secret.
+sub rotate_token {
+    my ($self) = @_;
+    return (0, 'Master reporting is not configured', {}) unless $self->{url} ne '' && $self->{api_key} ne '';
+    my $raw = JSON::PP->new->utf8->canonical->encode({
+        node     => $self->{node_name},
+        token_id => $self->{token_id},
+    });
+    my $http = HTTP::Tiny->new(timeout => $self->{timeout_sec}, verify_SSL => 0);
+    my $res  = $http->post("$self->{url}/api/v1/token/rotate", {
+        headers => $self->signed_headers($raw),
+        content => $raw,
+    });
+    my $obj = eval { JSON::PP->new->utf8->decode($res->{content} // '') };
+    if (!$res->{success} || ref($obj) ne 'HASH' || !$obj->{ok} || ($obj->{token} // '') eq '') {
+        my $err = (ref($obj) eq 'HASH' && $obj->{error}) ? $obj->{error} : "HTTP $res->{status}";
+        return (0, "Token rotation failed ($err)", {});
+    }
+    $self->{api_key}        = $obj->{token};
+    $self->{signing_secret} = $obj->{signing_secret} // $self->{signing_secret};
+    $self->{token_id}       = $obj->{token_id}       // $self->{token_id};
+    return (1, "Rotated server token cleanly (token_id=$self->{token_id})", $obj);
+}
+
 sub rules_sync_enabled {
     my ($self) = @_;
     return ($self->{rules_sync} && defined $self->{rules_url} && $self->{rules_url} ne '') ? 1 : 0;
@@ -239,10 +264,32 @@ sub sync_rules {
     }
 
     my $sha  = sha256_hex($body);
+    my $pin  = lc($self->{config}{master_rules_pin_sha256} // '');
+    if ($pin ne '' && lc($sha) ne $pin) {
+        return (1, 0, "Master rules pinned to sha256:" . substr($pin, 0, 12) . " (upstream is " . substr($sha, 0, 12) . "); kept pinned rules", $count);
+    }
+
     my $meta = $self->read_meta();
     my $changed = (($meta->{rules_sha256} // '') ne $sha || !-f $self->{master_rules_file}) ? 1 : 0;
 
     if ($changed) {
+        # Optional automatic shadow-mode testing for newly downloaded Master rules before enforcement
+        my $shadow_sec = int($self->{config}{master_rules_shadow_sec} || 0);
+        if ($shadow_sec > 0 && -f $self->{master_rules_file}) {
+            my $old_txt = TrapGuard::Config::read_text_file($self->{master_rules_file});
+            my %old_set = map { lc($_) => 1 } grep { $_ ne '' && substr($_, 0, 1) ne '#' } map { s/\A\s+|\s+\z//gr } split /\r?\n/, $old_txt;
+            my $until = time() + $shadow_sec;
+            my %new_shadow;
+            for my $ln (split /\r?\n/, $body) {
+                $ln =~ s/\A\s+|\s+\z//g;
+                next if $ln eq '' || substr($ln, 0, 1) eq '#';
+                $new_shadow{lc($ln)} = $until unless $old_set{lc($ln)};
+            }
+            if (%new_shadow) {
+                my $sfile = File::Spec->catfile(dirname($self->{master_rules_file}), 'master_shadow_rules.json');
+                eval { TrapGuard::Config::write_file_atomic($sfile, TrapGuard::Config::json_codec(0)->encode(\%new_shadow) . "\n", 0640); };
+            }
+        }
         TrapGuard::Config::write_file_atomic($self->{master_rules_file}, $body, 0640);
     }
 
@@ -375,6 +422,33 @@ sub enqueue {
         return 0;
     }
     return 1;
+}
+
+sub prune_stale_queue {
+    my ($self, $max_age_sec) = @_;
+    $max_age_sec ||= 7 * 86400;
+    my $qf = $self->{queue_file};
+    return 0 unless defined $qf && -f $qf && -s $qf;
+    open my $rfh, '<', $qf or return 0;
+    my @lines = <$rfh>;
+    close $rfh;
+    my $cutoff = time() - $max_age_sec;
+    my $codec  = TrapGuard::Config::json_codec(0);
+    my (@kept, $dropped);
+    $dropped = 0;
+    for my $ln (@lines) {
+        next unless $ln =~ /\S/;
+        my $o = eval { $codec->decode($ln) };
+        if (ref($o) eq 'HASH' && ($o->{ts} || 0) > 0 && $o->{ts} < $cutoff) {
+            $dropped++;
+            next;
+        }
+        push @kept, $ln;
+    }
+    if ($dropped > 0) {
+        eval { TrapGuard::Config::write_file_atomic($qf, join('', @kept), 0600); };
+    }
+    return $dropped;
 }
 
 # Non-blocking async flush: spawns at most ONE short-lived child at a time.

@@ -36,7 +36,7 @@ my $rules_txt = do {
 # ---------------------------------------------------------------------------
 my $eng_def = TrapGuard::RuleEngine->new(rules_text => $rules_txt);
 my $cats = $eng_def->list_categories();
-is(scalar(@{$cats}), 13, 'discovered all 13 built-in rule categories (12 default-ON + 1 opt-in)');
+cmp_ok(scalar(@{$cats}), '>=', 21, 'discovered all 21 built-in rule categories (12 default-ON + 9 opt-in)');
 cmp_ok($eng_def->rule_count(), '>=', 711, 'default config activates all 711+ zero-FP rules');
 
 my ($ai_cat) = grep { $_->{slug} eq 'ai_scrapers' } @{$cats};

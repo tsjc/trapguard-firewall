@@ -1,0 +1,39 @@
+{
+  "description": "TrapGuard Firewall ECS (Elastic Common Schema) Ingest Pipeline",
+  "processors": [
+    {
+      "json": {
+        "field": "message",
+        "target_field": "trapguard",
+        "ignore_failure": true
+      }
+    },
+    {
+      "set": {
+        "field": "event.module",
+        "value": "trapguard"
+      }
+    },
+    {
+      "rename": {
+        "field": "trapguard.ip",
+        "target_field": "source.ip",
+        "ignore_missing": true
+      }
+    },
+    {
+      "rename": {
+        "field": "trapguard.rule",
+        "target_field": "rule.name",
+        "ignore_missing": true
+      }
+    },
+    {
+      "rename": {
+        "field": "trapguard.mitre",
+        "target_field": "threat.technique.id",
+        "ignore_missing": true
+      }
+    }
+  ]
+}

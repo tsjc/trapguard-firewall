@@ -34,7 +34,7 @@ $path   = parse_url($uri, PHP_URL_PATH) ?: '/';
 $path   = '/' . ltrim($path, '/');
 
 // CORS preflight support for browser-based security dashboards calling public JSON APIs/feeds
-if ($method === 'OPTIONS' && (str_starts_with($path, '/api/') || str_starts_with($path, '/feeds/') || $path === '/openapi.json')) {
+if ($method === 'OPTIONS' && (str_starts_with($path, '/api/') || str_starts_with($path, '/feeds/') || str_starts_with($path, '/schemas/') || $path === '/openapi.json')) {
     http_response_code(204);
     header('Access-Control-Allow-Origin: *');
     header('Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS');
@@ -144,7 +144,102 @@ if ($path === '/healthz') {
 
 if ($path === '/feeds/rules.txt' || $path === '/feeds/rules.conf') {
     [$txt, $meta] = $store->getMasterRules();
+    $catsParam = trim((string)($_GET['categories'] ?? ''));
+    if ($catsParam !== '') {
+        $wanted = array_values(array_filter(explode(',', $catsParam), fn($c) => preg_match('/^[a-z0-9_\-]+$/i', trim($c))));
+        if ($wanted) {
+            $txt = Store::filterRulesByCategories($txt, $wanted);
+            sendCachedBody('text/plain; charset=utf-8', $txt, 300, true);
+        }
+    }
     sendCachedBody('text/plain; charset=utf-8', $txt, 300, true, (string)($meta['sha256'] ?? ''));
+}
+
+if ($path === '/feeds/delta.json') {
+    $since = max(0, (int)($_GET['since'] ?? 0));
+    $items = $store->exportDeltaSince($since);
+    $body  = json_encode([
+        'service' => $siteName,
+        'since'   => $since,
+        'now'     => time(),
+        'count'   => count($items),
+        'items'   => $items,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 30, true);
+}
+
+if ($path === '/feeds/cloudflare-list.csv') {
+    $ips = $store->exportActiveIps();
+    $out = $ips ? implode("\n", array_map(fn($ip) => "$ip,TrapGuard Active Threat", $ips)) . "\n" : '';
+    sendCachedBody('text/csv; charset=utf-8', $out, 60, true);
+}
+
+if ($path === '/feeds/suricata.list') {
+    $rows = $store->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
+    $lines = ["# $siteName — Suricata/Snort IP Reputation List (ip,category_id,score)"];
+    foreach ($rows as $r) {
+        $lines[] = ($r['ip'] ?? '') . ',1,' . (int)($r['risk_score'] ?? 85);
+    }
+    sendCachedBody('text/plain; charset=utf-8', implode("\n", $lines) . "\n", 60, true);
+}
+
+if ($path === '/feeds/siem-sentinel.csv') {
+    $rows = $store->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
+    $lines = ['indicator,type,confidence,tlp,description,last_seen'];
+    foreach ($rows as $r) {
+        $p = Store::publicIpRecord($r);
+        $t = str_contains($p['ip'], ':') ? 'ipv6-addr' : 'ipv4-addr';
+        $desc = str_replace('"', '""', implode('; ', $p['categories'] ?? []));
+        $lines[] = sprintf('"%s","%s",%d,"TLP:CLEAR","%s","%s"', $p['ip'], $t, (int)($p['risk_score'] ?? 80), $desc, (string)($p['last_seen'] ?? ''));
+    }
+    sendCachedBody('text/csv; charset=utf-8', implode("\n", $lines) . "\n", 60, true);
+}
+
+if ($path === '/feeds/subnets.txt') {
+    $cidrs = $store->exportHostileCidrs(12);
+    $out = "# $siteName — High-density hostile /24 subnets (>= 12 blocked IPs: " . count($cidrs) . ")\n"
+         . ($cidrs ? implode("\n", $cidrs) . "\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 120, true);
+}
+
+if ($path === '/feeds/honeypot-only.txt' || $path === '/feeds/cve-rce-only.txt' || $path === '/feeds/login-brute.txt') {
+    $rx = $path === '/feeds/honeypot-only.txt' ? '/honeypot|decoy/i'
+        : ($path === '/feeds/cve-rce-only.txt' ? '/rce|cve|webshell|injection|sqli/i' : '/login|brute|xmlrpc|auth-spray/i');
+    $rows = $store->exportByCategory($rx);
+    $ips  = array_map(fn($r) => (string)$r['ip'], $rows);
+    $out  = "# $siteName — Category Feed ($path, " . count($ips) . " IPs)\n"
+          . ($ips ? implode("\n", $ips) . "\n" : '');
+    sendCachedBody('text/plain; charset=utf-8', $out, 60, true);
+}
+
+if ($path === '/feeds/ai-agents.json') {
+    $rows = $store->exportByCategory('/ai|artex|norma|pentestgpt|hexstrike|strix|cai-agent|scanner/i');
+    $pub  = array_map(fn($r) => Store::publicIpRecord($r), $rows);
+    $body = json_encode(['service' => $siteName, 'feed' => 'ai-agents', 'count' => count($pub), 'items' => $pub], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 60, true);
+}
+
+if ($path === '/schemas/event.v1.json') {
+    $schema = json_encode([
+        '$schema'  => 'https://json-schema.org/draft/2020-12/schema',
+        '$id'      => $pubUrl . '/schemas/event.v1.json',
+        'title'    => 'TrapGuard Block Event v1',
+        'type'     => 'object',
+        'required' => ['ip', 'rule', 'action', 'ts', 'source', 'log_source_hash', 'log_excerpt'],
+        'properties' => [
+            'ip'              => ['type' => 'string'],
+            'rule'            => ['type' => 'string'],
+            'action'          => ['type' => 'string', 'enum' => ['permanent', 'temporary', 'dry_run']],
+            'ts'              => ['type' => 'integer'],
+            'path'            => ['type' => 'string'],
+            'method'          => ['type' => 'string'],
+            'status'          => ['type' => 'integer'],
+            'source'          => ['type' => 'string', 'const' => 'logwatcher'],
+            'log_source_hash' => ['type' => 'string', 'pattern' => '^[0-9a-f]{64}$'],
+            'log_excerpt'     => ['type' => 'string'],
+        ],
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/schema+json; charset=utf-8', $schema, 3600, true);
 }
 
 if ($path === '/feeds/rules.json') {
@@ -476,6 +571,31 @@ if ($path === '/metrics') {
     sendCachedBody('text/plain; version=0.0.4; charset=utf-8', $out, 30, true);
 }
 
+if ($path === '/feeds/top-rules.json') {
+    $top  = $store->topRules(20);
+    $body = json_encode(['service' => $siteName, 'count' => count($top), 'rules' => $top], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 60, true);
+}
+
+if ($path === '/feeds/honeypot.xml' || $path === '/feeds/sqli.xml') {
+    $isHp = ($path === '/feeds/honeypot.xml');
+    $rows = array_slice($store->exportByCategory($isHp ? '/honeypot|decoy/i' : '/sqli|injection|query:/i'), 0, 50);
+    $esc  = fn(string $s): string => htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+    $title = $isHp ? "$siteName — Honeypot Decoy Threat Feed" : "$siteName — SQLi & Injection Threat Feed";
+    $xml  = '<?xml version="1.0" encoding="UTF-8"?>' . "\n<rss version=\"2.0\"><channel>\n"
+          . '<title>' . $esc($title) . "</title>\n"
+          . '<link>' . $esc($pubUrl) . "/</link>\n"
+          . "<description>Category-filtered real-time TrapGuard threat feed.</description>\n";
+    foreach ($rows as $r) {
+        $p = Store::publicIpRecord($r, false);
+        $xml .= '<item><title>' . $esc($p['ip'] . ' — ' . ($p['last_reason'] ?? 'probe')) . '</title>'
+              . '<link>' . $esc($pubUrl . '/ip/' . rawurlencode($p['ip'])) . '</link>'
+              . '<description>' . $esc('Path: ' . ($p['last_path'] ?? '/')) . "</description></item>\n";
+    }
+    $xml .= "</channel></rss>\n";
+    sendCachedBody('application/rss+xml; charset=utf-8', $xml, 120, true);
+}
+
 if ($path === '/feeds/recent.xml') {
     $raw = $store->queryBlacklist(['status' => 'blocked', 'limit' => 50]);
     $esc = fn(string $s): string => htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8');
@@ -755,6 +875,21 @@ if ($path === '/api/v1/register') {
     unset($res['http_code']);
     $hdrs = !empty($res['retry_after']) ? ['Retry-After: ' . (int)$res['retry_after']] : [];
     sendJson($code, $res, false, $hdrs);
+}
+
+if ($path === '/api/v1/token/rotate') {
+    if ($method !== 'POST') sendJson(405, ['ok' => false, 'error' => 'method_not_allowed']);
+    $auth = $store->authenticateAgent(getBearerToken(), $peerIp, $agentKey, true);
+    if (!$auth['ok']) {
+        sendJson((int)($auth['http_code'] ?? 401), ['ok' => false, 'error' => $auth['error']]);
+    }
+    $rawBody = (string)file_get_contents('php://input');
+    [$sigOk, $sigErr] = $store->verifyRequestSignature($auth, $rawBody, $peerIp);
+    if (!$sigOk) sendJson(401, ['ok' => false, 'error' => 'invalid_signature', 'reason' => $sigErr]);
+    $res = $store->rotateServerToken($auth, $peerIp);
+    $code = (int)($res['http_code'] ?? ($res['ok'] ? 200 : 400));
+    unset($res['http_code']);
+    sendJson($code, $res);
 }
 
 if ($path === '/api/v1/ping') {
@@ -1128,5 +1263,61 @@ if ($path === '/feeds') {
     exit;
 }
 
+if ($path === '/changelog') {
+    $clPath = is_file(__DIR__ . '/data/CHANGELOG.md') ? (__DIR__ . '/data/CHANGELOG.md') : (dirname(__DIR__) . '/CHANGELOG.md');
+    $clTxt  = is_file($clPath) ? (string)file_get_contents($clPath) : 'Changelog unavailable.';
+    $body   = '<div class="tp-container tp-main"><div class="tp-card"><h1>TrapGuard Firewall Changelog</h1>'
+            . '<pre style="white-space:pre-wrap;font-size:13px;line-height:1.55">' . htmlspecialchars($clTxt, ENT_QUOTES, 'UTF-8') . '</pre></div></div>';
+    echo PortalViews::shell("Changelog — $siteName", 'home', $body, $siteName);
+    exit;
+}
+
+if ($path === '/security') {
+    $body = '<div class="tp-container tp-main"><div class="tp-card">'
+          . '<h1>Security Policy &amp; Responsible Disclosure</h1>'
+          . '<p>TrapGuard Firewall follows a zero-dependency, passive log-tailing architecture with zero listening ports on the agent daemon, strict <code>O_NOFOLLOW</code> honeypot deployment, HMAC-SHA256 signed server telemetry, and hash-chained admin audit logs.</p>'
+          . '<h3>Reporting a Vulnerability</h3>'
+          . '<p>Please report security issues privately via <a href="/.well-known/security.txt">/.well-known/security.txt</a> or GitHub Security Advisories on <code>tsjc/trapguard-firewall</code>.</p>'
+          . '</div></div>';
+    echo PortalViews::shell("Security Policy — $siteName", 'home', $body, $siteName);
+    exit;
+}
+
+if ($path === '/directadmin' || $path === '/linux') {
+    $isDa  = ($path === '/directadmin');
+    $title = $isDa ? 'DirectAdmin Security Plugin' : 'Standalone Linux (NGINX, Apache, OpenLiteSpeed)';
+    $body  = '<div class="tp-container tp-main"><div class="tp-card">'
+           . '<h1>TrapGuard for ' . htmlspecialchars($title, ENT_QUOTES, 'UTF-8') . '</h1>'
+           . '<p>Install in 30 seconds with automatic firewall backend detection (CSF, Imunify360, fail2ban, nftables, ipset, ufw, firewalld, pf, iptables) and zero web-server restarts:</p>'
+           . '<pre>curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash</pre>'
+           . '<p><a class="tp-btn tp-btn-primary" href="/install">Full Install Guide</a> <a class="tp-btn" href="/docs/api">API &amp; Feeds</a></p>'
+           . '</div></div>';
+    echo PortalViews::shell("$title — $siteName", 'install', $body, $siteName);
+    exit;
+}
+
+if (preg_match('#^/cidr/([0-9a-fA-F:.]+)/(\d{1,3})$#', $path, $cm)) {
+    $cidr = $cm[1] . '/' . $cm[2];
+    $hits = $store->queryCidr($cidr);
+    $rowsHtml = '';
+    foreach (array_slice($hits, 0, 200) as $r) {
+        $ipEsc = htmlspecialchars((string)$r['ip'], ENT_QUOTES, 'UTF-8');
+        $rsEsc = htmlspecialchars((string)($r['last_reason'] ?? ''), ENT_QUOTES, 'UTF-8');
+        $rowsHtml .= "<tr><td><a href=\"/ip/$ipEsc\"><code>$ipEsc</code></a></td><td>" . (int)($r['risk_score'] ?? 0) . "/100</td><td>$rsEsc</td></tr>";
+    }
+    $body = '<div class="tp-container tp-main"><div class="tp-card">'
+          . '<h1>CIDR Subnet Threat Lookup: <code>' . htmlspecialchars($cidr, ENT_QUOTES, 'UTF-8') . '</code></h1>'
+          . '<p>Active blocked IPs in subnet: <strong>' . count($hits) . '</strong></p>'
+          . ($rowsHtml !== '' ? "<table class=\"tp-table\"><thead><tr><th>IP</th><th>Risk</th><th>Last Rule</th></tr></thead><tbody>$rowsHtml</tbody></table>" : '<p>No active blocked IPs found in this CIDR range.</p>')
+          . '</div></div>';
+    echo PortalViews::shell("CIDR $cidr — $siteName", 'home', $body, $siteName);
+    exit;
+}
+
 http_response_code(404);
-echo PortalViews::shell("404 Not Found — $siteName", 'home', '<div class="tp-container tp-main"><div class="tp-empty"><div class="tp-empty-title">Page not found</div><a class="tp-btn tp-btn-primary" href="/">Return to Live Blocklist</a></div></div>', $siteName);
+$nfBody = '<div class="tp-container tp-main"><div class="tp-empty"><div class="tp-empty-title">404 — Page Not Found</div>'
+        . '<form method="get" action="/lookup" style="margin:14px auto;max-width:420px;display:flex;gap:8px">'
+        . '<input type="text" name="ip" placeholder="Lookup any IPv4 or IPv6 address..." style="flex:1;padding:8px 12px;border-radius:6px;border:1px solid #cbd5e1">'
+        . '<button type="submit" class="tp-btn tp-btn-primary">Lookup IP</button></form>'
+        . '<a class="tp-btn" href="/">Return to Live Blocklist</a></div></div>';
+echo PortalViews::shell("404 Not Found — $siteName", 'home', $nfBody, $siteName);

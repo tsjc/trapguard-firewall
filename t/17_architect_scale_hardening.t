@@ -246,7 +246,7 @@ my $web_bin = File::Spec->catfile($RealBin, '..', 'bin', 'trapguard-web');
     local $ENV{TRAPGUARD_LOG_DIR}    = $log_dir;
     local $ENV{TRAPGUARD_PID_FILE}   = $d_paths->{pid_file};
 
-    system("$^X $web_bin --host 127.0.0.1 --port $port >/dev/null 2>&1 &");
+    system(qq{"$^X" "$web_bin" --host 127.0.0.1 --port $port >/dev/null 2>&1 &});
     my $up = 0;
     for (1 .. 40) {
         my $r = HTTP::Tiny->new(timeout => 1)->get("http://127.0.0.1:$port/healthz");

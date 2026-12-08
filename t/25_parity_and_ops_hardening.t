@@ -156,8 +156,8 @@ my $probe = IO::Socket::INET->new(Listen => 1, LocalAddr => '127.0.0.1', LocalPo
 my $port  = $probe->sockport;
 close $probe;
 my $portal = File::Spec->catfile($RealBin, '..', 'bin', 'trapguard-portal');
-system("$^X $portal --host 127.0.0.1 --port $port --data-dir " . File::Spec->catdir($tmp, 'mdata')
-     . " --public-url http://127.0.0.1:$port >/dev/null 2>&1 &");
+system(qq{"$^X" "$portal" --host 127.0.0.1 --port $port --data-dir "} . File::Spec->catdir($tmp, 'mdata')
+     . qq{" --public-url http://127.0.0.1:$port >/dev/null 2>&1 &});
 my $http = HTTP::Tiny->new(timeout => 5);
 my $base = "http://127.0.0.1:$port";
 my $up = 0;

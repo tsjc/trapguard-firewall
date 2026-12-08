@@ -1,0 +1,15 @@
+<decoder name="trapguard">
+  <prematch>^\[\d\d\d\d-\d\d-\d\d \d\d:\d\d:\d\d UTC\] \[(?:INFO|WARN|ERROR)\]</prematch>
+</decoder>
+
+<decoder name="trapguard-block">
+  <parent>trapguard</parent>
+  <regex>BLOCKED IP (\S+) \(domain=(\S+), method=(\S+), status=(\d+), path=(\S+), rule=(\S+)</regex>
+  <order>srcip,dsthost,protocol,id,url,extra_data</order>
+</decoder>
+
+<decoder name="trapguard-honeypot">
+  <parent>trapguard</parent>
+  <regex>HONEYPOT HIT: IP (\S+) submitted decoy login \(domain=(\S+), path=(\S+)\)</regex>
+  <order>srcip,dsthost,url</order>
+</decoder>

@@ -11,15 +11,17 @@ Usage:
   ./uninstall.sh [--purge]
 
 Options:
-  --purge     Also remove /etc/trapguard, /var/lib/trapguard, and /var/log/trapguard
-  -h, --help  Show this help message
+  --purge      Also remove /etc/trapguard, /var/lib/trapguard, and /var/log/trapguard
+  --keep-data  Explicitly keep /etc/trapguard and /var/lib/trapguard (default; safe for migrations)
+  -h, --help   Show this help message
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --purge)   PURGE=1; shift ;;
-        -h|--help) usage; exit 0 ;;
+        --purge)     PURGE=1; shift ;;
+        --keep-data) PURGE=0; shift ;;
+        -h|--help)   usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
     esac
 done

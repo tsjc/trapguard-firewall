@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# cPanel EasyApache 4 post-rebuild hook: re-verifies Cloudflare Real-IP drop-in
+set -euo pipefail
+if [[ -x /usr/local/bin/trapguard-ctl ]]; then
+    /usr/local/bin/trapguard-ctl cloudflare-realip status >/dev/null 2>&1 || true
+fi

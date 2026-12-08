@@ -478,6 +478,151 @@ sub sync_crawler_ips {
     return (1, 'Synced ' . scalar(@cidrs) . " official search & AI bot CIDR ranges (Google, Gemini, Bing, Yandex, DuckDuckGo, Apple, ChatGPT, Claude, Perplexity) to $cache_file", scalar(@cidrs));
 }
 
+# Verified CDN edge, payment webhook, VCS webhook & cloud health-checker CIDRs
+my @CDN_WEBHOOK_CIDRS = (
+    # Google Cloud Load Balancer / Health Checker
+    '35.191.0.0/16',       '130.211.0.0/22',
+    # Fastly CDN official IPv4/IPv6 ranges
+    '23.235.32.0/20',      '43.249.72.0/22',      '103.244.50.0/24',     '103.245.222.0/23',
+    '103.245.224.0/24',    '104.156.80.0/20',     '140.248.64.0/18',     '140.248.128.0/17',
+    '146.75.0.0/17',       '151.101.0.0/16',      '157.52.64.0/18',      '167.82.0.0/17',
+    '167.82.128.0/20',     '167.82.160.0/20',     '167.82.224.0/20',     '172.111.64.0/18',
+    '185.31.16.0/22',      '199.27.72.0/21',      '199.232.0.0/16',
+    '2a04:4e40::/32',      '2a04:4e42::/32',
+    # Stripe official webhook egress IPs
+    '3.18.12.63/32',       '3.130.192.231/32',    '13.235.14.237/32',    '13.235.122.149/32',
+    '18.211.135.69/32',    '35.154.171.200/32',   '52.15.183.38/32',     '54.88.130.119/32',
+    '54.88.130.237/32',    '54.187.174.169/32',   '54.187.205.235/32',   '54.187.216.72/32',
+    # GitHub official webhook CIDRs (https://api.github.com/meta)
+    '192.30.252.0/22',     '185.199.108.0/22',    '140.82.112.0/20',     '143.55.64.0/20',
+    '2a0a:a440::/29',      '2606:50c0::/32',
+    # AWS Route53 Health Checkers & Azure Load Balancer / Front Door probes
+    '15.177.0.0/18',       '168.63.129.16/32',
+);
+
+# RFC 5737 / RFC 3849 Documentation ranges (used by tests & examples)
+my @DOCUMENTATION_CIDRS = (
+    '192.0.2.0/24',
+    '198.51.100.0/24',
+    '203.0.113.0/24',
+    '2001:db8::/32',
+);
+
+my %_FCRDNS_CACHE;
+
+# Forward-Confirmed Reverse DNS (FCrDNS) verification for verified search crawlers
+# (e.g. verify_crawler_fcrdns('66.249.66.1', ['googlebot.com', 'google.com']))
+sub verify_crawler_fcrdns {
+    my ($ip, $allowed_suffixes, %opts) = @_;
+    my $norm = normalize_ip($ip);
+    return 0 unless defined $norm && ref($allowed_suffixes) eq 'ARRAY' && @{$allowed_suffixes};
+    my $now = CORE::time();
+    my $ckey = "$norm:" . join(',', sort map { lc($_) } @{$allowed_suffixes});
+    if (exists $_FCRDNS_CACHE{$ckey} && ($now - $_FCRDNS_CACHE{$ckey}{ts}) < 3600) {
+        return $_FCRDNS_CACHE{$ckey}{ok};
+    }
+    %_FCRDNS_CACHE = () if scalar(keys %_FCRDNS_CACHE) > 2048;
+
+    my $ok = 0;
+    my $ptr_fn = $opts{ptr_lookup} || sub {
+        my ($addr) = @_;
+        my ($fam, $packed) = pack_ip($addr);
+        return undef unless defined $fam;
+        my $host = gethostbyaddr($packed, $fam == 6 ? AF_INET6 : AF_INET);
+        return $host;
+    };
+    my $fwd_fn = $opts{fwd_lookup} || sub {
+        my ($host) = @_;
+        require Socket;
+        my ($err, @res) = eval { Socket::getaddrinfo($host, '', { socktype => Socket::SOCK_STREAM() }) };
+        return () if $@ || $err;
+        my @ips;
+        for my $ai (@res) {
+            my ($ge, $nip) = Socket::getnameinfo($ai->{addr}, Socket::NI_NUMERICHOST());
+            push @ips, normalize_ip($nip) if !$ge && defined $nip && defined normalize_ip($nip);
+        }
+        return @ips;
+    };
+
+    my $host = lc($ptr_fn->($norm) // '');
+    $host =~ s/\.\z//;
+    if ($host ne '') {
+        my $matched_sfx = 0;
+        for my $sfx (@{$allowed_suffixes}) {
+            my $s = lc($sfx); $s =~ s/\A\.//;
+            if ($host eq $s || substr($host, -length(".$s")) eq ".$s") {
+                $matched_sfx = 1; last;
+            }
+        }
+        if ($matched_sfx) {
+            for my $fip ($fwd_fn->($host)) {
+                if (defined $fip && $fip eq $norm) { $ok = 1; last; }
+            }
+        }
+    }
+    $_FCRDNS_CACHE{$ckey} = { ok => $ok, ts => $now };
+    return $ok;
+}
+
+sub _load_resolv_and_cluster_ips {
+    my @ips;
+    my $resolv = defined $ENV{TRAPGUARD_RESOLV_CONF} ? $ENV{TRAPGUARD_RESOLV_CONF} : '/etc/resolv.conf';
+    if ($resolv ne '' && -f $resolv && open(my $rfh, '<', $resolv)) {
+        while (my $ln = <$rfh>) {
+            if ($ln =~ /\A\s*nameserver\s+([0-9A-Fa-f:.]+)/) {
+                my $n = normalize_ip($1);
+                push @ips, $n if defined $n;
+            }
+        }
+        close $rfh;
+    }
+    # cPanel DNS Cluster peer IPs (/var/cpanel/cluster/root/config/*)
+    my $cdir = defined $ENV{TRAPGUARD_CPANEL_CLUSTER_DIR} ? $ENV{TRAPGUARD_CPANEL_CLUSTER_DIR} : '/var/cpanel/cluster/root/config';
+    if ($cdir ne '' && -d $cdir && opendir(my $cdh, $cdir)) {
+        for my $ent (readdir($cdh)) {
+            next if $ent =~ /\A\./;
+            my $base = $ent;
+            $base =~ s/-dnsrole\z//;
+            my $n = normalize_ip($base);
+            push @ips, $n if defined $n;
+        }
+        closedir $cdh;
+    }
+    return @ips;
+}
+
+sub builtin_cdn_webhook_cidrs { return [@CDN_WEBHOOK_CIDRS]; }
+
+sub is_documentation_ip {
+    my ($ip) = @_;
+    for my $c (@DOCUMENTATION_CIDRS) {
+        return 1 if ip_in_cidr($ip, $c);
+    }
+    return 0;
+}
+
+sub ipv6_prefix64 {
+    my ($ip) = @_;
+    my ($fam, $packed) = pack_ip($ip);
+    return undef unless defined $fam && $fam == 6;
+    my $prefix_bytes = substr($packed, 0, 8) . ("\x00" x 8);
+    my $net = inet_ntop(AF_INET6, $prefix_bytes);
+    return defined $net ? lc($net) . '/64' : undef;
+}
+
+sub parse_ttl_spec {
+    my ($spec) = @_;
+    return undef unless defined $spec && $spec ne '';
+    my $s = lc($spec);
+    $s =~ s/\A\s+|\s+\z//g;
+    return int($1)         if $s =~ /\A(\d+)s?\z/;
+    return int($1) * 60    if $s =~ /\A(\d+)m\z/;
+    return int($1) * 3600  if $s =~ /\A(\d+)h\z/;
+    return int($1) * 86400 if $s =~ /\A(\d+)d\z/;
+    return int($1) * 604800 if $s =~ /\A(\d+)w\z/;
+    return undef;
+}
+
 sub new {
     my ($class, %opts) = @_;
     my $self = bless {
@@ -485,6 +630,7 @@ sub new {
         respect_csf_lists       => defined $opts{respect_csf_lists}       ? $opts{respect_csf_lists}       : 1,
         protect_cloudflare_ips  => defined $opts{protect_cloudflare_ips}  ? $opts{protect_cloudflare_ips}  : 1,
         protect_search_crawlers => defined $opts{protect_search_crawlers} ? $opts{protect_search_crawlers} : 1,
+        protect_cdn_webhooks    => defined $opts{protect_cdn_webhooks}    ? $opts{protect_cdn_webhooks}    : 1,
         cloudflare_file        => $opts{cloudflare_file},
         crawler_file           => $opts{crawler_file},
         imunify_whitelist_dir  => defined $opts{imunify_whitelist_dir}
@@ -492,12 +638,14 @@ sub new {
             : ($ENV{TRAPGUARD_IMUNIFY_WHITELIST_DIR} || '/etc/imunify360/whitelist'),
         csf_list_files         => $opts{csf_list_files} || [],
         allowlist_file         => $opts{allowlist_file},
+        allowlist_dir          => $opts{allowlist_dir},
         server_ip_files        => $opts{server_ip_files} || ['/var/cpanel/mainip', '/etc/ips'],
         detect_local_ifaces    => defined $opts{detect_local_ifaces}
             ? $opts{detect_local_ifaces}
             : (exists $opts{server_ip_files} ? 0 : 1),
         extra_allowlist        => $opts{extra_allowlist} || [],
         _groups                => [],
+        _domain_allowlist      => {},
         _counts                => {},
     }, $class;
 
@@ -606,6 +754,27 @@ sub _build_mask {
     return $mask;
 }
 
+sub dedupe_cidrs {
+    my ($list) = @_;
+    return [] unless ref($list) eq 'ARRAY';
+    my @parsed = grep { defined } map { ref($_) eq 'HASH' ? $_ : parse_cidr($_) } @{$list};
+    # Sort broadest prefix first so narrower sub-CIDRs covered by a wider range are coalesced away
+    @parsed = sort { $a->{family} <=> $b->{family} || $a->{prefix} <=> $b->{prefix} } @parsed;
+    my @kept;
+    for my $c (@parsed) {
+        my $covered = 0;
+        for my $k (@kept) {
+            next if $k->{family} != $c->{family};
+            if (($c->{network} & $k->{mask}) eq $k->{network}) {
+                $covered = 1;
+                last;
+            }
+        }
+        push @kept, $c unless $covered;
+    }
+    return \@kept;
+}
+
 sub ip_in_cidr {
     my ($ip, $cidr) = @_;
     my ($family, $packed) = pack_ip($ip);
@@ -653,10 +822,22 @@ sub reload {
     }
     $counts{server_ips} = scalar(@server);
 
-    # 4. TrapGuard custom allowlist
+    # 4. TrapGuard custom allowlist (+ allowlist.d/*.conf drop-ins + per-domain allowlists + expiry)
     my @allow;
+    my %dom_allow;
     if (defined $self->{allowlist_file} && -f $self->{allowlist_file}) {
-        push @allow, _parse_list_file($self->{allowlist_file}, 0, {});
+        push @allow, _parse_list_file($self->{allowlist_file}, 0, {}, \%dom_allow);
+    }
+    if (defined $self->{allowlist_dir} && $self->{allowlist_dir} ne '' && -d $self->{allowlist_dir}) {
+        if (opendir my $adh, $self->{allowlist_dir}) {
+            my %seen_ad;
+            for my $f (sort grep { /\.conf\z/i } readdir($adh)) {
+                my $full = File::Spec->catfile($self->{allowlist_dir}, $f);
+                next unless -f $full;
+                push @allow, _parse_list_file($full, 0, \%seen_ad, \%dom_allow);
+            }
+            closedir $adh;
+        }
     }
     for my $item (@{$self->{extra_allowlist}}) {
         my $c = parse_cidr($item);
@@ -665,7 +846,9 @@ sub reload {
     if (@allow) {
         push @groups, { name => 'allowlist', cidrs => \@allow };
     }
+    $self->{_domain_allowlist} = \%dom_allow;
     $counts{allowlist} = scalar(@allow);
+    $counts{domain_allowlist} = scalar(keys %dom_allow);
 
     # 5. CSF allow/ignore files
     my @csf;
@@ -708,6 +891,13 @@ sub reload {
         $counts{cloudflare} = scalar(@cf);
     }
 
+    # 7. Verified CDN, Webhook & Cloud Health-Check ranges (Fastly, Stripe, GitHub, GCP HC)
+    if ($self->{protect_cdn_webhooks}) {
+        my @cdn = grep { defined } map { parse_cidr($_) } @CDN_WEBHOOK_CIDRS;
+        push @groups, { name => 'cdn_webhook', cidrs => \@cdn };
+        $counts{cdn_webhook} = scalar(@cdn);
+    }
+
     $self->{_groups} = \@groups;
     $self->{_counts} = \%counts;
     return 1;
@@ -719,7 +909,7 @@ sub summary {
 }
 
 sub is_protected {
-    my ($self, $ip) = @_;
+    my ($self, $ip, $domain) = @_;
     my ($family, $packed) = pack_ip($ip);
     return (1, 'invalid_ip') unless defined $family;
 
@@ -728,6 +918,19 @@ sub is_protected {
             next if $cidr->{family} != $family;
             if (($packed & $cidr->{mask}) eq $cidr->{network}) {
                 return (1, $group->{name});
+            }
+        }
+    }
+
+    # Per-domain allowlist check (domain:shop.example.com:203.0.113.0/24)
+    if (defined $domain && $domain ne '' && ref($self->{_domain_allowlist}) eq 'HASH') {
+        my $dom_list = $self->{_domain_allowlist}{lc($domain)};
+        if (ref($dom_list) eq 'ARRAY') {
+            for my $cidr (@{$dom_list}) {
+                next if $cidr->{family} != $family;
+                if (($packed & $cidr->{mask}) eq $cidr->{network}) {
+                    return (1, 'domain_allowlist:' . lc($domain));
+                }
             }
         }
     }
@@ -763,10 +966,9 @@ sub _load_server_ips {
         close $fh;
     }
 
-    # Also auto-discover local interface IPs on standalone Linux/BSD servers
-    # where /var/cpanel/mainip and /etc/ips do not exist.
+    # Also auto-discover local interface IPs, /etc/resolv.conf upstream DNS & cPanel DNS cluster peers
     if ($self->{detect_local_ifaces}) {
-        for my $ip (_discover_interface_ips()) {
+        for my $ip (_discover_interface_ips(), _load_resolv_and_cluster_ips()) {
             my $norm = normalize_ip($ip);
             next unless defined $norm && !$seen{$norm}++;
             my $c = parse_cidr($norm);
@@ -800,25 +1002,58 @@ sub _discover_interface_ips {
     return @ips;
 }
 
+sub _parse_expiry_comment {
+    my ($comment) = @_;
+    return undef unless defined $comment && $comment ne '';
+    if ($comment =~ /\bexpires:(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})Z?)?\b/i) {
+        require Time::Local;
+        my ($y, $m, $d, $H, $M, $S) = ($1, $2, $3, ($4 // 23), ($5 // 59), ($6 // 59));
+        my $ep = eval { Time::Local::timegm($S, $M, $H, $d, $m - 1, $y) };
+        return defined $ep ? $ep : undef;
+    }
+    if ($comment =~ /\bexpires:(\d{9,12})\b/i) {
+        return int($1);
+    }
+    return undef;
+}
+
 sub _parse_list_file {
-    my ($file, $depth, $seen_files) = @_;
+    my ($file, $depth, $seen_files, $dom_allow_out) = @_;
     return () if $depth > 5;
     return () if $seen_files->{$file}++;
 
+    my $now = CORE::time();
     my @cidrs;
     open my $fh, '<', $file or return ();
     while (my $line = <$fh>) {
         $line =~ s/\r?\n\z//;
-        $line =~ s/#.*\z//;
+        my $comment = '';
+        if ($line =~ s/(#.*)\z//) {
+            $comment = $1;
+        }
         $line =~ s/\A\s+//;
         $line =~ s/\s+\z//;
         next if $line eq '';
+
+        # Skip expired temporary allowlist entries (# expires:YYYY-MM-DD or # expires:<epoch>)
+        my $exp = _parse_expiry_comment($comment);
+        next if defined $exp && $exp <= $now;
 
         # Support CSF Include directive: Include /etc/csf/custom.allow
         if ($line =~ /\AInclude\s+(\S+)\z/i) {
             my $inc = $1;
             if (-f $inc) {
-                push @cidrs, _parse_list_file($inc, $depth + 1, $seen_files);
+                push @cidrs, _parse_list_file($inc, $depth + 1, $seen_files, $dom_allow_out);
+            }
+            next;
+        }
+
+        # Support per-domain allowlist: domain:shop.example.com:203.0.113.0/24
+        if ($line =~ /\Adomain:([^:\s]+):(\S+)\z/i) {
+            my ($dom, $spec) = (lc($1), $2);
+            my $c = parse_cidr($spec);
+            if ($c && ref($dom_allow_out) eq 'HASH') {
+                push @{$dom_allow_out->{$dom}}, $c;
             }
             next;
         }
@@ -859,7 +1094,11 @@ sub validate_allowlist_text {
         $line =~ s/\s+\z//;
         next if $line eq '';
 
-        my ($token) = split /\s+/, $line;
+        my $spec = $line;
+        if ($spec =~ /\Adomain:([^:\s]+):(\S+)\z/i) {
+            $spec = $2;
+        }
+        my ($token) = split /\s+/, $spec;
         if (!parse_cidr($token)) {
             push @errors, "Line $line_num: invalid IP or CIDR '$token'";
         }

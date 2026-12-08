@@ -127,7 +127,7 @@ my $port  = $probe->sockport;
 close $probe;
 
 my $portal_bin = File::Spec->catfile($RealBin, '..', 'bin', 'trapguard-portal');
-system("$^X $portal_bin --host 127.0.0.1 --port $port --data-dir $mdata --public-url http://127.0.0.1:$port >/dev/null 2>&1 &");
+system(qq{"$^X" "$portal_bin" --host 127.0.0.1 --port $port --data-dir "$mdata" --public-url http://127.0.0.1:$port >/dev/null 2>&1 &});
 
 my $http = HTTP::Tiny->new(timeout => 4);
 my $base = "http://127.0.0.1:$port";

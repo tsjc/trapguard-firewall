@@ -9,7 +9,19 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '1.0.0';
+our $VERSION = '6.2.0';
+
+my $_JSON_FAST;
+my $_JSON_PRETTY;
+sub json_codec {
+    my ($pretty) = @_;
+    if (!defined $_JSON_FAST) {
+        my $cls = eval { require Cpanel::JSON::XS; 'Cpanel::JSON::XS' } || 'JSON::PP';
+        $_JSON_FAST   = $cls->new->utf8->canonical;
+        $_JSON_PRETTY = $cls->new->utf8->canonical->pretty;
+    }
+    return $pretty ? $_JSON_PRETTY : $_JSON_FAST;
+}
 
 sub default_paths {
     my $config_dir = $ENV{TRAPGUARD_CONFIG_DIR} || '/etc/trapguard';
@@ -18,16 +30,21 @@ sub default_paths {
     my $pid_file   = $ENV{TRAPGUARD_PID_FILE}   || '/run/trapguard.pid';
 
     return {
-        config_dir      => $config_dir,
-        data_dir        => $data_dir,
-        log_dir         => $log_dir,
-        pid_file        => $pid_file,
-        config_file     => File::Spec->catfile($config_dir, 'config.json'),
-        rules_file      => File::Spec->catfile($config_dir, 'rules.conf'),
-        allowlist_file  => File::Spec->catfile($config_dir, 'allowlist.conf'),
-        exclusions_file => File::Spec->catfile($config_dir, 'exclusions.conf'),
-        history_file    => File::Spec->catfile($data_dir,   'blocks.jsonl'),
-        status_file     => File::Spec->catfile($data_dir,   'status.json'),
+        config_dir        => $config_dir,
+        data_dir          => $data_dir,
+        log_dir           => $log_dir,
+        pid_file          => $pid_file,
+        config_file       => File::Spec->catfile($config_dir, 'config.json'),
+        rules_file        => File::Spec->catfile($config_dir, 'rules.conf'),
+        rules_dir         => File::Spec->catdir($config_dir,  'rules.d'),
+        allowlist_file    => File::Spec->catfile($config_dir, 'allowlist.conf'),
+        allowlist_dir     => File::Spec->catdir($config_dir,  'allowlist.d'),
+        exclusions_file   => File::Spec->catfile($config_dir, 'exclusions.conf'),
+        exclusions_dir    => File::Spec->catdir($config_dir,  'exclusions.d'),
+        hooks_dir         => File::Spec->catdir($config_dir,  'hooks.d'),
+        history_file      => File::Spec->catfile($data_dir,   'blocks.jsonl'),
+        status_file       => File::Spec->catfile($data_dir,   'status.json'),
+        offsets_file      => File::Spec->catfile($data_dir,   'offsets.json'),
         secret_file       => File::Spec->catfile($data_dir,   'ui_secret'),
         cloudflare_file   => File::Spec->catfile($data_dir,   'cloudflare_ips.conf'),
         master_queue_file => File::Spec->catfile($data_dir,   'master_queue.jsonl'),
@@ -110,6 +127,69 @@ sub defaults {
         heartbeat_url                => '',
         disabled_categories          => [],
         enabled_categories           => [],
+        shadow_categories            => [],
+        disabled_domains             => [],
+        disabled_users               => [],
+        disabled_resellers           => [],
+        allow_user_optout_file       => JSON::PP::false,
+        honeypot_exclude_domains     => [],
+        category_ttl                 => {},
+        category_threshold           => {},
+        domain_categories            => {},
+        master_rules_shadow_sec      => 0,
+        master_rules_pin_sha256      => '',
+        fast_static_skip             => JSON::PP::true,
+        subnet_autopromote_enabled   => JSON::PP::false,
+        subnet_autopromote_threshold => 5,
+        subnet_autopromote_ttl       => 3600,
+        webhook_quiet_hours          => '',
+        cloudflare_api_token         => '',
+        cloudflare_zone_id           => '',
+        auth_log_enabled             => JSON::PP::false,
+        auth_log_threshold           => 10,
+        http10_mismatch_enabled      => JSON::PP::true,
+        http400_burst_enabled        => JSON::PP::true,
+        http400_burst_threshold      => 20,
+        checkout_abuse_enabled       => JSON::PP::true,
+        checkout_abuse_threshold     => 15,
+        signup_flood_enabled         => JSON::PP::true,
+        signup_flood_threshold       => 12,
+        cache_bust_enabled           => JSON::PP::true,
+        cache_bust_threshold         => 40,
+        ai_recon_enabled             => JSON::PP::true,
+        anomaly_autobrake_enabled    => JSON::PP::false,
+        max_active_firewall_rules    => 0,
+        ignore_paths                 => [],
+        ignore_user_agents           => [],
+        ban_action                   => 'drop',
+        ban_ttl_jitter_pct           => 0,
+        log_format                   => 'text',
+        custom_log_regex             => '',
+        persist_offsets              => JSON::PP::true,
+        protect_cdn_webhooks         => JSON::PP::true,
+        error_ratio_enabled          => JSON::PP::true,
+        error_ratio_min_paths        => 25,
+        error_ratio_threshold        => 90,
+        entropy_fuzz_enabled         => JSON::PP::true,
+        entropy_fuzz_threshold       => 10,
+        graphql_abuse_enabled        => JSON::PP::true,
+        graphql_abuse_threshold      => 6,
+        slowloris_408_enabled        => JSON::PP::true,
+        slowloris_408_threshold      => 15,
+        nginx_499_enabled            => JSON::PP::true,
+        nginx_499_threshold          => 25,
+        wp_flood_enabled             => JSON::PP::true,
+        wp_comment_threshold         => 10,
+        wp_ajax_threshold            => 60,
+        idor_enum_enabled            => JSON::PP::true,
+        idor_enum_threshold          => 25,
+        wp_plugin_enum_enabled       => JSON::PP::true,
+        wp_plugin_enum_threshold     => 8,
+        ipv6_subnet_burst_enabled    => JSON::PP::true,
+        disk_space_guard_pct         => 95,
+        max_rss_mib                  => 150,
+        load_governor_enabled        => JSON::PP::true,
+        hooks_enabled                => JSON::PP::true,
         honeypot_enabled        => JSON::PP::true,
         honeypot_marker         => '',
         ignore_status_codes     => [],
@@ -135,7 +215,47 @@ sub defaults {
 }
 
 sub _json {
-    return JSON::PP->new->utf8->canonical->pretty;
+    return json_codec(1);
+}
+
+sub config_warnings {
+    my ($cfg) = @_;
+    return [] unless ref($cfg) eq 'HASH';
+    my $defs = defaults();
+    my @known = sort keys %{$defs};
+    my @warns;
+    for my $k (sort keys %{$cfg}) {
+        next if exists $defs->{$k};
+        my ($best, $best_d) = ('', 999);
+        for my $cand (@known) {
+            my $d = _edit_distance(lc($k), lc($cand));
+            if ($d < $best_d) { $best_d = $d; $best = $cand; }
+        }
+        my $hint = ($best_d <= 3 && $best ne '') ? " (did you mean '$best'?)" : '';
+        push @warns, "Unknown config key '$k'$hint";
+    }
+    return \@warns;
+}
+
+sub _edit_distance {
+    my ($a, $b) = @_;
+    my ($la, $lb) = (length($a), length($b));
+    return $lb if $la == 0;
+    return $la if $lb == 0;
+    my @prev = (0 .. $lb);
+    for my $i (1 .. $la) {
+        my @cur = ($i);
+        my $ca = substr($a, $i - 1, 1);
+        for my $j (1 .. $lb) {
+            my $cost = ($ca eq substr($b, $j - 1, 1)) ? 0 : 1;
+            my $m = $prev[$j] + 1;
+            $m = $cur[$j - 1] + 1 if $cur[$j - 1] + 1 < $m;
+            $m = $prev[$j - 1] + $cost if $prev[$j - 1] + $cost < $m;
+            push @cur, $m;
+        }
+        @prev = @cur;
+    }
+    return $prev[$lb];
 }
 
 sub load_config {
@@ -188,9 +308,67 @@ sub validate_config {
         push @errors, 'csf_bin must be a valid absolute path';
     }
 
-    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories allow_hostnames)) {
+    for my $arr_key (qw(watch_dirs watch_files csf_list_files ignore_status_codes burst_scan_status_codes disabled_categories enabled_categories shadow_categories disabled_domains disabled_users disabled_resellers allow_hostnames ignore_paths ignore_user_agents)) {
         if (defined $cfg->{$arr_key} && ref($cfg->{$arr_key}) ne 'ARRAY') {
             push @errors, "$arr_key must be an array";
+        }
+    }
+    if (ref($cfg->{disabled_domains}) eq 'ARRAY') {
+        for my $d (@{$cfg->{disabled_domains}}) {
+            if (!defined normalize_domain_pattern($d)) {
+                push @errors, "Invalid domain pattern in disabled_domains: " . (defined $d ? $d : 'undef');
+                last;
+            }
+        }
+    }
+    for my $ukey (qw(disabled_users disabled_resellers)) {
+        if (ref($cfg->{$ukey}) eq 'ARRAY') {
+            for my $u (@{$cfg->{$ukey}}) {
+                if (!defined normalize_username($u)) {
+                    push @errors, "Invalid username in $ukey: " . (defined $u ? $u : 'undef');
+                    last;
+                }
+            }
+        }
+    }
+
+    for my $hash_key (qw(category_ttl category_threshold domain_categories)) {
+        if (defined $cfg->{$hash_key} && ref($cfg->{$hash_key}) ne 'HASH') {
+            push @errors, "$hash_key must be a JSON object";
+        }
+    }
+    _check_int(\@errors, $cfg, 'master_rules_shadow_sec', 0, 604800) if defined $cfg->{master_rules_shadow_sec};
+    _check_int(\@errors, $cfg, 'subnet_autopromote_threshold', 2, 100) if defined $cfg->{subnet_autopromote_threshold};
+    _check_int(\@errors, $cfg, 'subnet_autopromote_ttl', 60, 604800) if defined $cfg->{subnet_autopromote_ttl};
+    if (defined $cfg->{master_rules_pin_sha256} && $cfg->{master_rules_pin_sha256} ne ''
+        && $cfg->{master_rules_pin_sha256} !~ /\A[0-9a-f]{64}\z/i) {
+        push @errors, 'master_rules_pin_sha256 must be a 64-character hex SHA-256 hash (or empty)';
+    }
+    if (defined $cfg->{webhook_quiet_hours} && $cfg->{webhook_quiet_hours} ne ''
+        && $cfg->{webhook_quiet_hours} !~ /\A\d{2}:\d{2}-\d{2}:\d{2}\z/) {
+        push @errors, 'webhook_quiet_hours must be HH:MM-HH:MM UTC (e.g. 00:00-06:00) or empty';
+    }
+
+    my $ban_action = defined $cfg->{ban_action} ? lc($cfg->{ban_action}) : 'drop';
+    if ($ban_action ne 'drop' && $ban_action ne 'reject') {
+        push @errors, "ban_action must be 'drop' or 'reject'";
+    }
+    _check_int(\@errors, $cfg, 'ban_ttl_jitter_pct', 0, 50) if defined $cfg->{ban_ttl_jitter_pct};
+    _check_int(\@errors, $cfg, 'disk_space_guard_pct', 0, 99) if defined $cfg->{disk_space_guard_pct};
+    _check_int(\@errors, $cfg, 'max_rss_mib', 0, 16384) if defined $cfg->{max_rss_mib};
+
+    my $log_format = defined $cfg->{log_format} ? lc($cfg->{log_format}) : 'text';
+    if ($log_format !~ /\A(?:text|json|cef)\z/) {
+        push @errors, "log_format must be 'text', 'json', or 'cef'";
+    }
+
+    if (defined $cfg->{custom_log_regex} && $cfg->{custom_log_regex} ne '') {
+        if ($cfg->{custom_log_regex} =~ /\(\?\??\{/) {
+            push @errors, 'custom_log_regex must not contain embedded Perl code blocks';
+        }
+        else {
+            eval { qr/$cfg->{custom_log_regex}/ };
+            push @errors, "custom_log_regex is not a valid regex: $@" if $@;
         }
     }
 
@@ -211,8 +389,8 @@ sub validate_config {
     }
 
     my $driver = defined $cfg->{driver} ? $cfg->{driver} : 'auto';
-    if ($driver !~ /\A(?:auto|csf|imunify360|fail2ban|nftables|ufw|firewalld|iptables|noop)\z/) {
-        push @errors, "driver must be one of: auto, csf, imunify360, fail2ban, nftables, ufw, firewalld, iptables, noop";
+    if ($driver !~ /\A(?:auto|csf|imunify360|fail2ban|nftables|ipset|ufw|firewalld|pf|iptables|noop)\z/) {
+        push @errors, "driver must be one of: auto, csf, imunify360, fail2ban, nftables, ipset, ufw, firewalld, pf, iptables, noop";
     }
 
     if ($driver eq 'fail2ban' && (!defined $cfg->{f2b_jail} || $cfg->{f2b_jail} eq '')) {
@@ -386,6 +564,164 @@ sub append_line_locked {
     close $fh;
     chmod($mode, $path);
     return 1;
+}
+
+sub normalize_domain_pattern {
+    my ($raw) = @_;
+    return undef unless defined $raw && !ref($raw);
+    my $d = lc($raw);
+    $d =~ s/\A\s+|\s+\z//g;
+    $d =~ s/\Ahttps?:\/\///;
+    $d =~ s/[\/?#].*\z//;
+    $d =~ s/:\d+\z//;
+    $d =~ s/\.\z//;
+    return undef if $d eq '' || length($d) > 253;
+    return $d if $d =~ /\A(?:\*\.)?[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+\z/;
+    return undef;
+}
+
+sub normalize_username {
+    my ($raw) = @_;
+    return undef unless defined $raw && !ref($raw);
+    my $u = lc($raw);
+    $u =~ s/\A\s+|\s+\z//g;
+    return $u if $u =~ /\A[a-z_][a-z0-9._\-]{0,63}\z/;
+    return undef;
+}
+
+sub domain_matches_pattern {
+    my ($domain, $pattern) = @_;
+    return 0 unless defined $domain && defined $pattern && $domain ne '' && $pattern ne '';
+    my $d = lc($domain);
+    $d =~ s/:\d+\z//;
+    $d =~ s/\.\z//;
+    my $p = lc($pattern);
+    $p =~ s/\.\z//;
+
+    if ($p =~ /\A\*\.(.+)\z/) {
+        my $base = $1;
+        return ($d eq $base || substr($d, -length(".$base")) eq ".$base") ? 1 : 0;
+    }
+    return 1 if $d eq $p;
+    # Treat www.example.com and example.com symmetrically when disabling a domain
+    my $d_bare = $d; $d_bare =~ s/\Awww\.//;
+    my $p_bare = $p; $p_bare =~ s/\Awww\.//;
+    return ($d_bare ne '' && $d_bare eq $p_bare) ? 1 : 0;
+}
+
+# Discovers cPanel & DirectAdmin accounts and their owned domains.
+# Hermetic env overrides: TRAPGUARD_USERDOMAINS_FILE, TRAPGUARD_USERDATA_DIR, TRAPGUARD_DA_USERS_DIR
+sub discover_panel_user_domains {
+    my (%opts) = @_;
+    my %by_user;
+    my %by_domain;
+
+    # 1. cPanel /etc/userdomains (authoritative map of primary, addon, parked & subdomains -> cPanel user)
+    my $udoms_file = defined $opts{userdomains_file}
+        ? $opts{userdomains_file}
+        : (defined $ENV{TRAPGUARD_USERDOMAINS_FILE} ? $ENV{TRAPGUARD_USERDOMAINS_FILE} : '/etc/userdomains');
+    if (defined $udoms_file && $udoms_file ne '' && -f $udoms_file && open(my $ufh, '<', $udoms_file)) {
+        while (my $line = <$ufh>) {
+            $line =~ s/\r?\n\z//;
+            next if $line eq '' || substr($line, 0, 1) eq '#' || substr($line, 0, 1) eq '*';
+            if ($line =~ /\A([^:\s]+):\s*([A-Za-z0-9._\-]+)\s*\z/) {
+                my ($dom, $usr) = (lc($1), lc($2));
+                next if $usr eq 'nobody' || $usr eq 'root';
+                $by_domain{$dom} ||= $usr;
+                $by_user{$usr}{$dom} = 1;
+            }
+        }
+        close $ufh;
+    }
+
+    # 2. cPanel /var/cpanel/userdata/<user>/*
+    my $ud_dir = defined $opts{userdata_dir}
+        ? $opts{userdata_dir}
+        : (defined $ENV{TRAPGUARD_USERDATA_DIR} ? $ENV{TRAPGUARD_USERDATA_DIR} : '/var/cpanel/userdata');
+    if (defined $ud_dir && $ud_dir ne '' && -d $ud_dir && opendir(my $dh, $ud_dir)) {
+        for my $usr (sort grep { !/^\./ && $_ ne 'nobody' && -d File::Spec->catdir($ud_dir, $_) } readdir($dh)) {
+            my $u = lc($usr);
+            $by_user{$u} ||= {};
+            my $pdir = File::Spec->catdir($ud_dir, $usr);
+            if (opendir my $udh, $pdir) {
+                for my $ent (readdir($udh)) {
+                    next if $ent =~ /\A\./ || $ent eq 'main' || $ent =~ /\.cache\z/ || $ent =~ /_SSL\z/;
+                    my $f = File::Spec->catfile($pdir, $ent);
+                    next unless -f $f;
+                    my $dom = lc($ent);
+                    if ($dom =~ /\./) {
+                        $by_domain{$dom} ||= $u;
+                        $by_user{$u}{$dom} = 1;
+                    }
+                }
+                closedir $udh;
+            }
+        }
+        closedir $dh;
+    }
+
+    # 3. DirectAdmin /usr/local/directadmin/data/users/<user>/domains.list
+    my $da_dir = defined $opts{da_users_dir}
+        ? $opts{da_users_dir}
+        : (defined $ENV{TRAPGUARD_DA_USERS_DIR} ? $ENV{TRAPGUARD_DA_USERS_DIR} : '/usr/local/directadmin/data/users');
+    if (defined $da_dir && $da_dir ne '' && -d $da_dir && opendir(my $ddh, $da_dir)) {
+        for my $usr (sort grep { !/^\./ && -d File::Spec->catdir($da_dir, $_) } readdir($ddh)) {
+            my $u = lc($usr);
+            my $dlist = File::Spec->catfile($da_dir, $usr, 'domains.list');
+            next unless -f $dlist;
+            $by_user{$u} ||= {};
+            if (open my $lfh, '<', $dlist) {
+                while (my $dom = <$lfh>) {
+                    $dom =~ s/\A\s+|\s+\z//g;
+                    next if $dom eq '' || $dom =~ m{[/\\]};
+                    $dom = lc($dom);
+                    $by_domain{$dom} ||= $u;
+                    $by_user{$u}{$dom} = 1;
+                }
+                close $lfh;
+            }
+        }
+        closedir $ddh;
+    }
+
+    # 4. cPanel /etc/trueuserowners (maps every cPanel account -> WHM Reseller owner!)
+    #    Format: "accountuser: resellername" (also includes reseller's own account)
+    my %by_reseller;
+    my %user_owner;
+    my $owners_file = defined $opts{userowners_file}
+        ? $opts{userowners_file}
+        : (defined $ENV{TRAPGUARD_USEROWNERS_FILE} ? $ENV{TRAPGUARD_USEROWNERS_FILE} : '/etc/trueuserowners');
+    if (defined $owners_file && $owners_file ne '' && -f $owners_file && open(my $ofh, '<', $owners_file)) {
+        while (my $line = <$ofh>) {
+            $line =~ s/\r?\n\z//;
+            next if $line eq '' || substr($line, 0, 1) eq '#';
+            if ($line =~ /\A([A-Za-z0-9._\-]+):\s*([A-Za-z0-9._\-]+)\s*\z/) {
+                my ($acct, $owner) = (lc($1), lc($2));
+                next if $acct eq 'nobody';
+                $user_owner{$acct} = $owner;
+                $by_reseller{$owner}{$acct} = 1;
+                # Also treat a reseller's own account as owned by itself if it exists in by_user
+                $by_reseller{$acct}{$acct} = 1 if exists $by_reseller{$acct};
+            }
+        }
+        close $ofh;
+    }
+    # Ensure every reseller also includes its own account username
+    for my $res (keys %by_reseller) {
+        $by_reseller{$res}{$res} = 1 if exists $by_user{$res} || exists $user_owner{$res};
+    }
+
+    my %users_out     = map { $_ => [ sort keys %{$by_user{$_}} ] } keys %by_user;
+    my %resellers_out = map { $_ => [ sort keys %{$by_reseller{$_}} ] } keys %by_reseller;
+    return {
+        by_user     => \%users_out,
+        by_domain   => \%by_domain,
+        by_reseller => \%resellers_out,
+        user_owner  => \%user_owner,
+        users       => [ sort keys %users_out ],
+        domains     => [ sort keys %by_domain ],
+        resellers   => [ sort grep { $_ ne 'root' } keys %resellers_out ],
+    };
 }
 
 sub to_bool {

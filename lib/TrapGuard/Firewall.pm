@@ -30,6 +30,8 @@ my %BIN_SEARCH_PATHS = (
     fail2ban     => ['/usr/bin/fail2ban-client', '/usr/local/bin/fail2ban-client'],
     fail2ban_bin => ['/usr/bin/fail2ban-client', '/usr/local/bin/fail2ban-client'],
     nftables     => ['/usr/sbin/nft', '/sbin/nft', '/usr/bin/nft', '/bin/nft'],
+    ipset        => ['/usr/sbin/ipset', '/sbin/ipset', '/usr/bin/ipset'],
+    pf           => ['/sbin/pfctl', '/usr/sbin/pfctl'],
     ufw          => ['/usr/sbin/ufw', '/sbin/ufw', '/usr/bin/ufw'],
     firewalld    => ['/usr/bin/firewall-cmd', '/usr/sbin/firewall-cmd'],
     iptables     => ['/usr/sbin/iptables', '/sbin/iptables', '/usr/bin/iptables', '/bin/iptables'],
@@ -43,6 +45,8 @@ my %FILE_FOR = (
     fail2ban     => 'fail2ban-client',
     fail2ban_bin => 'fail2ban-client',
     nftables     => 'nft',
+    ipset        => 'ipset',
+    pf           => 'pfctl',
     ufw          => 'ufw',
     firewalld    => 'firewall-cmd',
     iptables     => 'iptables',
@@ -73,8 +77,10 @@ sub available_drivers {
     push @found, 'imunify360' if find_binary('imunify360');
     push @found, 'fail2ban'   if find_binary('fail2ban_bin');
     push @found, 'nftables'   if find_binary('nftables');
+    push @found, 'ipset'      if find_binary('ipset') && find_binary('iptables');
     push @found, 'ufw'        if find_binary('ufw');
     push @found, 'firewalld'  if find_binary('firewalld');
+    push @found, 'pf'         if find_binary('pf');
     push @found, 'iptables'   if find_binary('iptables');
     return wantarray ? @found : [@found];
 }
@@ -144,7 +150,23 @@ sub detect {
         $out->{nftables} = { path => undef, usable => 0, note => 'not installed' };
     }
 
-    my $ipt = find_binary('iptables');
+    my $ipset = find_binary('ipset');
+    my $ipt   = find_binary('iptables');
+    if ($ipset && $ipt) {
+        $out->{ipset} = { path => $ipset, usable => 1, note => 'O(1) ipset hash:ip + iptables -m set' };
+    }
+    else {
+        $out->{ipset} = { path => undef, usable => 0, note => 'not installed' };
+    }
+
+    my $pf = find_binary('pf');
+    if ($pf) {
+        $out->{pf} = { path => $pf, usable => 1, note => 'BSD pf table (pfctl -t trapguard)' };
+    }
+    else {
+        $out->{pf} = { path => undef, usable => 0, note => 'not installed' };
+    }
+
     if ($ipt) {
         my $ip6 = find_binary('ip6tables');
         $out->{iptables} = {
@@ -253,6 +275,7 @@ sub resolve_driver {
     return 'fail2ban'   if find_binary('fail2ban_bin');
     return 'nftables'   if find_binary('nftables');
     return 'iptables'   if find_binary('iptables');
+    return 'pf'         if find_binary('pf');
     return 'noop';
 }
 
@@ -263,6 +286,7 @@ sub new {
     my $driver = resolve_driver(($opts{driver} // ($cfg->{driver} || 'auto')), $cfg->{csf_bin});
 
     my $self = bless {
+        config              => $cfg,
         driver              => $driver,
         csf_bin             => $cfg->{csf_bin} || '/usr/sbin/csf',
         csf_timeout_sec     => $cfg->{csf_timeout_sec} || 15,
@@ -270,11 +294,15 @@ sub new {
         f2b_jail            => $cfg->{f2b_jail} || 'trapguard',
         f2b_client          => find_binary('fail2ban_bin'),
         nft_bin             => find_binary('nftables'),
+        ipset_bin           => find_binary('ipset'),
+        pf_bin              => find_binary('pf'),
         ufw_bin             => find_binary('ufw'),
         firewalld_bin       => find_binary('firewalld'),
         iptables_bin        => find_binary('iptables'),
         ip6tables_bin       => find_binary('ip6tables'),
         ban_mode            => $cfg->{ban_mode} || 'permanent',
+        ban_action          => lc($cfg->{ban_action} || 'drop'),
+        ban_ttl_jitter_pct  => int($cfg->{ban_ttl_jitter_pct} || 0),
         temp_ban_ttl        => $cfg->{temp_ban_ttl} || 86400,
         dry_run                => TrapGuard::Config::to_bool($cfg->{dry_run}),
         protect_cloudflare_ips => defined $opts{protect_cloudflare_ips}
@@ -312,6 +340,8 @@ sub is_available {
     return 1 if $d eq 'imunify360' && defined $self->{imunify_bin};
     return 1 if $d eq 'fail2ban' && defined $self->{f2b_client};
     return 1 if $d eq 'nftables'  && defined $self->{nft_bin};
+    return 1 if $d eq 'ipset'     && defined $self->{ipset_bin} && defined $self->{iptables_bin};
+    return 1 if $d eq 'pf'        && defined $self->{pf_bin};
     return 1 if $d eq 'ufw'       && defined $self->{ufw_bin};
     return 1 if $d eq 'firewalld' && defined $self->{firewalld_bin};
     return 1 if $d eq 'iptables'  && defined $self->{iptables_bin};
@@ -406,6 +436,16 @@ sub ban_ip {
                  message => 'Already handled within cooldown window' };
     }
 
+    # Built-in active firewall-rule ceiling: evict oldest temporary iptables ban if ceiling exceeded
+    my $max_fw = int($self->{config}{max_active_firewall_rules} || 0);
+    if ($max_fw > 0 && $self->{driver} eq 'iptables' && scalar(keys %{$self->{_ipt_expiry}}) >= $max_fw) {
+        my @oldest_tmp = sort { _ipt_entry_expiry($self->{_ipt_expiry}{$a}) <=> _ipt_entry_expiry($self->{_ipt_expiry}{$b}) }
+                         grep { _ipt_entry_expiry($self->{_ipt_expiry}{$_}) > 0 } keys %{$self->{_ipt_expiry}};
+        if (@oldest_tmp) {
+            $self->unban_ip($oldest_tmp[0]);
+        }
+    }
+
     my $domain = defined $args{domain} ? $args{domain} : 'unknown';
     my $path   = defined $args{path}   ? $args{path}   : '/';
     my $rule   = defined $args{rule}   ? $args{rule}   : 'unknown';
@@ -414,6 +454,18 @@ sub ban_ip {
     my $ua     = defined $args{user_agent} ? substr($args{user_agent}, 0, 200) : '';
 
     my $eff_mode = defined $args{ban_mode_override} ? $args{ban_mode_override} : $self->{ban_mode};
+    my $eff_ttl  = int($self->{temp_ban_ttl});
+    if (defined $args{ttl_override} && $args{ttl_override} =~ /\A\d+\z/ && $args{ttl_override} >= 60) {
+        $eff_ttl  = int($args{ttl_override});
+        $eff_mode = 'temporary' unless defined $args{ban_mode_override};
+    }
+    if ($eff_mode eq 'temporary' && ($self->{ban_ttl_jitter_pct} || 0) > 0) {
+        my $j = $self->{ban_ttl_jitter_pct} / 100.0;
+        my $delta = int($eff_ttl * $j * (rand(2) - 1));
+        $eff_ttl += $delta;
+        $eff_ttl = 60 if $eff_ttl < 60;
+    }
+    local $self->{temp_ban_ttl} = $eff_ttl;
     my $ban_mode = ($eff_mode eq 'temporary') ? 'temporary' : 'permanent';
     my $comment  = sanitize_comment("TrapGuard: $path on $domain (rule:$rule)");
 
@@ -441,6 +493,14 @@ sub ban_ip {
         ($ok, $res_status, $action, $msg) = $self->_ban_nftables($ip, $ban_mode);
         $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
     }
+    elsif ($self->{driver} eq 'ipset') {
+        ($ok, $res_status, $action, $msg) = $self->_ban_ipset($ip, $ban_mode);
+        $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
+    }
+    elsif ($self->{driver} eq 'pf') {
+        ($ok, $res_status, $action, $msg) = $self->_ban_pf($ip, $ban_mode);
+        $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
+    }
     elsif ($self->{driver} eq 'ufw') {
         ($ok, $res_status, $action, $msg) = $self->_ban_ufw($ip, $comment);
         $ttl = $ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0;
@@ -458,12 +518,40 @@ sub ban_ip {
         $msg = "Unknown firewall driver $self->{driver}";
     }
 
+    # Graceful firewall backend hot-fallback: if primary driver failed because its service/binary
+    # is down (e.g. fail2ban stopped), fall back cleanly to nftables or iptables so bans still land!
+    if (!$ok && !$self->{dry_run} && $self->{driver} ne 'noop'
+        && ($msg =~ /not\s+found|failed\s+to\s+access\s+socket|is\s+fail2ban\s+running|exited\s+127|Connection\s+refused/i))
+    {
+        if ($self->{driver} ne 'nftables' && defined $self->{nft_bin}) {
+            my ($f_ok, $f_st, $f_act, $f_msg) = $self->_ban_nftables($ip, $ban_mode);
+            if ($f_ok) {
+                ($ok, $res_status, $action, $msg) = ($f_ok, $f_st, $f_act, "hot-fallback(nftables): $f_msg");
+                $self->{logger}->('warn', "[$self->{driver}] primary driver failed; hot-fallback banned $ip via nftables");
+            }
+        }
+        elsif ($self->{driver} ne 'iptables' && defined $self->{iptables_bin}) {
+            my ($f_ok, $f_st, $f_act, $f_msg) = $self->_ban_iptables($ip, $ban_mode, $comment, $now);
+            if ($f_ok) {
+                ($ok, $res_status, $action, $msg) = ($f_ok, $f_st, $f_act, "hot-fallback(iptables): $f_msg");
+                $self->{logger}->('warn', "[$self->{driver}] primary driver failed; hot-fallback banned $ip via iptables");
+            }
+        }
+    }
+
     if ($ok && $res_status ne 'csf_allowed') {
         $self->{_cooldown}{$ip} = $now;
         # Optional: sever active keep-alive attacker sockets via conntrack when enabled
         if ($res_status eq 'blocked' && TrapGuard::Config::to_bool($self->{config}{kill_conntrack_on_ban})) {
             my $ct = find_binary('conntrack');
             $self->_run_tool($ct, '-D', '-s', $ip) if defined $ct;
+        }
+        # Optional: push confirmed attacker straight to Cloudflare WAF IP Access Rules API
+        if ($res_status eq 'blocked'
+            && ($self->{config}{cloudflare_api_token} // '') ne ''
+            && ($self->{config}{cloudflare_zone_id}   // '') ne '')
+        {
+            $self->push_cloudflare_waf($ip, "TrapGuard: $rule", async => 1);
         }
     }
     if (!$ok) {
@@ -531,6 +619,17 @@ sub unban_ip {
         $any_ok = 1 if $rc == 0;
         push @outputs, $out;
     }
+    elsif ($self->{driver} eq 'ipset') {
+        my $set = ($ip =~ /:/) ? 'trapguard_v6' : 'trapguard_v4';
+        my ($rc, $out) = $self->_run_tool($self->{ipset_bin}, 'del', $set, $ip, '-exist');
+        $any_ok = 1 if $rc == 0;
+        push @outputs, $out;
+    }
+    elsif ($self->{driver} eq 'pf') {
+        my ($rc, $out) = $self->_run_tool($self->{pf_bin}, '-t', 'trapguard', '-T', 'delete', $ip);
+        $any_ok = 1 if $rc == 0;
+        push @outputs, $out;
+    }
     elsif ($self->{driver} eq 'ufw') {
         my ($rc, $out) = $self->_run_tool($self->{ufw_bin}, 'delete', 'deny', 'from', $ip, 'to', 'any');
         $any_ok = 1 if $rc == 0;
@@ -595,15 +694,19 @@ sub _ipt_entry_expiry {
 sub _delete_iptables_rule {
     my ($self, $bin, $ip, $comment) = @_;
     my @outs;
-    # On real Linux iptables, -D must match the exact -m comment spec used at -I time.
-    if (defined $comment && $comment ne '') {
-        my ($rc_c, $out_c) = $self->_run_tool($bin, '-D', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5', '-m', 'comment', '--comment', $comment);
-        return (1, $out_c) if $rc_c == 0;
-        push @outs, $out_c if defined $out_c && $out_c ne '';
+    my $primary = ($self->{ban_action} && $self->{ban_action} eq 'reject') ? 'REJECT' : 'DROP';
+    my @targets = ($primary eq 'REJECT') ? ('REJECT', 'DROP') : ('DROP', 'REJECT');
+    for my $target (@targets) {
+        # On real Linux iptables, -D must match the exact -m comment spec used at -I time.
+        if (defined $comment && $comment ne '') {
+            my ($rc_c, $out_c) = $self->_run_tool($bin, '-D', 'INPUT', '-s', $ip, '-j', $target, '-w', '5', '-m', 'comment', '--comment', $comment);
+            return (1, $out_c) if $rc_c == 0;
+            push @outs, $out_c if defined $out_c && $out_c ne '';
+        }
+        my ($rc_p, $out_p) = $self->_run_tool($bin, '-D', 'INPUT', '-s', $ip, '-j', $target, '-w', '5');
+        return (1, $out_p) if $rc_p == 0;
+        push @outs, $out_p if defined $out_p && $out_p ne '';
     }
-    my ($rc_p, $out_p) = $self->_run_tool($bin, '-D', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5');
-    return (1, $out_p) if $rc_p == 0;
-    push @outs, $out_p if defined $out_p && $out_p ne '';
     return (0, join(' | ', @outs));
 }
 
@@ -746,17 +849,63 @@ sub _ensure_nftables_schema {
     my ($self) = @_;
     return 1 if $self->{_nft_ready};
     return 0 unless defined $self->{nft_bin};
+    my $verdict = ($self->{ban_action} && $self->{ban_action} eq 'reject') ? 'reject' : 'drop';
     my ($rc) = $self->_run_tool($self->{nft_bin}, 'list', 'table', 'inet', 'trapguard');
     if ($rc != 0) {
         $self->_run_tool($self->{nft_bin}, 'add', 'table', 'inet', 'trapguard');
         $self->_run_tool($self->{nft_bin}, 'add', 'set', 'inet', 'trapguard', 'blocked_v4', '{ type ipv4_addr; flags timeout; }');
         $self->_run_tool($self->{nft_bin}, 'add', 'set', 'inet', 'trapguard', 'blocked_v6', '{ type ipv6_addr; flags timeout; }');
         $self->_run_tool($self->{nft_bin}, 'add', 'chain', 'inet', 'trapguard', 'input', '{ type filter hook input priority -10; policy accept; }');
-        $self->_run_tool($self->{nft_bin}, 'add', 'rule', 'inet', 'trapguard', 'input', 'ip', 'saddr', '@blocked_v4', 'drop');
-        $self->_run_tool($self->{nft_bin}, 'add', 'rule', 'inet', 'trapguard', 'input', 'ip6', 'saddr', '@blocked_v6', 'drop');
+        $self->_run_tool($self->{nft_bin}, 'add', 'rule', 'inet', 'trapguard', 'input', 'ip', 'saddr', '@blocked_v4', $verdict);
+        $self->_run_tool($self->{nft_bin}, 'add', 'rule', 'inet', 'trapguard', 'input', 'ip6', 'saddr', '@blocked_v6', $verdict);
     }
     $self->{_nft_ready} = 1;
     return 1;
+}
+
+sub _ensure_ipset_schema {
+    my ($self) = @_;
+    return 1 if $self->{_ipset_ready};
+    return 0 unless defined $self->{ipset_bin};
+    my $target = ($self->{ban_action} && $self->{ban_action} eq 'reject') ? 'REJECT' : 'DROP';
+    $self->_run_tool($self->{ipset_bin}, 'create', 'trapguard_v4', 'hash:ip', 'family', 'inet', 'timeout', '0', 'maxelem', '262144', '-exist');
+    $self->_run_tool($self->{ipset_bin}, 'create', 'trapguard_v6', 'hash:ip', 'family', 'inet6', 'timeout', '0', 'maxelem', '262144', '-exist');
+    if (defined $self->{iptables_bin}) {
+        my ($rc4) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-m', 'set', '--match-set', 'trapguard_v4', 'src', '-j', $target, '-w', '5');
+        if ($rc4 != 0) {
+            $self->_run_tool($self->{iptables_bin}, '-I', 'INPUT', '1', '-m', 'set', '--match-set', 'trapguard_v4', 'src', '-j', $target, '-w', '5');
+        }
+    }
+    if (defined $self->{ip6tables_bin}) {
+        my ($rc6) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-m', 'set', '--match-set', 'trapguard_v6', 'src', '-j', $target, '-w', '5');
+        if ($rc6 != 0) {
+            $self->_run_tool($self->{ip6tables_bin}, '-I', 'INPUT', '1', '-m', 'set', '--match-set', 'trapguard_v6', 'src', '-j', $target, '-w', '5');
+        }
+    }
+    $self->{_ipset_ready} = 1;
+    return 1;
+}
+
+sub _ban_ipset {
+    my ($self, $ip, $ban_mode) = @_;
+    return (0, 'csf_error', 'error', 'ipset binary not found') unless defined $self->{ipset_bin};
+    $self->_ensure_ipset_schema();
+    my $set = ($ip =~ /:/) ? 'trapguard_v6' : 'trapguard_v4';
+    my @args = ('add', $set, $ip, '-exist');
+    push @args, 'timeout', int($self->{temp_ban_ttl}) if $ban_mode eq 'temporary';
+    my ($rc, $out) = $self->_run_tool($self->{ipset_bin}, @args);
+    $out =~ s/\s+\z//;
+    return (1, 'blocked', $ban_mode, $out || "added $ip to ipset $set ($ban_mode)") if $rc == 0;
+    return (0, 'csf_error', 'error', $out || "ipset exited $rc");
+}
+
+sub _ban_pf {
+    my ($self, $ip, $ban_mode) = @_;
+    return (0, 'csf_error', 'error', 'pfctl binary not found') unless defined $self->{pf_bin};
+    my ($rc, $out) = $self->_run_tool($self->{pf_bin}, '-t', 'trapguard', '-T', 'add', $ip);
+    $out =~ s/\s+\z//;
+    return (1, 'blocked', $ban_mode, $out || "added $ip to pf table trapguard") if $rc == 0;
+    return (0, 'csf_error', 'error', $out || "pfctl exited $rc");
 }
 
 sub _ban_nftables {
@@ -814,6 +963,8 @@ sub _ban_iptables {
     return (0, 'csf_error', 'error', 'iptables binary not found') unless ($v4 && defined $self->{iptables_bin})
                                                                        || ($v6 && defined $self->{ip6tables_bin});
 
+    my $target = ($self->{ban_action} && $self->{ban_action} eq 'reject') ? 'REJECT' : 'DROP';
+
     # Already present? Check exact stored comment rule first, then plain rule (-w 5 waits for xtables lock)
     my $have = 0;
     my $prev = $self->{_ipt_expiry}{$ip};
@@ -821,21 +972,21 @@ sub _ban_iptables {
 
     if ($v4 && defined $self->{iptables_bin}) {
         if (defined $prev_comment && $prev_comment ne '') {
-            my ($rc_c) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5', '-m', 'comment', '--comment', $prev_comment);
+            my ($rc_c) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-s', $ip, '-j', $target, '-w', '5', '-m', 'comment', '--comment', $prev_comment);
             $have = 1 if $rc_c == 0;
         }
         if (!$have) {
-            my ($rc) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5');
+            my ($rc) = $self->_run_tool($self->{iptables_bin}, '-C', 'INPUT', '-s', $ip, '-j', $target, '-w', '5');
             $have = 1 if $rc == 0;
         }
     }
     if (!$have && $v6 && defined $self->{ip6tables_bin}) {
         if (defined $prev_comment && $prev_comment ne '') {
-            my ($rc_c) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5', '-m', 'comment', '--comment', $prev_comment);
+            my ($rc_c) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-s', $ip, '-j', $target, '-w', '5', '-m', 'comment', '--comment', $prev_comment);
             $have = 1 if $rc_c == 0;
         }
         if (!$have) {
-            my ($rc) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-s', $ip, '-j', 'DROP', '-w', '5');
+            my ($rc) = $self->_run_tool($self->{ip6tables_bin}, '-C', 'INPUT', '-s', $ip, '-j', $target, '-w', '5');
             $have = 1 if $rc == 0;
         }
     }
@@ -848,13 +999,13 @@ sub _ban_iptables {
     my @insert_rc;
     if ($v4 && defined $self->{iptables_bin}) {
         my ($rc, $out) = $self->_run_tool($self->{iptables_bin},
-            '-I', 'INPUT', '1', '-s', $ip, '-j', 'DROP', '-w', '5',
+            '-I', 'INPUT', '1', '-s', $ip, '-j', $target, '-w', '5',
             '-m', 'comment', '--comment', $comment);
         push @insert_rc, $rc;
     }
     if ($v6 && defined $self->{ip6tables_bin}) {
         my ($rc, $out) = $self->_run_tool($self->{ip6tables_bin},
-            '-I', 'INPUT', '1', '-s', $ip, '-j', 'DROP', '-w', '5',
+            '-I', 'INPUT', '1', '-s', $ip, '-j', $target, '-w', '5',
             '-m', 'comment', '--comment', $comment);
         push @insert_rc, $rc;
     }
@@ -892,15 +1043,269 @@ sub verify_chains {
         my ($rc) = $self->_run_tool($self->{nft_bin}, 'list', 'table', 'inet', 'trapguard');
         if ($rc != 0) {
             $self->{_nft_ready} = 0;
-            $self->_ensure_nft_table();
+            $self->_ensure_nftables_schema();
             $self->{logger}->('warn', '[nftables] Re-attached self-healing inet trapguard table after external firewall reload');
             return 0;
         }
+    }
+    elsif ($self->{driver} eq 'ipset' && defined $self->{ipset_bin}) {
+        $self->{_ipset_ready} = 0;
+        $self->_ensure_ipset_schema();
     }
     elsif ($self->{driver} eq 'iptables') {
         $self->restore_persisted_bans();
     }
     return 1;
+}
+
+# Atomic nftables batch insertion (coalesces up to 500 IPs into a single `nft -f` transaction)
+sub ban_ips_batch {
+    my ($self, $ips, %opts) = @_;
+    return { ok => 0, added => 0, message => 'Empty IP list' } unless ref($ips) eq 'ARRAY' && @{$ips};
+    my (@v4, @v6, %seen);
+    my $skipped = 0;
+    for my $raw (@{$ips}) {
+        my $ip = TrapGuard::IP::normalize_ip($raw);
+        next unless defined $ip && !$seen{$ip}++;
+        if (($self->{protect_cloudflare_ips} && TrapGuard::IP::is_cloudflare_ip($ip, $self->{cloudflare_file}))
+            || ($self->{protect_search_crawlers} && TrapGuard::IP::is_search_crawler_ip($ip, $self->{crawler_file})))
+        {
+            $skipped++;
+            next;
+        }
+        if (index($ip, ':') >= 0) { push @v6, $ip; } else { push @v4, $ip; }
+    }
+    if ($self->{driver} eq 'nftables' && !$self->{dry_run} && defined $self->{nft_bin}) {
+        $self->_ensure_nftables_schema();
+        my $ttl_sfx = (($opts{ban_mode} // $self->{ban_mode}) eq 'temporary')
+            ? (' timeout ' . int($opts{ttl} || $self->{temp_ban_ttl}) . 's')
+            : '';
+        my @lines;
+        if (@v4) {
+            push @lines, 'add element inet trapguard blocked_v4 { ' . join(', ', map { "$_$ttl_sfx" } @v4) . ' }';
+        }
+        if (@v6) {
+            push @lines, 'add element inet trapguard blocked_v6 { ' . join(', ', map { "$_$ttl_sfx" } @v6) . ' }';
+        }
+        if (@lines) {
+            require File::Temp;
+            my ($tfh, $tpath) = File::Temp::tempfile('tg-nft-batch-XXXXXX', TMPDIR => 1, UNLINK => 1);
+            print $tfh join("\n", @lines) . "\n";
+            close $tfh;
+            my ($rc, $out) = $self->_run_tool($self->{nft_bin}, '-f', $tpath);
+            return { ok => ($rc == 0 ? 1 : 0), added => (@v4 + @v6), skipped => $skipped, message => ($out || 'nft batch applied') };
+        }
+    }
+    my $added = 0;
+    for my $ip (@v4, @v6) {
+        my $r = $self->ban_ip(
+            ip     => $ip,
+            domain => ($opts{domain} // 'batch'),
+            path   => ($opts{path}   // '/batch'),
+            rule   => ($opts{rule}   // 'batch-ban'),
+            (defined $opts{ban_mode} ? (ban_mode_override => $opts{ban_mode}) : ()),
+            (defined $opts{ttl}      ? (ttl_override      => $opts{ttl})      : ()),
+        );
+        $added++ if $r->{ok} && ($r->{status} eq 'blocked' || $r->{status} eq 'dry_run');
+    }
+    return { ok => 1, added => $added, skipped => $skipped, message => "Processed $added IP(s)" };
+}
+
+sub save_nftables_rules {
+    my ($self, $out_file) = @_;
+    $out_file ||= '/etc/nftables.d/trapguard.nft';
+    return (0, 'nft binary not found') unless defined $self->{nft_bin};
+    my ($rc, $out) = $self->_run_tool($self->{nft_bin}, 'list', 'table', 'inet', 'trapguard');
+    return (0, $out || "nft exited $rc") if $rc != 0;
+    eval { TrapGuard::Config::write_file_atomic($out_file, "# Saved by TrapGuard\n" . $out . "\n", 0640); };
+    return $@ ? (0, "Failed saving $out_file: $@") : (1, "Saved nftables table to $out_file");
+}
+
+sub ban_cidr {
+    my ($self, $cidr, %opts) = @_;
+    my $parsed = TrapGuard::IP::parse_cidr($cidr);
+    return { ok => 0, message => "Invalid CIDR '$cidr'" } unless $parsed;
+    my $ttl  = int($opts{ttl} || $self->{temp_ban_ttl} || 3600);
+    my $rule = $opts{rule} || "cidr-ban:$cidr";
+    my $now  = time();
+
+    if ($self->{dry_run} || $self->{driver} eq 'noop') {
+        return { ok => 1, status => 'dry_run', cidr => $cidr, message => "Dry-run CIDR ban $cidr" };
+    }
+    my ($ok, $msg) = (0, 'CIDR ban unsupported on driver ' . $self->{driver});
+    if ($self->{driver} eq 'csf') {
+        my ($rc, $out) = $self->_run_csf_tool('-td', $cidr, "$ttl", sanitize_comment("TrapGuard $rule"));
+        ($ok, $msg) = ($rc == 0 ? 1 : 0, $out || "csf -td $cidr");
+    }
+    elsif ($self->{driver} eq 'iptables' && defined $self->{iptables_bin}) {
+        my $bin = $parsed->{family} == 6 ? $self->{ip6tables_bin} : $self->{iptables_bin};
+        my $target = ($self->{ban_action} && $self->{ban_action} eq 'reject') ? 'REJECT' : 'DROP';
+        if (defined $bin) {
+            my ($rc, $out) = $self->_run_tool($bin, '-I', 'INPUT', '1', '-s', $cidr, '-j', $target, '-w', '5', '-m', 'comment', '--comment', sanitize_comment("TrapGuard $rule"));
+            ($ok, $msg) = ($rc == 0 ? 1 : 0, $out || "iptables CIDR $cidr");
+        }
+    }
+    elsif ($self->{driver} eq 'pf' && defined $self->{pf_bin}) {
+        my ($rc, $out) = $self->_run_tool($self->{pf_bin}, '-t', 'trapguard', '-T', 'add', $cidr);
+        ($ok, $msg) = ($rc == 0 ? 1 : 0, $out || "pfctl CIDR $cidr");
+    }
+    elsif ($self->{driver} eq 'ufw' && defined $self->{ufw_bin}) {
+        my ($rc, $out) = $self->_run_tool($self->{ufw_bin}, 'insert', '1', 'deny', 'from', $cidr, 'to', 'any');
+        ($ok, $msg) = ($rc == 0 ? 1 : 0, $out || "ufw CIDR $cidr");
+    }
+    $self->_record_event({
+        ts => $now, iso_time => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($now)),
+        ip => $cidr, domain => 'subnet', path => '/subnet-autopromote', method => '-', status => 0,
+        rule => $rule, action => 'temporary', driver => $self->{driver},
+        ban_mode => 'temporary', ttl => $ttl, csf_ok => $ok ? JSON::PP::true : JSON::PP::false,
+        message => substr($msg, 0, 300), user_agent => '',
+    });
+    return { ok => $ok, cidr => $cidr, message => $msg };
+}
+
+sub push_cloudflare_waf {
+    my ($self, $ip, $note, %opts) = @_;
+    my $tok  = $opts{api_token} // ($self->{config}{cloudflare_api_token} // '');
+    my $zone = $opts{zone_id}   // ($self->{config}{cloudflare_zone_id}   // '');
+    return { ok => 0, message => 'Cloudflare API token/zone_id not configured' } if $tok eq '' || $zone eq '';
+    return { ok => 0, message => 'Refused: Cloudflare IP cannot be pushed to Cloudflare WAF' } if TrapGuard::IP::is_cloudflare_ip($ip);
+
+    my $url = ($opts{api_base} || 'https://api.cloudflare.com/client/v4') . "/zones/$zone/firewall/access_rules/rules";
+    my $body = TrapGuard::Config::json_codec(0)->encode({
+        mode          => ($opts{mode} || 'block'),
+        configuration => { target => (index($ip, ':') >= 0 ? 'ip6' : 'ip'), value => $ip },
+        notes         => substr(($note || 'TrapGuard Firewall'), 0, 180),
+    });
+    my $do_post = sub {
+        require HTTP::Tiny;
+        my $http = HTTP::Tiny->new(timeout => 5, verify_SSL => 1);
+        return $http->post($url, {
+            headers => {
+                'Authorization' => "Bearer $tok",
+                'Content-Type'  => 'application/json',
+                'User-Agent'    => "TrapGuard/$TrapGuard::Config::VERSION",
+            },
+            content => $body,
+        });
+    };
+    if ($opts{async}) {
+        my $pid = fork();
+        return { ok => 1, async => 1 } if defined $pid && $pid > 0;
+        if (defined $pid && $pid == 0) {
+            eval { $do_post->(); };
+            POSIX::_exit(0);
+        }
+    }
+    my $res = $do_post->();
+    return { ok => ($res->{success} ? 1 : 0), status => $res->{status}, message => ($res->{reason} // '') };
+}
+
+sub unban_cidr {
+    my ($self, $cidr_str) = @_;
+    my $parsed = TrapGuard::IP::parse_cidr($cidr_str);
+    return { ok => 0, matched => 0, unbanned => 0, message => "Invalid CIDR '$cidr_str'" } unless $parsed;
+    my $rows = TrapGuard::CSF::read_history($self->{history_file}, limit => 10000);
+    my (%state_by_ip, @matches);
+    for my $r (@{$rows}) {
+        my $ip = $r->{ip} // next;
+        next if exists $state_by_ip{$ip};
+        $state_by_ip{$ip} = $r->{action} // '';
+        next unless $state_by_ip{$ip} =~ /\A(?:permanent|temporary)\z/;
+        push @matches, $ip if TrapGuard::IP::ip_in_cidr($ip, $parsed);
+    }
+    my ($unbanned, $failed) = (0, 0);
+    for my $ip (@matches) {
+        my $res = $self->unban_ip($ip);
+        if ($res->{ok}) { $unbanned++; } else { $failed++; }
+    }
+    return { ok => 1, cidr => $cidr_str, matched => scalar(@matches), unbanned => $unbanned, failed => $failed };
+}
+
+sub dump_state {
+    my ($self) = @_;
+    my $rows = TrapGuard::CSF::read_history($self->{history_file}, limit => 20000);
+    my (%latest, @active);
+    for my $r (@{$rows}) {
+        my $ip = $r->{ip} // next;
+        next if exists $latest{$ip};
+        $latest{$ip} = $r;
+        if (($r->{action} // '') =~ /\A(?:permanent|temporary)\z/) {
+            push @active, {
+                ip       => $ip,
+                ban_mode => ($r->{ban_mode} // $r->{action}),
+                ttl      => int($r->{ttl} || 0),
+                rule     => ($r->{rule} // 'restored'),
+                ts       => int($r->{ts} || 0),
+            };
+        }
+    }
+    return {
+        version   => $TrapGuard::Config::VERSION,
+        driver    => $self->{driver},
+        dumped_at => CORE::time(),
+        count     => scalar(@active),
+        bans      => \@active,
+    };
+}
+
+sub restore_state {
+    my ($self, $dump) = @_;
+    return { ok => 0, restored => 0, message => 'Invalid firewall dump structure' }
+        unless ref($dump) eq 'HASH' && ref($dump->{bans}) eq 'ARRAY';
+    my ($restored, $skipped) = (0, 0);
+    for my $b (@{$dump->{bans}}) {
+        next unless ref($b) eq 'HASH' && defined $b->{ip};
+        my $r = $self->ban_ip(
+            ip                => $b->{ip},
+            domain            => 'fw-restore',
+            path              => '/fw-restore',
+            rule              => ($b->{rule} // 'fw-restore'),
+            ban_mode_override => ($b->{ban_mode} // 'permanent'),
+            ($b->{ttl} && $b->{ttl} >= 60 ? (ttl_override => $b->{ttl}) : ()),
+        );
+        if ($r->{ok} && ($r->{status} eq 'blocked' || $r->{status} eq 'dry_run')) { $restored++; } else { $skipped++; }
+    }
+    return { ok => 1, restored => $restored, skipped => $skipped };
+}
+
+sub reconcile_audit {
+    my ($self) = @_;
+    my $dump = $self->dump_state();
+    my %expected = map { $_->{ip} => 1 } @{$dump->{bans} || []};
+    my %live;
+    my $live_checked = 0;
+    if ($self->{driver} eq 'nftables' && defined $self->{nft_bin}) {
+        my ($rc, $out) = $self->_run_tool($self->{nft_bin}, 'list', 'table', 'inet', 'trapguard');
+        if ($rc == 0) {
+            $live_checked = 1;
+            while ($out =~ /\b(\d{1,3}(?:\.\d{1,3}){3})\b/g) {
+                my $n = TrapGuard::IP::normalize_ip($1);
+                $live{$n} = 1 if defined $n;
+            }
+        }
+    }
+    elsif ($self->{driver} eq 'ipset' && defined $self->{ipset_bin}) {
+        my ($rc, $out) = $self->_run_tool($self->{ipset_bin}, 'list', 'trapguard_v4');
+        if ($rc == 0) {
+            $live_checked = 1;
+            for my $ln (split /\r?\n/, $out) {
+                if ($ln =~ /\A(\d{1,3}(?:\.\d{1,3}){3})\b/) {
+                    my $n = TrapGuard::IP::normalize_ip($1);
+                    $live{$n} = 1 if defined $n;
+                }
+            }
+        }
+    }
+    my @missing = $live_checked ? sort grep { !$live{$_} } keys %expected : ();
+    my @extra   = $live_checked ? sort grep { !$expected{$_} } keys %live : ();
+    return {
+        driver       => $self->{driver},
+        expected     => scalar(keys %expected),
+        live_checked => $live_checked,
+        live_count   => scalar(keys %live),
+        missing      => \@missing,
+        extra        => \@extra,
+    };
 }
 
 sub unban_all_trapguard {

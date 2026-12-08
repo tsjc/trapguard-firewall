@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# OpenRC service script for Alpine / Gentoo / Devuan Linux
+
+name="trapguard"
+description="TrapGuard Web Log Watcher & Instant Firewall Blocker"
+command="/usr/local/trapguard/bin/trapguardd"
+command_args="--foreground"
+command_background="yes"
+pidfile="/run/trapguard.pid"
+extra_started_commands="reload"
+
+depend() {
+    need net
+    after nftables iptables firewall
+}
+
+reload() {
+    ebegin "Reloading TrapGuard configuration"
+    start-stop-daemon --signal HUP --pidfile "${pidfile}"
+    eend $?
+}

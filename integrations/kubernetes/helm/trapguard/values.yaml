@@ -1,0 +1,15 @@
+image:
+  repository: ghcr.io/tsjc/trapguard-firewall
+  tag: "6.2.0"
+  pullPolicy: IfNotPresent
+
+driver: nftables
+dryRun: false
+ingressLogPath: /var/log/pods
+resources:
+  limits:
+    cpu: 200m
+    memory: 128Mi
+  requests:
+    cpu: 25m
+    memory: 32Mi
