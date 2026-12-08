@@ -406,8 +406,18 @@ sub ban_ip {
         return { ok => 0, status => 'invalid_ip', message => 'Invalid IP address' };
     }
 
-    # Defense-in-depth safety net: never pass a Cloudflare edge or verified
-    # Googlebot / Bingbot / Applebot crawler IP to any firewall backend!
+    # Defense-in-depth safety net: NEVER ban loopback, the server's own IP(s),
+    # Cloudflare edge IPs, or verified search/AI crawler IPs on ANY firewall backend!
+    if (TrapGuard::IP::ip_in_cidr($ip, '127.0.0.0/8') || $ip eq '::1' || TrapGuard::IP::is_local_server_ip($ip)) {
+        $self->{logger}->('warn', "[$self->{driver}] Refused to ban server own/loopback IP $ip");
+        return {
+            ok      => 1,
+            status  => 'protected',
+            reason  => 'server_ip',
+            ip      => $ip,
+            message => 'Refused: server own IP is permanently protected',
+        };
+    }
     if ($self->{protect_cloudflare_ips} && TrapGuard::IP::is_cloudflare_ip($ip, $self->{cloudflare_file})) {
         $self->{logger}->('warn', "[$self->{driver}] Refused to ban Cloudflare edge IP $ip");
         return {
@@ -1067,7 +1077,8 @@ sub ban_ips_batch {
     for my $raw (@{$ips}) {
         my $ip = TrapGuard::IP::normalize_ip($raw);
         next unless defined $ip && !$seen{$ip}++;
-        if (($self->{protect_cloudflare_ips} && TrapGuard::IP::is_cloudflare_ip($ip, $self->{cloudflare_file}))
+        if (TrapGuard::IP::ip_in_cidr($ip, '127.0.0.0/8') || $ip eq '::1' || TrapGuard::IP::is_local_server_ip($ip)
+            || ($self->{protect_cloudflare_ips} && TrapGuard::IP::is_cloudflare_ip($ip, $self->{cloudflare_file}))
             || ($self->{protect_search_crawlers} && TrapGuard::IP::is_search_crawler_ip($ip, $self->{crawler_file})))
         {
             $skipped++;

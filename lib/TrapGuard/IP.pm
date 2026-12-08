@@ -591,6 +591,57 @@ sub _load_resolv_and_cluster_ips {
     return @ips;
 }
 
+my @_LOCAL_SERVER_CACHE;
+my $_LOCAL_SERVER_TS = 0;
+
+sub local_server_ips {
+    my (%opts) = @_;
+    my $now = CORE::time();
+    if (!$opts{refresh} && !$opts{server_ip_files} && @_LOCAL_SERVER_CACHE && ($now - $_LOCAL_SERVER_TS) < 300) {
+        return [@_LOCAL_SERVER_CACHE];
+    }
+    my @files = ref($opts{server_ip_files}) eq 'ARRAY'
+        ? @{$opts{server_ip_files}}
+        : (defined $ENV{TRAPGUARD_SERVER_IP_FILES}
+            ? grep { length } split(/:/, $ENV{TRAPGUARD_SERVER_IP_FILES})
+            : ('/var/cpanel/mainip', '/etc/ips'));
+    my (%seen, @ips);
+    for my $f (@files) {
+        next unless defined $f && $f ne '' && -f $f && open(my $fh, '<', $f);
+        while (my $line = <$fh>) {
+            $line =~ s/#.*\z//;
+            $line =~ s/\A\s+|\s+\z//g;
+            next if $line eq '';
+            my $cand = $line;
+            $cand = $1 if $line =~ /\A(\d{1,3}(?:\.\d{1,3}){3}):/;
+            my $n = normalize_ip($cand);
+            push @ips, $n if defined $n && !$seen{$n}++;
+        }
+        close $fh;
+    }
+    if (!exists $opts{server_ip_files} && !defined $ENV{TRAPGUARD_SERVER_IP_FILES}) {
+        for my $ip (_discover_interface_ips()) {
+            my $n = normalize_ip($ip);
+            push @ips, $n if defined $n && !$seen{$n}++;
+        }
+    }
+    if (!$opts{server_ip_files}) {
+        @_LOCAL_SERVER_CACHE = @ips;
+        $_LOCAL_SERVER_TS    = $now;
+    }
+    return \@ips;
+}
+
+sub is_local_server_ip {
+    my ($ip, %opts) = @_;
+    my $norm = normalize_ip($ip);
+    return 0 unless defined $norm;
+    for my $sip (@{ local_server_ips(%opts) }) {
+        return 1 if $sip eq $norm;
+    }
+    return 0;
+}
+
 sub builtin_cdn_webhook_cidrs { return [@CDN_WEBHOOK_CIDRS]; }
 
 sub is_documentation_ip {

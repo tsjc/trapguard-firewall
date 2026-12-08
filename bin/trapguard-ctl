@@ -2278,6 +2278,16 @@ if ($cmd eq 'init') {
     else { $cfg->{dry_run} = JSON::PP::false; }
     TrapGuard::Config::save_config($cfg, $paths->{config_file});
     chmod 0600, $paths->{config_file};
+    my $al_cur = TrapGuard::Config::read_text_file($paths->{allowlist_file});
+    my $al_add = 0;
+    for my $sip (@{ TrapGuard::IP::local_server_ips(refresh => 1) }) {
+        next if $sip =~ /\A(?:127\.|0\.|::1\z|::\z|fe80:)/i;
+        next if $al_cur =~ /^\Q$sip\E(?:\s|\/32|\/128|#|$)/m;
+        $al_cur .= "\n" if $al_cur ne '' && substr($al_cur, -1) ne "\n";
+        $al_cur .= "$sip  # Auto-whitelisted server own IP\n";
+        $al_add++;
+    }
+    TrapGuard::Config::write_file_atomic($paths->{allowlist_file}, $al_cur, 0640) if $al_add > 0;
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     printf "TrapGuard Initialized (platform=%s, driver=%s, preset=%s, watch_dirs=%d, watch_files=%d). %s\n",
         ($disc->{platform}{label} || 'Linux'), $cfg->{driver}, $preset,

@@ -433,6 +433,45 @@ for cfg_file in config.json rules.conf allowlist.conf exclusions.conf; do
     fi
 done
 
+# Auto-whitelist the server's OWN IP addresses (cPanel mainip, /etc/ips, local NICs & NAT public egress)
+# so TrapGuard can NEVER lock out or block the server itself!
+declare -a _SRV_IPS=()
+if [[ -f /var/cpanel/mainip ]]; then
+    _m="$(tr -d '[:space:]' < /var/cpanel/mainip 2>/dev/null || true)"
+    [[ -n "$_m" ]] && _SRV_IPS+=("$_m")
+fi
+if [[ -f /etc/ips ]]; then
+    while IFS=: read -r _eip _rest; do
+        _eip="$(echo "${_eip:-}" | sed 's/#.*//; s/[[:space:]]//g')"
+        [[ -n "$_eip" ]] && _SRV_IPS+=("$_eip")
+    done < /etc/ips
+fi
+if command -v ip >/dev/null 2>&1; then
+    while read -r _nip; do
+        [[ -n "$_nip" ]] && _SRV_IPS+=("$_nip")
+    done < <(ip -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -vE '^(127\.|::1$|fe80:)' || true)
+elif command -v hostname >/dev/null 2>&1; then
+    for _hip in $(hostname -I 2>/dev/null || true); do
+        [[ ! "$_hip" =~ ^(127\.|::1$|fe80:) ]] && _SRV_IPS+=("$_hip")
+    done
+fi
+if command -v curl >/dev/null 2>&1; then
+    _pub_v4="$(curl -4fsSL --max-time 3 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ "$_pub_v4" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && _SRV_IPS+=("$_pub_v4")
+fi
+_ADDED_SRV=0
+for _sip in "${_SRV_IPS[@]-}"; do
+    [[ -z "$_sip" ]] && continue
+    [[ "$_sip" =~ ^(127\.|0\.|::1$|::$|fe80:) ]] && continue
+    if ! grep -qsE "^${_sip//./\\.}([[:space:]]|/32|/128|#|$)" "$CONFIG_DIR/allowlist.conf" 2>/dev/null; then
+        printf '\n%s  # Auto-whitelisted server own IP\n' "$_sip" >> "$CONFIG_DIR/allowlist.conf"
+        _ADDED_SRV=$((_ADDED_SRV + 1))
+    fi
+done
+if [[ "$_ADDED_SRV" -gt 0 ]]; then
+    echo "    Auto-whitelisted $_ADDED_SRV server own IP(s) in $CONFIG_DIR/allowlist.conf"
+fi
+
 # Auto-whitelist the current SSH installer session IP so admins can never lock themselves out!
 SSH_ADMIN_IP=""
 if [[ -n "${SSH_CLIENT:-}" ]]; then

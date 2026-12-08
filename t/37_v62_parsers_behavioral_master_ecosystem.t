@@ -230,4 +230,21 @@ for my $f (qw(
     ok(-f File::Spec->catfile($root, $f), "v6.2 integration artifact exists: $f");
 }
 
+# ---------------------------------------------------------------------------
+# 6. Defense-in-depth Server Own IP Veto (never ban the server's own IP!)
+# ---------------------------------------------------------------------------
+my $fake_mainip = File::Spec->catfile($tmp, 'mainip');
+TrapGuard::Config::write_file_atomic($fake_mainip, "185.99.254.4\n", 0644);
+{
+    local $ENV{TRAPGUARD_SERVER_IP_FILES} = $fake_mainip;
+    TrapGuard::IP::local_server_ips(refresh => 1);
+    ok(TrapGuard::IP::is_local_server_ip('185.99.254.4', refresh => 1), 'is_local_server_ip detects server own IP from mainip');
+    my $fw_self = TrapGuard::Firewall->new(config => $cfg, data_dir => $data_dir, history_file => $paths->{history_file});
+    my $res_self = $fw_self->ban_ip(ip => '185.99.254.4', domain => 'ex.com', path => '/.env', rule => '.env');
+    is($res_self->{status}, 'protected', 'Firewall::ban_ip hard-veto refuses to ban server own IP');
+    is($res_self->{reason}, 'server_ip', 'Firewall::ban_ip reports reason=server_ip');
+    my $res_lo = $fw_self->ban_ip(ip => '127.0.0.1', domain => 'ex.com', path => '/.env', rule => '.env');
+    is($res_lo->{status}, 'protected', 'Firewall::ban_ip hard-veto refuses to ban loopback IP');
+}
+
 done_testing();

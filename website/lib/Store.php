@@ -926,11 +926,37 @@ final class Store
             $serverIp = self::normalizeIp((string)($_SERVER['SERVER_ADDR'] ?? ''));
             if ($serverIp !== null && $serverIp === $ip) return [true, 'master_server_ip'];
 
+            // Protect Master server's own /var/cpanel/mainip and /etc/ips
+            static $hostIps = null;
+            if ($hostIps === null) {
+                $hostIps = [];
+                if (is_readable('/var/cpanel/mainip')) {
+                    $m = self::normalizeIp(trim((string)@file_get_contents('/var/cpanel/mainip')));
+                    if ($m !== null) $hostIps[$m] = true;
+                }
+                if (is_readable('/etc/ips')) {
+                    foreach (@file('/etc/ips', FILE_IGNORE_NEW_LINES) ?: [] as $ln) {
+                        $ln = trim((string)preg_replace('/#.*$/', '', $ln));
+                        $cand = explode(':', $ln)[0] ?? '';
+                        $n = self::normalizeIp(trim($cand));
+                        if ($n !== null) $hostIps[$n] = true;
+                    }
+                }
+            }
+            if (isset($hostIps[$ip])) return [true, 'master_server_ip'];
+
             $toks = $tokens ?? $this->readJsonHash($this->tokensFile);
             foreach ($toks as $t) {
                 if (($t['status'] ?? '') !== 'active') continue;
                 $rip = self::normalizeIp((string)($t['registered_ip'] ?? ''));
                 if ($rip !== null && $rip === $ip) return [true, 'registered_server_ip'];
+                $lip = self::normalizeIp((string)($t['last_ip'] ?? ''));
+                if ($lip !== null && $lip === $ip) return [true, 'registered_server_ip'];
+            }
+            $nodes = $this->readJsonHash($this->nodesFile);
+            foreach ($nodes as $n) {
+                $nip = self::normalizeIp((string)($n['last_ip'] ?? ''));
+                if ($nip !== null && $nip === $ip) return [true, 'registered_server_ip'];
             }
         }
         return [false, ''];
