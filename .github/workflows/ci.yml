@@ -45,7 +45,7 @@ jobs:
       - name: Verify reproducible SBOM generation & integration JSON validity
         run: |
           make sbom
-          perl -MJSON::PP -e 'for my $f (@ARGV) { open my $fh, "<", $f or die $f; local $/; JSON::PP->new->utf8->decode(<$fh>); print "JSON OK: $f\n"; }' sbom.cdx.json integrations/grafana/trapguard-dashboard.json config/config.json
+          perl -MJSON::PP -e 'for my $f (@ARGV) { open my $fh, "<", $f or die $f; local $/; JSON::PP->new->utf8->decode(<$fh>); print "JSON OK: $f\n"; }' sbom.cdx.json integrations/grafana/trapguard-dashboard.json integrations/elastic/filebeat-pipeline.json config/config.json
 
       - name: Verify zero hardcoded secrets in repository
         run: |
@@ -68,6 +68,7 @@ jobs:
       - name: PHP syntax lint (php -l) & Store.php v6 runtime smoke tests
         run: |
           php -l website/index.php
+          php -l integrations/wordpress/trapguard-edge-shield.php
           for f in website/lib/*.php website/cron_*.php; do php -l "$f"; done
           php -r '
             require "website/lib/Store.php";
@@ -88,7 +89,11 @@ jobs:
             if (!empty($legacy["ok"])) { exit(4); }
             $delta = $s->exportDeltaSince(0);
             $byCat = $s->exportByCategory("/honeypot/i");
+            $topR  = $s->topRules(20);
+            $cidrs = $s->queryCidr("198.51.100.0/24");
+            if (\TrapGuard\Store::computeDecayedRiskScore(["risk_score" => 90, "last_ts" => time() - 70 * 86400]) !== 65) { exit(6); }
+            if (\TrapGuard\Store::verifyPowChallenge("n", "bad", 4) !== false) { exit(7); }
             $filtered = \TrapGuard\Store::filterRulesByCategories("# @section env_secrets\n/.env\n# @section other\n/foo\n", ["env_secrets"]);
             if (!str_contains($filtered, "/.env") || str_contains($filtered, "/foo")) { exit(5); }
-            echo "PHP Store.php v6 runtime tests PASSED\n";
+            echo "PHP Store.php v6.2 runtime tests PASSED\n";
           '

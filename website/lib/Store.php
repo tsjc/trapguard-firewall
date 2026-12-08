@@ -3683,6 +3683,37 @@ final class Store
         return $items;
     }
 
+    public static function verifyPowChallenge(string $node, string $nonce, int $difficulty): bool
+    {
+        if ($difficulty <= 0) return true;
+        if ($node === '' || $nonce === '') return false;
+        return str_starts_with(hash('sha256', "$node:$nonce"), str_repeat('0', $difficulty));
+    }
+
+    public static function computeDecayedRiskScore(array $rec, ?int $now = null): int
+    {
+        $now ??= time();
+        $base = (int)($rec['risk_score'] ?? 50);
+        $last = (int)($rec['last_ts'] ?? 0);
+        if ($last <= 0 || $last >= $now) return $base;
+        $ageDays = ($now - $last) / 86400;
+        if ($ageDays < 30) return $base;
+        $pen = $ageDays >= 90 ? 40 : ($ageDays >= 60 ? 25 : 10);
+        return max(10, $base - $pen);
+    }
+
+    public function queryCidr(string $cidr): array
+    {
+        $rows = $this->queryBlacklist(['status' => 'blocked', 'limit' => 10000]);
+        $out = [];
+        foreach ($rows as $r) {
+            if (self::ipInCidr((string)($r['ip'] ?? ''), $cidr)) {
+                $out[] = $r;
+            }
+        }
+        return $out;
+    }
+
     public function topRules(int $limit = 20): array
     {
         $rows = $this->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);

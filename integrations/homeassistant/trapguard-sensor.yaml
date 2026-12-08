@@ -1,0 +1,17 @@
+# Home Assistant REST sensor for TrapGuard Firewall global stats
+rest:
+  - resource: https://trapguardfirewall.com/api/stats
+    scan_interval: 300
+    sensor:
+      - name: "TrapGuard Active Blocklist"
+        value_template: "{{ value_json.active_blacklisted }}"
+        unit_of_measurement: "IPs"
+        icon: mdi:shield-lock
+      - name: "TrapGuard Blocks Today"
+        value_template: "{{ value_json.today_blocks }}"
+        unit_of_measurement: "blocks"
+        icon: mdi:shield-alert
+      - name: "TrapGuard Active Rules"
+        value_template: "{{ value_json.master_rules_count }}"
+        unit_of_measurement: "rules"
+        icon: mdi:file-document-check

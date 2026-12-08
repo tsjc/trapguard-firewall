@@ -1263,5 +1263,61 @@ if ($path === '/feeds') {
     exit;
 }
 
+if ($path === '/changelog') {
+    $clPath = dirname(__DIR__) . '/CHANGELOG.md';
+    $clTxt  = is_file($clPath) ? (string)file_get_contents($clPath) : 'Changelog unavailable.';
+    $body   = '<div class="tp-container tp-main"><div class="tp-card"><h1>TrapGuard Firewall Changelog</h1>'
+            . '<pre style="white-space:pre-wrap;font-size:13px;line-height:1.55">' . htmlspecialchars($clTxt, ENT_QUOTES, 'UTF-8') . '</pre></div></div>';
+    echo PortalViews::shell("Changelog — $siteName", 'home', $body, $siteName);
+    exit;
+}
+
+if ($path === '/security') {
+    $body = '<div class="tp-container tp-main"><div class="tp-card">'
+          . '<h1>Security Policy &amp; Responsible Disclosure</h1>'
+          . '<p>TrapGuard Firewall follows a zero-dependency, passive log-tailing architecture with zero listening ports on the agent daemon, strict <code>O_NOFOLLOW</code> honeypot deployment, HMAC-SHA256 signed server telemetry, and hash-chained admin audit logs.</p>'
+          . '<h3>Reporting a Vulnerability</h3>'
+          . '<p>Please report security issues privately via <a href="/.well-known/security.txt">/.well-known/security.txt</a> or GitHub Security Advisories on <code>tsjc/trapguard-firewall</code>.</p>'
+          . '</div></div>';
+    echo PortalViews::shell("Security Policy — $siteName", 'home', $body, $siteName);
+    exit;
+}
+
+if ($path === '/directadmin' || $path === '/linux') {
+    $isDa  = ($path === '/directadmin');
+    $title = $isDa ? 'DirectAdmin Security Plugin' : 'Standalone Linux (NGINX, Apache, OpenLiteSpeed)';
+    $body  = '<div class="tp-container tp-main"><div class="tp-card">'
+           . '<h1>TrapGuard for ' . htmlspecialchars($title, ENT_QUOTES, 'UTF-8') . '</h1>'
+           . '<p>Install in 30 seconds with automatic firewall backend detection (CSF, Imunify360, fail2ban, nftables, ipset, ufw, firewalld, pf, iptables) and zero web-server restarts:</p>'
+           . '<pre>curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash</pre>'
+           . '<p><a class="tp-btn tp-btn-primary" href="/install">Full Install Guide</a> <a class="tp-btn" href="/docs/api">API &amp; Feeds</a></p>'
+           . '</div></div>';
+    echo PortalViews::shell("$title — $siteName", 'install', $body, $siteName);
+    exit;
+}
+
+if (preg_match('#^/cidr/([0-9a-fA-F:.]+)/(\d{1,3})$#', $path, $cm)) {
+    $cidr = $cm[1] . '/' . $cm[2];
+    $hits = $store->queryCidr($cidr);
+    $rowsHtml = '';
+    foreach (array_slice($hits, 0, 200) as $r) {
+        $ipEsc = htmlspecialchars((string)$r['ip'], ENT_QUOTES, 'UTF-8');
+        $rsEsc = htmlspecialchars((string)($r['last_reason'] ?? ''), ENT_QUOTES, 'UTF-8');
+        $rowsHtml .= "<tr><td><a href=\"/ip/$ipEsc\"><code>$ipEsc</code></a></td><td>" . (int)($r['risk_score'] ?? 0) . "/100</td><td>$rsEsc</td></tr>";
+    }
+    $body = '<div class="tp-container tp-main"><div class="tp-card">'
+          . '<h1>CIDR Subnet Threat Lookup: <code>' . htmlspecialchars($cidr, ENT_QUOTES, 'UTF-8') . '</code></h1>'
+          . '<p>Active blocked IPs in subnet: <strong>' . count($hits) . '</strong></p>'
+          . ($rowsHtml !== '' ? "<table class=\"tp-table\"><thead><tr><th>IP</th><th>Risk</th><th>Last Rule</th></tr></thead><tbody>$rowsHtml</tbody></table>" : '<p>No active blocked IPs found in this CIDR range.</p>')
+          . '</div></div>';
+    echo PortalViews::shell("CIDR $cidr — $siteName", 'home', $body, $siteName);
+    exit;
+}
+
 http_response_code(404);
-echo PortalViews::shell("404 Not Found — $siteName", 'home', '<div class="tp-container tp-main"><div class="tp-empty"><div class="tp-empty-title">Page not found</div><a class="tp-btn tp-btn-primary" href="/">Return to Live Blocklist</a></div></div>', $siteName);
+$nfBody = '<div class="tp-container tp-main"><div class="tp-empty"><div class="tp-empty-title">404 — Page Not Found</div>'
+        . '<form method="get" action="/lookup" style="margin:14px auto;max-width:420px;display:flex;gap:8px">'
+        . '<input type="text" name="ip" placeholder="Lookup any IPv4 or IPv6 address..." style="flex:1;padding:8px 12px;border-radius:6px;border:1px solid #cbd5e1">'
+        . '<button type="submit" class="tp-btn tp-btn-primary">Lookup IP</button></form>'
+        . '<a class="tp-btn" href="/">Return to Live Blocklist</a></div></div>';
+echo PortalViews::shell("404 Not Found — $siteName", 'home', $nfBody, $siteName);

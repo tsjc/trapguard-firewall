@@ -80,7 +80,44 @@ sub default_security_settings {
         reg_per_subnet_24h        => 5,
         ip_decay_days             => 0,
         public_api_per_min        => 60,
+        pow_difficulty            => 0,
+        lockdown_mode             => JSON::PP::false,
     };
+}
+
+sub verify_pow_challenge {
+    my ($node, $nonce, $difficulty) = @_;
+    $difficulty = int($difficulty || 0);
+    return 1 if $difficulty <= 0;
+    return 0 unless defined $node && defined $nonce && $nonce ne '';
+    my $prefix = '0' x $difficulty;
+    my $h = sha256_hex("$node:$nonce");
+    return substr($h, 0, $difficulty) eq $prefix ? 1 : 0;
+}
+
+sub solve_pow_challenge {
+    my ($node, $difficulty) = @_;
+    $difficulty = int($difficulty || 0);
+    return '' if $difficulty <= 0;
+    my $prefix = '0' x $difficulty;
+    for (my $i = 0; $i < 2_000_000; $i++) {
+        my $h = sha256_hex("$node:$i");
+        return "$i" if substr($h, 0, $difficulty) eq $prefix;
+    }
+    return '';
+}
+
+sub compute_decayed_risk_score {
+    my ($rec, $now) = @_;
+    $now ||= time();
+    my $base = defined $rec->{risk_score} ? int($rec->{risk_score}) : compute_risk_score($rec);
+    my $last = int($rec->{last_ts} || 0);
+    return $base if $last <= 0 || $last >= $now;
+    my $age_days = ($now - $last) / 86400;
+    return $base if $age_days < 30;
+    my $penalty = ($age_days >= 90) ? 40 : ($age_days >= 60 ? 25 : 10);
+    my $out = $base - $penalty;
+    return $out < 10 ? 10 : $out;
 }
 
 sub new {
@@ -202,7 +239,7 @@ sub save_security_settings {
     my $def = default_security_settings();
     my $s   = $self->get_security_settings();
 
-    for my $bk (qw(open_registration require_log_proof auto_blacklist_flooders)) {
+    for my $bk (qw(open_registration require_log_proof auto_blacklist_flooders lockdown_mode)) {
         if (exists $in->{$bk}) {
             $s->{$bk} = TrapGuard::Config::to_bool($in->{$bk}) ? JSON::PP::true : JSON::PP::false;
         }
@@ -225,6 +262,7 @@ sub save_security_settings {
         reg_per_subnet_24h        => [1, 100],
         ip_decay_days             => [0, 3650],
         public_api_per_min        => [10, 600],
+        pow_difficulty            => [0, 6],
     );
     for my $k (keys %bounds) {
         if (defined $in->{$k} && $in->{$k} =~ /\A\d+\z/) {
@@ -536,6 +574,15 @@ sub authenticate_agent {
 
             # Detect stolen/shared token sprayed across >4 distinct egress IPs in 24h
             if ($remote_addr ne '') {
+                # Optional per-token strict single-IP pinning (pinned_ip)
+                if (($t->{pinned_ip} // '') ne '' && lc($t->{pinned_ip}) ne lc($remote_addr)) {
+                    return {
+                        ok        => 0,
+                        http_code => 403,
+                        error     => 'token_ip_mismatch',
+                        reason    => "Token is pinned to $t->{pinned_ip}",
+                    };
+                }
                 my $sips   = ref($t->{source_ips_24h}) eq 'HASH' ? $t->{source_ips_24h} : {};
                 my $cutoff = $now - 86400;
                 for my $k (keys %{$sips}) { delete $sips->{$k} if ($sips->{$k} || 0) < $cutoff; }
@@ -1379,6 +1426,9 @@ sub ingest_events {
 
     return $self->_with_lock(sub {
         my $settings = $self->get_security_settings();
+        if (TrapGuard::Config::to_bool($settings->{lockdown_mode})) {
+            return { ok => 0, http_code => 503, error => 'lockdown_active', reason => 'Master is in read-only emergency lockdown mode' };
+        }
         my $bl       = _read_json_hash($self->{blacklist_file});
         my $nodes    = _read_json_hash($self->{nodes_file});
         my $tokens   = _read_json_hash($self->{tokens_file});
@@ -2427,6 +2477,15 @@ sub top_rules {
     my @out = map { { rule => $_, count => $counts{$_} } }
               sort { $counts{$b} <=> $counts{$a} || $a cmp $b } keys %counts;
     splice(@out, $limit) if @out > $limit;
+    return \@out;
+}
+
+sub query_cidr {
+    my ($self, $cidr_str) = @_;
+    my $parsed = TrapGuard::IP::parse_cidr($cidr_str);
+    return [] unless $parsed;
+    my $rows = $self->query_blacklist(status => 'blocked', limit => 10000);
+    my @out = grep { TrapGuard::IP::ip_in_cidr($_->{ip}, $parsed) } @{$rows};
     return \@out;
 }
 

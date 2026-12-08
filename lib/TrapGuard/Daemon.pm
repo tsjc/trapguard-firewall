@@ -416,6 +416,27 @@ sub process_line {
     }
 
     my $entry = TrapGuard::LogParser::parse_line($line, $source_path, $self->{_custom_log_re});
+    if (!$entry && TrapGuard::Config::to_bool($self->{config}{auth_log_enabled})) {
+        my $aev = TrapGuard::LogParser::parse_auth_line($line, $source_path);
+        if ($aev) {
+            my $akey = "$aev->{proto}:$aev->{ip}";
+            my $arr  = $self->{_auth_log_hits}{$akey} ||= [];
+            @{$arr} = grep { ($now - $_) <= 120 } @{$arr};
+            push @{$arr}, $now;
+            my $lim = int($self->{config}{auth_log_threshold} || 10);
+            if (scalar(@{$arr}) >= $lim) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_auth_log_hits}{$akey};
+                $self->{matched_lines}++;
+                return $self->_dispatch_block(
+                    { ip => $aev->{ip}, domain => 'auth-' . $aev->{proto}, method => uc($aev->{proto}), target => "/$aev->{proto}-auth", status => 401, user_agent => '' },
+                    { rule => "auth-log-brute:$aev->{proto}:${cnt}/120s", type => 'auth_spray', path => "/$aev->{proto}-auth" },
+                    bypass_threshold => 1, raw_line => $line, source_path => $source_path,
+                );
+            }
+        }
+        return undef;
+    }
     return undef unless $entry;
 
     # Per-Domain & Per-cPanel-User Opt-Out: completely bypass TrapGuard (static rules,
@@ -490,6 +511,9 @@ sub process_line {
         $claimed = 'Googlebot' if $entry->{user_agent} =~ /\bGooglebot\b/i && $entry->{user_agent} !~ /Googlebot-Image|AdsBot/i;
         $claimed = 'Bingbot'   if !$claimed && $entry->{user_agent} =~ /\bbingbot\b/i;
         $claimed = 'YandexBot' if !$claimed && $entry->{user_agent} =~ /\bYandexBot\b/i;
+        $claimed = 'Applebot'  if !$claimed && $entry->{user_agent} =~ /\bApplebot\b/i;
+        $claimed = 'GPTBot'    if !$claimed && $entry->{user_agent} =~ /\bGPTBot\b/i;
+        $claimed = 'ClaudeBot' if !$claimed && $entry->{user_agent} =~ /\bClaudeBot\b/i;
         if ($claimed ne '' && !TrapGuard::IP::is_search_crawler_ip($entry->{ip}, $self->{ip_guard}{crawler_file})) {
             $self->{matched_lines}++;
             return $self->_dispatch_block(
@@ -862,6 +886,108 @@ sub process_line {
             }
         }
 
+        # 2j. HTTP/1.0-only modern-browser UA mismatch detector (automated bots claiming Chrome 100+ over HTTP/1.0)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{http10_mismatch_enabled})
+            && ($entry->{protocol} // '') eq 'HTTP/1.0'
+            && ($entry->{user_agent} // '') =~ /(?:Chrome|Firefox)\/1\d{2}\./)
+        {
+            my $arr = $self->{_http10_bot}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 10) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_http10_bot}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "http10-bot-mismatch:${cnt}/60s", type => 'http10_bot', path => $norm_path_pre };
+            }
+        }
+
+        # 2k. HTTP 400 Bad Request / Malformed-Framing Burst Detector
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{http400_burst_enabled})
+            && ($entry->{status} || 0) == 400)
+        {
+            my $arr = $self->{_http400}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            my $lim = int($self->{config}{http400_burst_threshold} || 20);
+            if (scalar(@{$arr}) >= $lim) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_http400}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "http-400-burst:${cnt}/60s", type => 'http400_burst', path => $norm_path_pre };
+            }
+        }
+
+        # 2l. WooCommerce / Magento Checkout Card-Testing Velocity & Registration Flood Detectors
+        if (!$match && ($entry->{method} // '') eq 'POST') {
+            if (TrapGuard::Config::to_bool($self->{config}{checkout_abuse_enabled})
+                && (($entry->{target} // '') =~ /wc-ajax=checkout/i || $norm_path_pre =~ m{/(?:checkout|rest/default/V1/guest-carts)\b}i))
+            {
+                my $arr = $self->{_checkout_abuse}{$entry->{ip}} ||= [];
+                @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+                push @{$arr}, $now;
+                my $lim = int($self->{config}{checkout_abuse_threshold} || 15);
+                if (scalar(@{$arr}) >= $lim) {
+                    my $cnt = scalar(@{$arr});
+                    delete $self->{_checkout_abuse}{$entry->{ip}};
+                    $is_burst = 1;
+                    $match = { rule => "checkout-abuse:${cnt}-posts/60s", type => 'checkout_abuse', path => $norm_path_pre };
+                }
+            }
+            elsif (TrapGuard::Config::to_bool($self->{config}{signup_flood_enabled})
+                   && $norm_path_pre =~ m{/(?:wp-signup\.php|register|signup)\z}i)
+            {
+                my $arr = $self->{_signup_flood}{$entry->{ip}} ||= [];
+                @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+                push @{$arr}, $now;
+                my $lim = int($self->{config}{signup_flood_threshold} || 12);
+                if (scalar(@{$arr}) >= $lim) {
+                    my $cnt = scalar(@{$arr});
+                    delete $self->{_signup_flood}{$entry->{ip}};
+                    $is_burst = 1;
+                    $match = { rule => "signup-flood:${cnt}-posts/60s", type => 'signup_flood', path => $norm_path_pre };
+                }
+            }
+        }
+
+        # 2m. Cache-Busting Query-String DoS Detector (same path hit >=40x/10s with randomized ?cb=/?_=/?v=)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{cache_bust_enabled})
+            && ($entry->{target} // '') =~ /\?(?:[^&]*&)*(?:cb|_|nocache|rand|t|v)=([A-Za-z0-9._\-]{4,})/i)
+        {
+            my $qval = $1;
+            my $cbk  = "$entry->{ip}\0$norm_path_pre";
+            my $cb   = $self->{_cache_bust}{$cbk} ||= { vals => {}, last_ts => $now };
+            $cb->{last_ts} = $now;
+            $cb->{vals}{$qval} = $now;
+            my $cut = $now - 10;
+            for my $k (keys %{$cb->{vals}}) { delete $cb->{vals}{$k} if $cb->{vals}{$k} < $cut; }
+            my $lim = int($self->{config}{cache_bust_threshold} || 40);
+            if (scalar(keys %{$cb->{vals}}) >= $lim) {
+                my $cnt = scalar(keys %{$cb->{vals}});
+                delete $self->{_cache_bust}{$cbk};
+                $is_burst = 1;
+                $match = { rule => "cache-bust-dos:${cnt}/10s", type => 'cache_bust', path => $norm_path_pre };
+            }
+        }
+
+        # 2n. Behavioral AI-Agent Recon Sequence Fingerprint (probing >=3 of robots.txt/sitemap.xml/openapi.json/swagger.json/graphql in 15s)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{ai_recon_enabled})
+            && $norm_path_pre =~ m{\A/(robots\.txt|sitemap\.xml|openapi\.json|swagger\.json|graphql|api-docs)\z}i)
+        {
+            my $step = lc($1);
+            my $ar = $self->{_ai_recon}{$entry->{ip}} ||= { steps => {}, last_ts => $now };
+            $ar->{last_ts} = $now;
+            $ar->{steps}{$step} = $now;
+            my $cut = $now - 15;
+            for my $s (keys %{$ar->{steps}}) { delete $ar->{steps}{$s} if $ar->{steps}{$s} < $cut; }
+            if (scalar(keys %{$ar->{steps}}) >= 4) {
+                my $cnt = scalar(keys %{$ar->{steps}});
+                delete $self->{_ai_recon}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "ai-agent-recon:${cnt}-endpoints/15s", type => 'ai_agent', path => $norm_path_pre };
+            }
+        }
+
         return undef unless $match;
     }
 
@@ -1043,10 +1169,11 @@ sub _dispatch_block {
                 TG_SCORE  => $threat_score,
             });
             if (TrapGuard::Config::to_bool($self->{config}{webhook_on_critical})
-                && ($match->{rule} =~ /honeypot|^query:|eval-stdin|_ignition/i))
+                && ($match->{rule} =~ /honeypot|^query:|eval-stdin|_ignition|ai-agent|artex|norma|hexstrike|pentestgpt|strix/i))
             {
+                my $is_ai = ($match->{type} eq 'ai_agent' || $match->{rule} =~ /ai-agent|artex|norma|hexstrike|pentestgpt|strix|cai-agent/i) ? 1 : 0;
                 $self->_send_webhook_async('critical_block', {
-                    title   => "TrapGuard Critical Block: $entry->{ip}",
+                    title   => ($is_ai ? "[AI-AGENT] TrapGuard Block: $entry->{ip}" : "TrapGuard Critical Block: $entry->{ip}"),
                     ip      => $entry->{ip},
                     domain  => $entry->{domain},
                     path    => $match->{path},
@@ -1168,7 +1295,7 @@ sub _record_burst_error {
         for my $k (keys %{$self->{_subnet_burst} || {}}) {
             delete $self->{_subnet_burst}{$k} if ($now - ($self->{_subnet_burst}{$k}{last_ts} || 0)) > 120;
         }
-        for my $map_name (qw(_error_ratio _entropy_fuzz _wp_plugin_enum _idor_enum)) {
+        for my $map_name (qw(_error_ratio _entropy_fuzz _wp_plugin_enum _idor_enum _cache_bust _ai_recon)) {
             my $m = $self->{$map_name} || {};
             for my $k (keys %{$m}) {
                 delete $m->{$k} if ($now - ($m->{$k}{last_ts} || 0)) > 180;
@@ -1178,7 +1305,7 @@ sub _record_burst_error {
                 delete $m->{$_} for @ks[0 .. (@ks - 2501)];
             }
         }
-        for my $arr_map (qw(_graphql_abuse _slowloris_408 _nginx_499 _wp_flood)) {
+        for my $arr_map (qw(_graphql_abuse _slowloris_408 _nginx_499 _wp_flood _auth_log_hits _http10_bot _http400 _checkout_abuse _signup_flood)) {
             my $m = $self->{$arr_map} || {};
             for my $k (keys %{$m}) {
                 my $a = $m->{$k};
@@ -1222,6 +1349,12 @@ sub acquire_lock {
     }
     $self->{_lock_fh}   = $lfh;
     $self->{_lock_file} = $lock_file;
+    # Automatic stale PID cleanup after hard power loss once exclusive flock is acquired
+    if (-f $pid_file) {
+        my $old_pid = TrapGuard::Config::read_text_file($pid_file);
+        $old_pid =~ s/\D+//g;
+        unlink $pid_file if !$old_pid || ($old_pid != $$ && !kill(0, $old_pid));
+    }
     return 1;
 }
 

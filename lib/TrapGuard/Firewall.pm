@@ -436,6 +436,16 @@ sub ban_ip {
                  message => 'Already handled within cooldown window' };
     }
 
+    # Built-in active firewall-rule ceiling: evict oldest temporary iptables ban if ceiling exceeded
+    my $max_fw = int($self->{config}{max_active_firewall_rules} || 0);
+    if ($max_fw > 0 && $self->{driver} eq 'iptables' && scalar(keys %{$self->{_ipt_expiry}}) >= $max_fw) {
+        my @oldest_tmp = sort { _ipt_entry_expiry($self->{_ipt_expiry}{$a}) <=> _ipt_entry_expiry($self->{_ipt_expiry}{$b}) }
+                         grep { _ipt_entry_expiry($self->{_ipt_expiry}{$_}) > 0 } keys %{$self->{_ipt_expiry}};
+        if (@oldest_tmp) {
+            $self->unban_ip($oldest_tmp[0]);
+        }
+    }
+
     my $domain = defined $args{domain} ? $args{domain} : 'unknown';
     my $path   = defined $args{path}   ? $args{path}   : '/';
     my $rule   = defined $args{rule}   ? $args{rule}   : 'unknown';

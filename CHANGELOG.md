@@ -1,5 +1,18 @@
 # Changelog
 
+## v6.2.0 — 2026-12-08 ("Multi-Protocol Parsers, AI Countermeasures, Master Hardening & Cloud Ecosystem")
+
+### Log Ingestion, Ecosystem Protection & Behavioral/AI Countermeasures
+- **Cloud & Multi-Protocol Log Parsers (`LogParser.pm`):** Added native Cloudflare Logpush NDJSON, Docker stdout JSON-file wrapper unwrapping, AWS ALB access log, ModSecurity audit correlation, and optional companion SSH/Exim/Dovecot/Pure-FTPd/ProFTPD auth-log brute-force detection (`auth_log_enabled`).
+- **7 New Behavioral & AI Detectors (`Daemon.pm`):** Added HTTP/1.0 modern-browser UA mismatch (`http10-bot-mismatch`), HTTP 400 malformed-framing bursts (`http-400-burst`), WooCommerce/Magento checkout card-testing velocity (`checkout-abuse`), registration/signup POST floods (`signup-flood`), cache-busting query DoS (`cache-bust-dos`), behavioral AI-agent recon sequence fingerprinting (`ai-agent-recon` with `[AI-AGENT]` webhook tagging), and fake Applebot/GPTBot/ClaudeBot spoofing detection.
+- **Zero-FP Ecosystem Protections (`IP.pm`):** Added cached Forward-Confirmed Reverse DNS (`verify_crawler_fcrdns`), automatic `/etc/resolv.conf` upstream DNS resolver protection, cPanel DNS Cluster peer protection (`/var/cpanel/cluster/root/config/`), and AWS Route53 / Azure probe ranges.
+
+### Master Hardening, Public Portal, Ops & Integrations
+- **Master Security (Perl + PHP parity):** Added Hashcash Proof-of-Work challenge helpers (`pow_difficulty`), per-token strict IP pinning (`pinned_ip`), read-only emergency lockdown mode (`lockdown_mode`), time-decayed reputation scoring (`compute_decayed_risk_score`), and CIDR subnet lookup (`query_cidr`).
+- **Portal Pages & Ops:** Added `/changelog`, `/security`, `/directadmin`, `/linux`, `/cidr/<net>/<prefix>`, custom 404 page with IP lookup bar, `trapguard-ctl digest [--to email]`, zero-listening-port attack-surface check in `doctor`, `max_active_firewall_rules` ceiling, stale PID lock recovery, and systemd `Nice=5` / `IOSchedulingClass=idle` / `SyslogIdentifier=trapguard`.
+- **Ecosystem Integrations Pack (`integrations/`):** Shipped Kubernetes Helm chart (`DaemonSet`), OpenResty Lua shared-dict blocker, Elastic Filebeat ECS ingest pipeline, Splunk CIM `props.conf`, Netdata collector plugin, Home Assistant sensor, Python & Node.js client SDKs, and WordPress zero-root companion plugin (`trapguard-edge-shield.php`).
+- **37 Automated TAP Test Suites (1,530+ assertions passing).**
+
 ## v6.1.0 — 2026-12-07 ("Domain 1 Complete, Per-Domain/User/Reseller Opt-Out, Performance & Security Testing")
 
 ### Per-Domain, Per-cPanel/DirectAdmin-User & WHM Reseller Opt-Out

@@ -9,7 +9,7 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '6.1.0';
+our $VERSION = '6.2.0';
 
 my $_JSON_FAST;
 my $_JSON_PRETTY;
@@ -145,6 +145,20 @@ sub defaults {
         webhook_quiet_hours          => '',
         cloudflare_api_token         => '',
         cloudflare_zone_id           => '',
+        auth_log_enabled             => JSON::PP::false,
+        auth_log_threshold           => 10,
+        http10_mismatch_enabled      => JSON::PP::true,
+        http400_burst_enabled        => JSON::PP::true,
+        http400_burst_threshold      => 20,
+        checkout_abuse_enabled       => JSON::PP::true,
+        checkout_abuse_threshold     => 15,
+        signup_flood_enabled         => JSON::PP::true,
+        signup_flood_threshold       => 12,
+        cache_bust_enabled           => JSON::PP::true,
+        cache_bust_threshold         => 40,
+        ai_recon_enabled             => JSON::PP::true,
+        anomaly_autobrake_enabled    => JSON::PP::false,
+        max_active_firewall_rules    => 0,
         ignore_paths                 => [],
         ignore_user_agents           => [],
         ban_action                   => 'drop',

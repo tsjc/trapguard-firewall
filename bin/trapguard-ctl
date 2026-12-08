@@ -285,6 +285,16 @@ if ($cmd eq 'doctor') {
             }
         }
     }
+    # 4c. Zero listening network ports check for trapguardd (zero attack surface)
+    if ($st->{running} && $st->{pid} && -x '/usr/sbin/ss') {
+        my $ss_out = `/usr/sbin/ss -tulpn 2>/dev/null`;
+        if ($ss_out =~ /pid=$st->{pid}\b/) {
+            $say->('WARN', 'Attack Surface', "trapguardd PID $st->{pid} has an unexpected listening socket");
+        }
+        else {
+            $say->('OK', 'Attack Surface', 'Zero listening network ports on trapguardd');
+        }
+    }
 
     # 5. Firewall backend usability
     my $fw_det  = TrapGuard::Firewall::detect(jail => ($cfg->{f2b_jail} // 'trapguard'));
@@ -2175,6 +2185,37 @@ if ($cmd eq 'exclude-domain') {
     }
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "Disabled & excluded domain $dom ($entry). $rmsg\n";
+    exit 0;
+}
+
+if ($cmd eq 'digest') {
+    my ($to, $dry_run) = ('', 0);
+    GetOptionsFromArray(\@ARGV, 'to=s' => \$to, 'dry-run' => \$dry_run);
+    my $cfg   = TrapGuard::Config::load_config($paths->{config_file});
+    my $st    = TrapGuard::UI::daemon_status($paths);
+    my $stats = TrapGuard::CSF::compute_stats($paths->{history_file});
+    my $host  = `hostname 2>/dev/null` || 'localhost';
+    $host =~ s/\s+\z//;
+    my $body = join("\n",
+        "TrapGuard Firewall Executive Digest — $host",
+        "Generated: " . strftime('%Y-%m-%d %H:%M:%S UTC', gmtime()),
+        "Daemon: " . ($st->{running} ? "RUNNING (PID $st->{pid})" : 'STOPPED'),
+        "Firewall Driver: " . TrapGuard::Firewall::resolve_driver($cfg->{driver} // 'auto', $cfg->{csf_bin}),
+        "Watched Logs: " . int($st->{telemetry}{watched_files} || 0),
+        "Blocked (24h): " . int($stats->{blocked_24h} || 0),
+        "Total Blocked: " . int($stats->{total_blocked} || 0) . " (unique IPs: " . int($stats->{unique_ips} || 0) . ")",
+    ) . "\n";
+    if ($dry_run || $to eq '') {
+        print $body;
+        exit 0;
+    }
+    die "Invalid recipient email '$to'\n" unless $to =~ /\A[A-Za-z0-9._%+\-]+\@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\z/;
+    my $sm = (-x '/usr/sbin/sendmail') ? '/usr/sbin/sendmail' : '/usr/lib/sendmail';
+    die "sendmail binary not found\n" unless -x $sm;
+    open my $mh, '|-', $sm, '-t' or die "Cannot run sendmail: $!\n";
+    print $mh "To: $to\nSubject: [TrapGuard] Security Digest for $host\nContent-Type: text/plain; charset=utf-8\n\n$body";
+    close $mh;
+    print "Sent TrapGuard security digest to $to.\n";
     exit 0;
 }
 

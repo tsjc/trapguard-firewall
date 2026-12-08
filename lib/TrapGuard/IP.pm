@@ -496,6 +496,8 @@ my @CDN_WEBHOOK_CIDRS = (
     # GitHub official webhook CIDRs (https://api.github.com/meta)
     '192.30.252.0/22',     '185.199.108.0/22',    '140.82.112.0/20',     '143.55.64.0/20',
     '2a0a:a440::/29',      '2606:50c0::/32',
+    # AWS Route53 Health Checkers & Azure Load Balancer / Front Door probes
+    '15.177.0.0/18',       '168.63.129.16/32',
 );
 
 # RFC 5737 / RFC 3849 Documentation ranges (used by tests & examples)
@@ -505,6 +507,89 @@ my @DOCUMENTATION_CIDRS = (
     '203.0.113.0/24',
     '2001:db8::/32',
 );
+
+my %_FCRDNS_CACHE;
+
+# Forward-Confirmed Reverse DNS (FCrDNS) verification for verified search crawlers
+# (e.g. verify_crawler_fcrdns('66.249.66.1', ['googlebot.com', 'google.com']))
+sub verify_crawler_fcrdns {
+    my ($ip, $allowed_suffixes, %opts) = @_;
+    my $norm = normalize_ip($ip);
+    return 0 unless defined $norm && ref($allowed_suffixes) eq 'ARRAY' && @{$allowed_suffixes};
+    my $now = CORE::time();
+    my $ckey = "$norm:" . join(',', sort map { lc($_) } @{$allowed_suffixes});
+    if (exists $_FCRDNS_CACHE{$ckey} && ($now - $_FCRDNS_CACHE{$ckey}{ts}) < 3600) {
+        return $_FCRDNS_CACHE{$ckey}{ok};
+    }
+    %_FCRDNS_CACHE = () if scalar(keys %_FCRDNS_CACHE) > 2048;
+
+    my $ok = 0;
+    my $ptr_fn = $opts{ptr_lookup} || sub {
+        my ($addr) = @_;
+        my ($fam, $packed) = pack_ip($addr);
+        return undef unless defined $fam;
+        my $host = gethostbyaddr($packed, $fam == 6 ? AF_INET6 : AF_INET);
+        return $host;
+    };
+    my $fwd_fn = $opts{fwd_lookup} || sub {
+        my ($host) = @_;
+        require Socket;
+        my ($err, @res) = eval { Socket::getaddrinfo($host, '', { socktype => Socket::SOCK_STREAM() }) };
+        return () if $@ || $err;
+        my @ips;
+        for my $ai (@res) {
+            my ($ge, $nip) = Socket::getnameinfo($ai->{addr}, Socket::NI_NUMERICHOST());
+            push @ips, normalize_ip($nip) if !$ge && defined $nip && defined normalize_ip($nip);
+        }
+        return @ips;
+    };
+
+    my $host = lc($ptr_fn->($norm) // '');
+    $host =~ s/\.\z//;
+    if ($host ne '') {
+        my $matched_sfx = 0;
+        for my $sfx (@{$allowed_suffixes}) {
+            my $s = lc($sfx); $s =~ s/\A\.//;
+            if ($host eq $s || substr($host, -length(".$s")) eq ".$s") {
+                $matched_sfx = 1; last;
+            }
+        }
+        if ($matched_sfx) {
+            for my $fip ($fwd_fn->($host)) {
+                if (defined $fip && $fip eq $norm) { $ok = 1; last; }
+            }
+        }
+    }
+    $_FCRDNS_CACHE{$ckey} = { ok => $ok, ts => $now };
+    return $ok;
+}
+
+sub _load_resolv_and_cluster_ips {
+    my @ips;
+    my $resolv = defined $ENV{TRAPGUARD_RESOLV_CONF} ? $ENV{TRAPGUARD_RESOLV_CONF} : '/etc/resolv.conf';
+    if ($resolv ne '' && -f $resolv && open(my $rfh, '<', $resolv)) {
+        while (my $ln = <$rfh>) {
+            if ($ln =~ /\A\s*nameserver\s+([0-9A-Fa-f:.]+)/) {
+                my $n = normalize_ip($1);
+                push @ips, $n if defined $n;
+            }
+        }
+        close $rfh;
+    }
+    # cPanel DNS Cluster peer IPs (/var/cpanel/cluster/root/config/*)
+    my $cdir = defined $ENV{TRAPGUARD_CPANEL_CLUSTER_DIR} ? $ENV{TRAPGUARD_CPANEL_CLUSTER_DIR} : '/var/cpanel/cluster/root/config';
+    if ($cdir ne '' && -d $cdir && opendir(my $cdh, $cdir)) {
+        for my $ent (readdir($cdh)) {
+            next if $ent =~ /\A\./;
+            my $base = $ent;
+            $base =~ s/-dnsrole\z//;
+            my $n = normalize_ip($base);
+            push @ips, $n if defined $n;
+        }
+        closedir $cdh;
+    }
+    return @ips;
+}
 
 sub builtin_cdn_webhook_cidrs { return [@CDN_WEBHOOK_CIDRS]; }
 
@@ -881,10 +966,9 @@ sub _load_server_ips {
         close $fh;
     }
 
-    # Also auto-discover local interface IPs on standalone Linux/BSD servers
-    # where /var/cpanel/mainip and /etc/ips do not exist.
+    # Also auto-discover local interface IPs, /etc/resolv.conf upstream DNS & cPanel DNS cluster peers
     if ($self->{detect_local_ifaces}) {
-        for my $ip (_discover_interface_ips()) {
+        for my $ip (_discover_interface_ips(), _load_resolv_and_cluster_ips()) {
             my $norm = normalize_ip($ip);
             next unless defined $norm && !$seen{$norm}++;
             my $c = parse_cidr($norm);

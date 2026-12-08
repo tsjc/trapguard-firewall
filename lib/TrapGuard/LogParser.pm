@@ -4,6 +4,7 @@ use strict;
 use warnings;
 use File::Basename qw(basename);
 use JSON::PP ();
+use TrapGuard::Config ();
 use TrapGuard::IP ();
 
 # Parses standard Apache EA4, LiteSpeed, and cPanel ea-nginx access log lines:
@@ -153,6 +154,31 @@ sub parse_line {
         }
     }
 
+    # Format 5: AWS ALB access log format (http|https|h2 <iso_ts> app/... <client_ip>:<port> ... <elb_status> ... "METHOD https://host:443/path HTTP/2.0" "UA")
+    if (!defined $ip_raw && $line =~ m{\A(?:https?|h2|ws|wss)\s+(\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+([0-9A-Fa-f:.]+):\d+\s+\S+\s+[\d.\-]+\s+[\d.\-]+\s+[\d.\-]+\s+(\d{3})\s+\S+\s+\d+\s+\d+\s+"((?:\\.|[^"\\])*)"\s+"((?:\\.|[^"\\]*))"}) {
+        my ($ts, $tok_ip, $st, $req, $ua) = ($1, $2, $3, $4, $5);
+        my $norm_alb = TrapGuard::IP::normalize_ip($tok_ip);
+        if (defined $norm_alb && $req =~ $RE_REQ) {
+            my ($m, $t, $proto) = ($1, $2, $3 // 'HTTP/1.1');
+            my $dom = infer_domain_from_path($source_path);
+            if ($t =~ m{\Ahttps?://([^/:?#]+)(?::\d+)?(/.*)\z}i) {
+                $dom = _clean_vhost($1) || $dom;
+                $t   = $2;
+            }
+            return {
+                ip         => $norm_alb,
+                domain     => $dom,
+                timestamp  => $ts,
+                method     => uc($m),
+                target     => $t,
+                protocol   => $proto,
+                status     => int($st),
+                user_agent => ($ua eq '-' ? '' : $ua),
+                source     => defined $source_path ? $source_path : '',
+            };
+        }
+    }
+
     return undef unless defined $ip_raw;
 
     # Parse HTTP request line: METHOD TARGET [HTTP/x.y]
@@ -237,14 +263,19 @@ sub infer_domain_from_path {
 
 sub _parse_json_line {
     my ($line, $source_path) = @_;
-    my $obj = eval { JSON::PP->new->utf8->decode($line) };
+    my $obj = eval { TrapGuard::Config::json_codec(0)->decode($line) };
     return undef if $@ || ref($obj) ne 'HASH';
+
+    # Docker container stdout JSON-file log driver wrapper: {"log":"<inner access line>\n","stream":"stdout","time":"..."}
+    if (defined $obj->{log} && !ref($obj->{log}) && defined $obj->{stream} && !defined $obj->{remote_addr} && !defined $obj->{ClientIP}) {
+        return parse_line($obj->{log}, $source_path);
+    }
 
     my $req = ref($obj->{request}) eq 'HASH' ? $obj->{request} : {};
 
-    # Client IP: Caddy, NGINX, Traefik, Envoy, OpenResty/Kong
+    # Client IP: Caddy, NGINX, Traefik, Envoy, OpenResty/Kong, Cloudflare Logpush (ClientIP)
     my $raw_ip = $req->{client_ip} // $req->{remote_ip} // $obj->{remote_addr}
-              // $obj->{ClientHost} // $obj->{ClientAddr} // $obj->{downstream_remote_address}
+              // $obj->{ClientIP} // $obj->{ClientHost} // $obj->{ClientAddr} // $obj->{downstream_remote_address}
               // $obj->{client_ip} // $obj->{client_addr} // $obj->{ip};
     if (defined $raw_ip) {
         $raw_ip =~ s/:\d+\z// if $raw_ip =~ /\A\d+\.\d+\.\d+\.\d+:\d+\z/;
@@ -253,8 +284,8 @@ sub _parse_json_line {
     my $ip = TrapGuard::IP::normalize_ip($raw_ip);
     return undef unless defined $ip;
 
-    my $method = uc($req->{method} // $obj->{request_method} // $obj->{method} // $obj->{RequestMethod} // '');
-    my $target = $req->{uri} // $obj->{request_uri} // $obj->{uri} // $obj->{RequestPath} // '';
+    my $method = uc($req->{method} // $obj->{request_method} // $obj->{ClientRequestMethod} // $obj->{method} // $obj->{RequestMethod} // '');
+    my $target = $req->{uri} // $obj->{request_uri} // $obj->{ClientRequestURI} // $obj->{uri} // $obj->{RequestPath} // '';
 
     # Handle NGINX JSON combined "request": "GET /path HTTP/1.1"
     if (($method eq '' || $target eq '') && defined $obj->{request} && !ref($obj->{request})) {
@@ -266,7 +297,7 @@ sub _parse_json_line {
     return undef if $method eq '' || $target eq '';
 
     my $resp = ref($obj->{response}) eq 'HASH' ? $obj->{response} : {};
-    my $status = $obj->{status} // $resp->{status} // $obj->{DownstreamStatus} // $obj->{OriginStatus} // 0;
+    my $status = $obj->{status} // $resp->{status} // $obj->{EdgeResponseStatus} // $obj->{DownstreamStatus} // $obj->{OriginStatus} // 0;
     $status = ($status =~ /\A\d{3}\z/) ? int($status) : 0;
 
     my $ua = '';
@@ -274,28 +305,75 @@ sub _parse_json_line {
         my $uav = $req->{headers}{'User-Agent'} // $req->{headers}{'user-agent'};
         $ua = ref($uav) eq 'ARRAY' ? ($uav->[0] // '') : ($uav // '');
     }
-    $ua ||= $obj->{http_user_agent} // $obj->{user_agent} // $obj->{'request_User-Agent'} // '';
+    $ua ||= $obj->{http_user_agent} // $obj->{ClientRequestUserAgent} // $obj->{user_agent} // $obj->{'request_User-Agent'} // '';
 
-    my $dom = _clean_vhost($req->{host} // $obj->{host} // $obj->{server_name} // $obj->{RequestHost} // '');
+    my $dom = _clean_vhost($req->{host} // $obj->{host} // $obj->{ClientRequestHost} // $obj->{server_name} // $obj->{RequestHost} // '');
     $dom = infer_domain_from_path($source_path) if $dom eq '';
 
-    my $ja3 = lc($obj->{ja3} // $obj->{ssl_ja3} // $obj->{tls_ja3} // '');
-    my $ja4 = lc($obj->{ja4} // $obj->{ssl_ja4} // $obj->{tls_ja4} // '');
+    my $ja3 = lc($obj->{ja3} // $obj->{ssl_ja3} // $obj->{tls_ja3} // $obj->{ClientRequestJA3} // '');
+    my $ja4 = lc($obj->{ja4} // $obj->{ssl_ja4} // $obj->{tls_ja4} // $obj->{ClientRequestJA4} // '');
     $ja3 = '' unless $ja3 =~ /\A[0-9a-f]{32}\z/;
     $ja4 = '' unless $ja4 =~ /\A[a-z0-9_]{10,64}\z/;
 
     return {
         ip         => $ip,
         domain     => $dom,
-        timestamp  => ($obj->{ts} // $obj->{time_iso8601} // $obj->{time} // $obj->{StartUTC} // ''),
+        timestamp  => ($obj->{ts} // $obj->{EdgeStartTimestamp} // $obj->{time_iso8601} // $obj->{time} // $obj->{StartUTC} // ''),
         method     => $method,
         target     => $target,
-        protocol   => ($req->{proto} // $obj->{RequestProtocol} // 'HTTP/1.1'),
+        protocol   => ($req->{proto} // $obj->{ClientRequestProtocol} // $obj->{RequestProtocol} // 'HTTP/1.1'),
         status     => $status,
         user_agent => $ua,
         ($ja3 ne '' ? (ja3 => $ja3) : ()),
         ($ja4 ne '' ? (ja4 => $ja4) : ()),
         source     => defined $source_path ? $source_path : '',
+    };
+}
+
+# ModSecurity audit/error log correlation parser (extracts client IP, rule ID & URI)
+sub parse_modsec_line {
+    my ($line, $source_path) = @_;
+    return undef unless defined $line && index($line, 'ModSecurity') >= 0;
+    my ($raw_ip, $id, $uri) = ('', '', '/');
+    $raw_ip = $1 if $line =~ /\[client\s+([0-9A-Fa-f:.]+)(?::\d+)?\]/i || $line =~ /\bclient:\s*([0-9A-Fa-f:.]+)/i;
+    my $ip = TrapGuard::IP::normalize_ip($raw_ip);
+    return undef unless defined $ip;
+    $id  = $1 if $line =~ /\[id\s+"(\d+)"\]/i;
+    $uri = $1 if $line =~ /\[uri\s+"([^"]+)"\]/i;
+    return {
+        ip      => $ip,
+        rule_id => $id,
+        uri     => $uri,
+        source  => ($source_path // ''),
+    };
+}
+
+# Multi-protocol companion auth-log parser (SSH sshd, Exim, Dovecot, Pure-FTPd/ProFTPD)
+sub parse_auth_line {
+    my ($line, $source_path) = @_;
+    return undef unless defined $line && $line ne '';
+    my ($proto, $raw_ip);
+    if ($line =~ /\bsshd\[\d+\]:.*(?:Failed password|Invalid user|authentication failure).*\bfrom\s+([0-9A-Fa-f:.]+)/i) {
+        ($proto, $raw_ip) = ('ssh', $1);
+    }
+    elsif ($line =~ /\b(?:dovecot|imap-login|pop3-login).*(?:auth failed|Aborted login).*rip=([0-9A-Fa-f:.]+)/i) {
+        ($proto, $raw_ip) = ('mail', $1);
+    }
+    elsif ($line =~ /\bauthenticator failed\b.*\[([0-9A-Fa-f:.]+)\]/i) {
+        ($proto, $raw_ip) = ('exim', $1);
+    }
+    elsif ($line =~ /\b(?:pure-ftpd|proftpd).*?\((?:\?@)?([0-9A-Fa-f:.]{7,45})\).*(?:Authentication failed|Login failed)/i
+        || $line =~ /\b(?:pure-ftpd|proftpd).*(?:Authentication failed|Login failed).*?([0-9A-Fa-f:.]{7,45})/i)
+    {
+        ($proto, $raw_ip) = ('ftp', $1);
+    }
+    return undef unless defined $proto && defined $raw_ip;
+    my $ip = TrapGuard::IP::normalize_ip($raw_ip);
+    return undef unless defined $ip;
+    return {
+        ip     => $ip,
+        proto  => $proto,
+        source => ($source_path // ''),
     };
 }
 
