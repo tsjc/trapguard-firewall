@@ -3734,6 +3734,62 @@ final class Store
         return max(10, $base - $pen);
     }
 
+    public static function verifyTotp(string $secretB32, string $code, ?int $now = null, int $window = 1): bool
+    {
+        $clean = preg_replace('/\s+/', '', $code);
+        if (!preg_match('/^\d{6}$/', (string)$clean)) return false;
+        $alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+        $s = preg_replace('/[^A-Z2-7]/', '', strtoupper($secretB32));
+        $bits = '';
+        for ($i = 0, $n = strlen((string)$s); $i < $n; $i++) {
+            $idx = strpos($alpha, $s[$i]);
+            if ($idx !== false) $bits .= str_pad(decbin($idx), 5, '0', STR_PAD_LEFT);
+        }
+        $key = '';
+        for ($i = 0; $i + 8 <= strlen($bits); $i += 8) {
+            $key .= chr((int)bindec(substr($bits, $i, 8)));
+        }
+        $t = $now ?? time();
+        for ($step = -$window; $step <= $window; $step++) {
+            $ctr = (int)floor(($t + $step * 30) / 30);
+            $msg = pack('N2', ($ctr >> 32) & 0xFFFFFFFF, $ctr & 0xFFFFFFFF);
+            $h = hash_hmac('sha1', $msg, $key, true);
+            $off = ord($h[strlen($h) - 1]) & 0x0F;
+            $val = (unpack('N', substr($h, $off, 4))[1] & 0x7FFFFFFF) % 1000000;
+            if (hash_equals(str_pad((string)$val, 6, '0', STR_PAD_LEFT), (string)$clean)) return true;
+        }
+        return false;
+    }
+
+    public static function checkRbacPermission(string $role, string $action): bool
+    {
+        $matrix = [
+            'super_admin'       => ['*' => true],
+            'rules_maintainer'  => ['view' => true, 'edit_rules' => true, 'sync_rules' => true],
+            'appeals_reviewer'  => ['view' => true, 'resolve_appeal' => true, 'unban_ip' => true],
+            'soc_analyst'       => ['view' => true, 'ban_ip' => true, 'unban_ip' => true, 'export' => true],
+            'read_only_auditor' => ['view' => true, 'export' => true],
+        ];
+        $p = $matrix[strtolower($role)] ?? [];
+        return !empty($p['*']) || !empty($p[strtolower($action)]);
+    }
+
+    public function exportMispManifest(): array
+    {
+        $stats = $this->computeStats();
+        $uuid = '5f4d3c2b-1a09-4e8d-9c7b-6a5f4e3d2c1b';
+        return [
+            $uuid => [
+                'Orgc'            => ['name' => 'TrapGuard Firewall', 'uuid' => $uuid],
+                'info'            => 'TrapGuard Live Web Exploit Blocklist (' . (int)$stats['active_blacklisted'] . ' active IPs)',
+                'date'            => gmdate('Y-m-d'),
+                'timestamp'       => (string)time(),
+                'threat_level_id' => 2,
+                'analysis'        => 2,
+            ],
+        ];
+    }
+
     public function detectFleetCampaigns(int $minServers = 3): array
     {
         $rows = $this->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);

@@ -106,6 +106,23 @@ sub new {
 
 my $MAX_LOG_BYTES = 20 * 1024 * 1024;    # Built-in 20 MiB safety cap on trapguard.log
 
+sub syn_flood_stats {
+    my ($tcp_file) = @_;
+    $tcp_file ||= '/proc/net/tcp';
+    return { syn_recv => 0, established => 0, total => 0 } unless -r $tcp_file && open(my $fh, '<', $tcp_file);
+    my ($syn, $est, $tot) = (0, 0, 0);
+    my $hdr = <$fh>;
+    while (my $ln = <$fh>) {
+        next unless $ln =~ /\A\s*\d+:\s+\S+\s+\S+\s+([0-9A-Fa-f]{2})\b/;
+        $tot++;
+        my $st = uc($1);
+        $syn++ if $st eq '03';    # TCP_SYN_RECV
+        $est++ if $st eq '01';    # TCP_ESTABLISHED
+    }
+    close $fh;
+    return { syn_recv => $syn, established => $est, total => $tot };
+}
+
 sub format_leef {
     my (%ev) = @_;
     my $sig = $ev{rule} // $ev{event} // 'trapguard';

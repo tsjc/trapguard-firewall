@@ -9,7 +9,7 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '6.3.0';
+our $VERSION = '6.4.0';
 
 my $_JSON_FAST;
 my $_JSON_PRETTY;
@@ -184,6 +184,7 @@ sub defaults {
         ignore_user_agents           => [],
         ban_action                   => 'drop',
         ban_ttl_jitter_pct           => 0,
+        nft_interval_sets            => JSON::PP::false,
         log_format                   => 'text',
         custom_log_regex             => '',
         persist_offsets              => JSON::PP::true,

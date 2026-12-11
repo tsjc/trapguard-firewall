@@ -938,6 +938,62 @@ sub _build_mask {
     return $mask;
 }
 
+# Zero-regex fast IPv4 dotted-quad validator & u32 encoder (#1050)
+sub ipv4_to_u32 {
+    my ($ip) = @_;
+    return undef unless defined $ip && length($ip) >= 7 && length($ip) <= 15;
+    my @p = split /\./, $ip, -1;
+    return undef unless @p == 4;
+    my $acc = 0;
+    for my $oct (@p) {
+        return undef if $oct eq '' || $oct =~ /\D/ || (length($oct) > 1 && substr($oct, 0, 1) eq '0') || $oct > 255;
+        $acc = ($acc << 8) | $oct;
+    }
+    return $acc;
+}
+
+# Compile sorted, merged IPv4 [start_u32, end_u32] interval table for O(log N) binary-search lookup (#1015)
+sub compile_ipv4_table {
+    my ($cidrs) = @_;
+    my @iv;
+    for my $c (@{$cidrs || []}) {
+        my $p = ref($c) eq 'HASH' ? $c : parse_cidr($c);
+        next unless defined $p && $p->{family} == 4;
+        my $net  = unpack('N', $p->{network});
+        my $mask = unpack('N', $p->{mask});
+        my $end  = $net | (~$mask & 0xFFFFFFFF);
+        push @iv, [$net, $end];
+    }
+    return [] unless @iv;
+    @iv = sort { $a->[0] <=> $b->[0] || $a->[1] <=> $b->[1] } @iv;
+    my @merged = ($iv[0]);
+    for my $i (1 .. $#iv) {
+        if ($iv[$i][0] <= $merged[-1][1] + 1) {
+            $merged[-1][1] = $iv[$i][1] if $iv[$i][1] > $merged[-1][1];
+        }
+        else {
+            push @merged, $iv[$i];
+        }
+    }
+    return \@merged;
+}
+
+sub lookup_ipv4_table {
+    my ($table, $ip) = @_;
+    return 0 unless ref($table) eq 'ARRAY' && @{$table};
+    my $val = ipv4_to_u32($ip);
+    return 0 unless defined $val;
+    my ($lo, $hi) = (0, $#{$table});
+    while ($lo <= $hi) {
+        my $mid = ($lo + $hi) >> 1;
+        my $row = $table->[$mid];
+        if ($val < $row->[0])    { $hi = $mid - 1; }
+        elsif ($val > $row->[1]) { $lo = $mid + 1; }
+        else                     { return 1; }
+    }
+    return 0;
+}
+
 sub dedupe_cidrs {
     my ($list) = @_;
     return [] unless ref($list) eq 'ARRAY';

@@ -1,5 +1,16 @@
 # Changelog
 
+## v6.4.0 — 2026-12-11 ("eBPF/XDP, BGP/ExaBGP, TOTP 2FA & RBAC, Aho-Corasick/Bloom, Fleet & Packaging")
+
+### Zero-Dependency Cryptography, Performance & Kernel Defense
+- **Pure-Perl & PHP RFC 6238 TOTP 2FA (`lib/TrapGuard/TOTP.pm`, `Store::verifyTotp`) & Multi-Admin RBAC (`check_rbac_permission`):** 6-digit 30s TOTP with constant-time compare + `super_admin`, `rules_maintainer`, `appeals_reviewer`, `soc_analyst`, and `read_only_auditor` roles.
+- **High-Speed Core Structures (`AhoCorasick.pm`, `BloomFilter.pm`, `IP.pm`, `Daemon.pm`):** Added zero-dependency pure-Perl O(n) Aho-Corasick matcher, Kirsch-Mitzenmacher Bloom filter pre-screen, zero-regex `ipv4_to_u32` + O(log N) merged-interval binary-search IPv4 CIDR table (`compile_ipv4_table`/`lookup_ipv4_table`), and `/proc/net/tcp` SYN-flood telemetry (`syn_flood_stats`).
+- **eBPF/XDP, BGP/ExaBGP & Cloud/Edge Firewall Drivers (`integrations/ebpf/`, `integrations/bgp/`, `Firewall.pm`):** Shipped clang-compilable C XDP wire-speed dropper (`trapguard_xdp.c`) + `bpftool` sync script, ExaBGP RTBH announcer, optional `nftables` interval sets (`nft_interval_sets`), and push drivers for HAProxy admin socket, Caddy Admin API, Hetzner Cloud Firewall, and DigitalOcean Cloud Firewall.
+
+### Fleet Orchestration, Portal, Packaging & Panel Modules
+- **Fleet & Portal (`MasterStore.pm`, `website/`, `bin/trapguard-ctl`):** Added central fleet policy groups, remote broadcast command queue (`sync_rules`, `emergency_ban`, `emergency_unban`), offline node SLA monitor, fleet rule-hit attribution & dead-rule detection, MISP feed manifest (`/feeds/misp-manifest.json`), SSE live attack stream (`/api/stream`), static feed pre-renderer (`cron_prerender_feeds.php` + `.gz`), `/sitemap-index.xml`, `/sitemap-ips.xml`, `/asn/AS<num>`, `/og/ip/<IP>.svg`, `/ip/<IP>.md`, `/vs-fail2ban`, `/vs-crowdsec`, `/vs-modsecurity`, and `trapguard-ctl fleet status|sync|upgrade|doctor`.
+- **Packaging, Panels & SDKs (`integrations/`, `scripts/sign-release.sh`):** Shipped Debian `.deb` builder, RHEL/AlmaLinux `.rpm` spec, OpenSSL Ed25519 signing helper, Plesk extension manifest, Webmin/Virtualmin module, WHMCS addon, cPanel Jupiter end-user tenant-isolated widget, cPanel Transfer Tool hook, Puppet manifest, Datadog OpenMetrics, New Relic Flex, CrowdSec bridge, Go client library, PHP middleware, and **40 automated TAP test suites (1,600+ assertions passing)**.
+
 ## v6.3.0 — 2026-12-11 ("Advanced Behavioral Correlation, SIEM Formats, Admin Auto-Protection & Packaging")
 
 ### Behavioral Correlation & Zero-FP Signatures

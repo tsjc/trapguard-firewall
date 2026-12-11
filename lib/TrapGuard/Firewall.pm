@@ -863,11 +863,14 @@ sub _ensure_nftables_schema {
     my ($rc) = $self->_run_tool($self->{nft_bin}, 'list', 'table', 'inet', 'trapguard');
     if ($rc != 0) {
         $self->_run_tool($self->{nft_bin}, 'add', 'table', 'inet', 'trapguard');
-        $self->_run_tool($self->{nft_bin}, 'add', 'set', 'inet', 'trapguard', 'blocked_v4', '{ type ipv4_addr; flags timeout; }');
-        $self->_run_tool($self->{nft_bin}, 'add', 'set', 'inet', 'trapguard', 'blocked_v6', '{ type ipv6_addr; flags timeout; }');
+        my $set_flags = TrapGuard::Config::to_bool($self->{config}{nft_interval_sets})
+            ? 'flags interval, timeout; auto-merge;'
+            : 'flags timeout;';
+        $self->_run_tool($self->{nft_bin}, 'add', 'set', 'inet', 'trapguard', 'blocked_v4', "{ type ipv4_addr; $set_flags }");
+        $self->_run_tool($self->{nft_bin}, 'add', 'set', 'inet', 'trapguard', 'blocked_v6', "{ type ipv6_addr; $set_flags }");
         $self->_run_tool($self->{nft_bin}, 'add', 'chain', 'inet', 'trapguard', 'input', '{ type filter hook input priority -10; policy accept; }');
-        $self->_run_tool($self->{nft_bin}, 'add', 'rule', 'inet', 'trapguard', 'input', 'ip', 'saddr', '@blocked_v4', $verdict);
-        $self->_run_tool($self->{nft_bin}, 'add', 'rule', 'inet', 'trapguard', 'input', 'ip6', 'saddr', '@blocked_v6', $verdict);
+        $self->_run_tool($self->{nft_bin}, 'add', 'rule', 'inet', 'trapguard', 'input', 'ip', 'saddr', '@blocked_v4', 'counter', $verdict);
+        $self->_run_tool($self->{nft_bin}, 'add', 'rule', 'inet', 'trapguard', 'input', 'ip6', 'saddr', '@blocked_v6', 'counter', $verdict);
     }
     $self->{_nft_ready} = 1;
     return 1;
@@ -1162,6 +1165,73 @@ sub export_traefik_deny_file {
     my $txt = join("\n", @lines) . "\n";
     TrapGuard::Config::write_file_atomic($out_file, $txt, 0644) if defined $out_file && $out_file ne '';
     return ($txt, scalar(@ips));
+}
+
+sub push_haproxy_socket {
+    my ($self, $ip, %opts) = @_;
+    my $sock_path = $opts{socket} || '/run/haproxy/admin.sock';
+    my $map_path  = $opts{map}    || '/etc/haproxy/trapguard.map';
+    return { ok => 0, message => "HAProxy socket $sock_path not found" } unless -S $sock_path;
+    require IO::Socket::UNIX;
+    my $sock = IO::Socket::UNIX->new(Type => IO::Socket::UNIX::SOCK_STREAM(), Peer => $sock_path, Timeout => 3);
+    return { ok => 0, message => "Cannot connect to $sock_path: $!" } unless $sock;
+    print $sock "add map $map_path $ip 1\n";
+    my $resp = <$sock> // '';
+    close $sock;
+    return { ok => 1, message => ($resp || 'added to HAProxy map') };
+}
+
+sub push_hetzner_firewall {
+    my ($self, $ip, %opts) = @_;
+    my $tok = $opts{api_token} || '';
+    my $fw_id = $opts{firewall_id} || '';
+    return { ok => 0, message => 'Hetzner api_token and firewall_id required' } if $tok eq '' || $fw_id eq '';
+    my $cidr = index($ip, ':') >= 0 ? "$ip/128" : "$ip/32";
+    require HTTP::Tiny;
+    my $res = HTTP::Tiny->new(timeout => 6, verify_SSL => 1)->post(
+        ($opts{api_base} || 'https://api.hetzner.cloud/v1') . "/firewalls/$fw_id/actions/set_rules",
+        {
+            headers => { Authorization => "Bearer $tok", 'Content-Type' => 'application/json' },
+            content => TrapGuard::Config::json_codec(0)->encode({
+                rules => [{ direction => 'in', protocol => 'tcp', port => 'any', source_ips => [$cidr], description => 'TrapGuard Block' }],
+            }),
+        },
+    );
+    return { ok => ($res->{success} ? 1 : 0), status => $res->{status} };
+}
+
+sub push_digitalocean_firewall {
+    my ($self, $ip, %opts) = @_;
+    my $tok   = $opts{api_token}   || '';
+    my $fw_id = $opts{firewall_id} || '';
+    return { ok => 0, message => 'DigitalOcean api_token and firewall_id required' } if $tok eq '' || $fw_id eq '';
+    my $cidr = index($ip, ':') >= 0 ? "$ip/128" : "$ip/32";
+    require HTTP::Tiny;
+    my $res = HTTP::Tiny->new(timeout => 6, verify_SSL => 1)->post(
+        ($opts{api_base} || 'https://api.digitalocean.com/v2') . "/firewalls/$fw_id/rules",
+        {
+            headers => { Authorization => "Bearer $tok", 'Content-Type' => 'application/json' },
+            content => TrapGuard::Config::json_codec(0)->encode({
+                inbound_rules => [{ protocol => 'tcp', ports => '0', sources => { addresses => [$cidr] } }],
+            }),
+        },
+    );
+    return { ok => ($res->{success} ? 1 : 0), status => $res->{status} };
+}
+
+sub push_caddy_admin_api {
+    my ($self, $ip, %opts) = @_;
+    my $admin = $opts{admin_url} || 'http://127.0.0.1:2019';
+    $admin =~ s{/+\z}{};
+    require HTTP::Tiny;
+    my $res = HTTP::Tiny->new(timeout => 4)->post(
+        "$admin/id/trapguard_block/match/0/remote_ip/ranges",
+        {
+            headers => { 'Content-Type' => 'application/json' },
+            content => TrapGuard::Config::json_codec(0)->encode($ip),
+        },
+    );
+    return { ok => ($res->{success} ? 1 : 0), status => $res->{status} };
 }
 
 sub push_mikrotik_api {

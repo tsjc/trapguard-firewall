@@ -1,0 +1,6 @@
+name=trapguard
+desc=TrapGuard Web Exploit Firewall
+category=net
+os_support=*-linux freebsd openbsd
+version=6.4.0
+longdesc=Real-time passive access-log exploit detection and firewall blocking for Webmin / Virtualmin.

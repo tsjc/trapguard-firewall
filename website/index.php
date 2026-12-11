@@ -571,6 +571,73 @@ if ($path === '/metrics') {
     sendCachedBody('text/plain; version=0.0.4; charset=utf-8', $out, 30, true);
 }
 
+if ($path === '/feeds/misp-manifest.json') {
+    $body = json_encode($store->exportMispManifest(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 120, true);
+}
+
+if ($path === '/api/stream') {
+    header('Content-Type: text/event-stream; charset=utf-8');
+    header('Cache-Control: no-cache');
+    header('X-Accel-Buffering: no');
+    header('Access-Control-Allow-Origin: *');
+    $rows = $store->queryBlacklist(['status' => 'blocked', 'limit' => 15]);
+    foreach ($rows as $r) {
+        $p = Store::publicIpRecord($r, false);
+        echo "event: block\n";
+        echo 'data: ' . json_encode(['ip' => $p['ip'], 'risk_score' => $p['risk_score'], 'rule' => $p['last_reason'], 'last_seen' => $p['last_seen']], JSON_UNESCAPED_SLASHES) . "\n\n";
+    }
+    exit;
+}
+
+if ($path === '/sitemap-index.xml') {
+    $xml = '<?xml version="1.0" encoding="UTF-8"?>' . "\n"
+         . '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+         . '<sitemap><loc>' . htmlspecialchars($pubUrl . '/sitemap.xml', ENT_XML1, 'UTF-8') . '</loc></sitemap>'
+         . '<sitemap><loc>' . htmlspecialchars($pubUrl . '/sitemap-ips.xml', ENT_XML1, 'UTF-8') . '</loc></sitemap>'
+         . "</sitemapindex>\n";
+    sendCachedBody('application/xml; charset=utf-8', $xml, 600, true);
+}
+
+if ($path === '/sitemap-ips.xml') {
+    $ips = array_slice($store->exportActiveIps(), 0, 10000);
+    $xml = '<?xml version="1.0" encoding="UTF-8"?>' . "\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n";
+    foreach ($ips as $ip) {
+        $xml .= '<url><loc>' . htmlspecialchars($pubUrl . '/ip/' . rawurlencode($ip), ENT_XML1, 'UTF-8') . "</loc><changefreq>daily</changefreq></url>\n";
+    }
+    $xml .= "</urlset>\n";
+    sendCachedBody('application/xml; charset=utf-8', $xml, 600, true);
+}
+
+if (preg_match('#^/og/ip/([^/]+)\.svg$#', $path, $ogm)) {
+    $res = $store->lookupIp(rawurldecode($ogm[1]), 1);
+    $ipTxt = htmlspecialchars((string)($res['ip'] ?? 'Unknown'), ENT_XML1, 'UTF-8');
+    $score = (int)($res['summary']['risk_score'] ?? 0);
+    $badge = !empty($res['found']) ? "ACTIVE THREAT · RISK $score/100" : 'NOT LISTED · CLEAN';
+    $col   = !empty($res['found']) ? '#dc2626' : '#16a34a';
+    $svg   = '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630">'
+           . '<rect width="1200" height="630" fill="#0f172a"/>'
+           . '<text x="70" y="130" fill="#94a3b8" font-family="system-ui,sans-serif" font-size="34" font-weight="700">TRAPGUARD FIREWALL · IP THREAT DOSSIER</text>'
+           . '<text x="70" y="290" fill="#ffffff" font-family="monospace" font-size="78" font-weight="700">' . $ipTxt . '</text>'
+           . '<rect x="70" y="340" width="540" height="72" rx="12" fill="' . $col . '"/>'
+           . '<text x="100" y="388" fill="#ffffff" font-family="system-ui,sans-serif" font-size="32" font-weight="700">' . $badge . '</text>'
+           . '<text x="70" y="540" fill="#64748b" font-family="system-ui,sans-serif" font-size="28">trapguardfirewall.com</text></svg>';
+    sendCachedBody('image/svg+xml; charset=utf-8', $svg, 300, true);
+}
+
+if (preg_match('#^/ip/([^/]+)\.md$#', $path, $mdm)) {
+    $res = $store->lookupIp(rawurldecode($mdm[1]), 50);
+    if (!$res['valid']) { http_response_code(400); exit("Invalid IP\n"); }
+    $sum = $res['summary'] ?? [];
+    $md  = "# TrapGuard Incident Report: `{$res['ip']}`\n\n"
+         . "- **Status:** " . (!empty($res['found']) ? strtoupper((string)($sum['status'] ?? 'blocked')) : 'NOT LISTED') . "\n"
+         . "- **Risk Score:** " . (int)($sum['risk_score'] ?? 0) . "/100\n"
+         . "- **Incidents:** " . (int)($sum['hit_count'] ?? 0) . "\n"
+         . "- **Last Seen:** " . (string)($sum['last_seen'] ?? '-') . "\n"
+         . "- **Last Rule:** `" . (string)($sum['last_reason'] ?? '-') . "`\n";
+    sendCachedBody('text/markdown; charset=utf-8', $md, 60, true);
+}
+
 if ($path === '/feeds/campaigns.json') {
     $camps = $store->detectFleetCampaigns(3);
     $body  = json_encode(['service' => $siteName, 'count' => count($camps), 'campaigns' => $camps], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
@@ -1341,6 +1408,30 @@ if ($path === '/directadmin' || $path === '/linux') {
            . '<p><a class="tp-btn tp-btn-primary" href="/install">Full Install Guide</a> <a class="tp-btn" href="/docs/api">API &amp; Feeds</a></p>'
            . '</div></div>';
     echo PortalViews::shell("$title — $siteName", 'install', $body, $siteName);
+    exit;
+}
+
+if (preg_match('#^/asn/AS(\d{1,10})$#i', $path, $asnm)) {
+    $asn = 'AS' . $asnm[1];
+    $topAsns = $store->topAsns(200);
+    $found = null;
+    foreach ($topAsns as $a) { if (strcasecmp((string)($a['asn'] ?? ''), $asn) === 0) { $found = $a; break; } }
+    $body = '<div class="tp-container tp-main"><div class="tp-card">'
+          . '<h1>Autonomous System Dossier: <code>' . htmlspecialchars($asn, ENT_QUOTES, 'UTF-8') . '</code></h1>'
+          . ($found ? '<p>Organization: <strong>' . htmlspecialchars((string)($found['org'] ?? '-'), ENT_QUOTES, 'UTF-8') . '</strong> · Active Blocked IPs: <strong>' . (int)($found['count'] ?? 0) . '</strong></p>' : '<p>No active attacking clusters ranked for ' . htmlspecialchars($asn, ENT_QUOTES, 'UTF-8') . '.</p>')
+          . '<p><a class="tp-btn tp-btn-primary" href="/stats">Back to Network Stats</a></p></div></div>';
+    echo PortalViews::shell("$asn Network Profile — $siteName", 'stats', $body, $siteName);
+    exit;
+}
+
+if ($path === '/vs-fail2ban' || $path === '/vs-crowdsec' || $path === '/vs-modsecurity') {
+    $comp = $path === '/vs-fail2ban' ? 'Fail2ban' : ($path === '/vs-crowdsec' ? 'CrowdSec' : 'ModSecurity');
+    $body = '<div class="tp-container tp-main"><div class="tp-card">'
+          . '<h1>TrapGuard Firewall vs ' . $comp . '</h1>'
+          . '<p>TrapGuard runs with zero external dependencies, 722+ zero-false-positive exploit signatures + 20 behavioral detectors, built-in Cloudflare/Googlebot/Bingbot/AI-bot/server-IP vetoes, native WHM &amp; DirectAdmin plugins, and 0.0ms added HTTP latency.</p>'
+          . '<pre>curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash</pre>'
+          . '<p><a class="tp-btn tp-btn-primary" href="/install">Install TrapGuard</a></p></div></div>';
+    echo PortalViews::shell("TrapGuard vs $comp — $siteName", 'home', $body, $siteName);
     exit;
 }
 

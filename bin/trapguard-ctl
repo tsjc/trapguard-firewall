@@ -2217,6 +2217,25 @@ if ($cmd eq 'exclude-domain') {
     exit 0;
 }
 
+if ($cmd eq 'fleet') {
+    my $sub = lc(shift @ARGV || 'status');
+    my ($hosts_str, $ssh_user) = ('', 'root');
+    GetOptionsFromArray(\@ARGV, 'hosts=s' => \$hosts_str, 'user=s' => \$ssh_user);
+    die "Usage: trapguard-ctl fleet <status|sync|upgrade|doctor> --hosts host1,host2 [--user root]\n"
+        unless $hosts_str ne '' && $sub =~ /\A(?:status|sync|upgrade|doctor)\z/;
+    my $remote_cmd = $sub eq 'status'  ? 'trapguard-ctl status'
+                   : $sub eq 'sync'    ? 'trapguard-ctl sync-rules && trapguard-ctl sync-crawlers'
+                   : $sub eq 'upgrade' ? 'trapguard-ctl upgrade'
+                   :                     'trapguard-ctl doctor';
+    my $fail = 0;
+    for my $h (grep { /\A[A-Za-z0-9._\-]+\z/ } split /,/, $hosts_str) {
+        print "=== $h ($sub) ===\n";
+        my $rc = system('ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', "$ssh_user\@$h", $remote_cmd);
+        $fail++ if $rc != 0;
+    }
+    exit($fail ? 1 : 0);
+}
+
 if ($cmd eq 'sync-cdn') {
     my ($ok, $msg) = TrapGuard::IP::sync_cdn_ips(cache_file => File::Spec->catfile($paths->{data_dir}, 'cdn_ips.conf'));
     print "$msg\n";

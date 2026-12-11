@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<module>
+  <id>trapguard</id>
+  <name>TrapGuard Firewall</name>
+  <description>Zero-dependency passive web-log exploit firewall for Plesk Obsidian (NGINX, Apache, CSF, fail2ban, nftables).</description>
+  <category>security</category>
+  <version>6.4.0</version>
+  <release>1</release>
+  <vendor>TrapGuard Firewall</vendor>
+  <url>https://trapguardfirewall.com</url>
+  <plesk_min_version>18.0.40</plesk_min_version>
+</module>

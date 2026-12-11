@@ -1,0 +1,10 @@
+# New Relic Infrastructure Flex integration for TrapGuard Firewall
+integrations:
+  - name: nri-flex
+    interval: 60s
+    config:
+      name: TrapGuardFirewall
+      apis:
+        - name: TrapGuardStatus
+          commands:
+            - run: /usr/local/bin/trapguard-ctl status --json

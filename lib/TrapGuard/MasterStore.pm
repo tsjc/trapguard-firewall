@@ -128,6 +128,113 @@ sub compute_decayed_risk_score {
     return $out < 10 ? 10 : $out;
 }
 
+my %RBAC_MATRIX = (
+    super_admin       => { '*' => 1 },
+    rules_maintainer  => { view => 1, edit_rules => 1, sync_rules => 1 },
+    appeals_reviewer  => { view => 1, resolve_appeal => 1, unban_ip => 1 },
+    soc_analyst       => { view => 1, ban_ip => 1, unban_ip => 1, export => 1 },
+    read_only_auditor => { view => 1, export => 1 },
+);
+
+sub check_rbac_permission {
+    my ($role, $action) = @_;
+    my $r = lc($role // 'read_only_auditor');
+    my $perms = $RBAC_MATRIX{$r} || {};
+    return ($perms->{'*'} || $perms->{lc($action // '')}) ? 1 : 0;
+}
+
+sub save_fleet_policy_group {
+    my ($self, $slug, $policy) = @_;
+    return (0, 'Invalid group slug') unless defined $slug && $slug =~ /\A[a-z0-9_\-]{1,48}\z/i && ref($policy) eq 'HASH';
+    my $file = File::Spec->catfile($self->{data_dir}, 'fleet_policies.json');
+    return $self->_with_lock(sub {
+        my $all = _read_json_hash($file);
+        $all->{lc($slug)} = { %{$policy}, updated_at => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()) };
+        _write_json_hash($file, $all, 0640);
+        return (1, "Saved fleet policy group '$slug'");
+    });
+}
+
+sub get_fleet_policy_groups {
+    my ($self) = @_;
+    return _read_json_hash(File::Spec->catfile($self->{data_dir}, 'fleet_policies.json'));
+}
+
+sub queue_fleet_command {
+    my ($self, $cmd_type, $payload) = @_;
+    return (0, 'Invalid command') unless defined $cmd_type && $cmd_type =~ /\A(?:sync_rules|emergency_ban|emergency_unban)\z/;
+    my $file = File::Spec->catfile($self->{data_dir}, 'fleet_commands.json');
+    return $self->_with_lock(sub {
+        my $cur = _read_json_hash($file);
+        my $id  = 'cmd_' . _rand_hex(8);
+        $cur->{$id} = {
+            id         => $id,
+            type       => $cmd_type,
+            payload    => (ref($payload) eq 'HASH' ? $payload : {}),
+            created_at => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
+            ts         => time(),
+        };
+        _write_json_hash($file, $cur, 0640);
+        return (1, $id);
+    });
+}
+
+sub pending_fleet_commands {
+    my ($self, $since_ts) = @_;
+    $since_ts = int($since_ts || 0);
+    my $all = _read_json_hash(File::Spec->catfile($self->{data_dir}, 'fleet_commands.json'));
+    return [ sort { ($a->{ts} || 0) <=> ($b->{ts} || 0) } grep { ($_->{'ts'} || 0) >= $since_ts } values %{$all} ];
+}
+
+sub check_offline_nodes {
+    my ($self, $max_age_sec) = @_;
+    $max_age_sec ||= 26 * 3600;
+    my $now   = time();
+    my $nodes = $self->list_nodes();
+    my @stale;
+    for my $n (@{$nodes}) {
+        my $ts = int($n->{last_checkin_ts} || $n->{last_ts} || 0);
+        next if $ts <= 0;
+        my $age = $now - $ts;
+        push @stale, { node => $n->{node}, silent_hours => sprintf('%.1f', $age / 3600) + 0 } if $age > $max_age_sec;
+    }
+    return \@stale;
+}
+
+sub rule_attribution_stats {
+    my ($self) = @_;
+    my ($rtxt) = $self->get_master_rules();
+    my %defined_rules = map { lc($_) => 1 } grep { $_ ne '' && substr($_, 0, 1) ne '#' } map { s/\A\s+|\s+\z//gr } split /\r?\n/, ($rtxt // '');
+    my %hits;
+    for my $r (@{$self->query_blacklist(status => 'blocked', limit => 10000)}) {
+        my $rsn = lc($r->{last_reason} // '');
+        $hits{$rsn}++ if $rsn ne '';
+    }
+    my @dead = sort grep { !$hits{$_} } keys %defined_rules;
+    return {
+        total_defined_rules => scalar(keys %defined_rules),
+        active_hit_rules    => scalar(keys %hits),
+        zero_hit_rules      => scalar(@dead),
+        top_hit_rules       => $self->top_rules(20),
+    };
+}
+
+sub export_misp_manifest {
+    my ($self) = @_;
+    my $stats = $self->compute_stats();
+    my $uuid  = '5f4d3c2b-1a09-4e8d-9c7b-6a5f4e3d2c1b';
+    return {
+        $uuid => {
+            Orgc      => { name => 'TrapGuard Firewall', uuid => $uuid },
+            info      => 'TrapGuard Live Web Exploit Blocklist (' . int($stats->{active_blacklisted} || 0) . ' active IPs)',
+            date      => strftime('%Y-%m-%d', gmtime()),
+            timestamp => '' . time(),
+            threat_level_id => 2,
+            analysis  => 2,
+        },
+    };
+}
+
 sub detect_fleet_campaigns {
     my ($self, $min_servers, $window_sec) = @_;
     $min_servers ||= 3;

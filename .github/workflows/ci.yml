@@ -69,6 +69,9 @@ jobs:
         run: |
           php -l website/index.php
           php -l integrations/wordpress/trapguard-edge-shield.php
+          php -l integrations/sdk/php/TrapGuardMiddleware.php
+          php -l integrations/panels/whmcs/trapguard.php
+          php -l integrations/panels/cpanel-user/trapguard_widget.php
           for f in website/lib/*.php website/cron_*.php; do php -l "$f"; done
           php -r '
             require "website/lib/Store.php";
@@ -93,7 +96,10 @@ jobs:
             $cidrs = $s->queryCidr("198.51.100.0/24");
             if (\TrapGuard\Store::computeDecayedRiskScore(["risk_score" => 90, "last_ts" => time() - 70 * 86400]) !== 65) { exit(6); }
             if (\TrapGuard\Store::verifyPowChallenge("n", "bad", 4) !== false) { exit(7); }
+            if (!\TrapGuard\Store::checkRbacPermission("super_admin", "ban_ip") || \TrapGuard\Store::checkRbacPermission("read_only_auditor", "ban_ip")) { exit(8); }
+            $misp = $s->exportMispManifest();
+            if (!is_array($misp) || count($misp) !== 1) { exit(9); }
             $filtered = \TrapGuard\Store::filterRulesByCategories("# @section env_secrets\n/.env\n# @section other\n/foo\n", ["env_secrets"]);
             if (!str_contains($filtered, "/.env") || str_contains($filtered, "/foo")) { exit(5); }
-            echo "PHP Store.php v6.2 runtime tests PASSED\n";
+            echo "PHP Store.php v6.4 runtime tests PASSED\n";
           '

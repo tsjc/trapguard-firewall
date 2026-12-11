@@ -1,0 +1,12 @@
+Package: trapguard-firewall
+Version: 6.4.0-1
+Section: net
+Priority: optional
+Architecture: all
+Depends: perl-base (>= 5.26), bash, curl
+Recommends: nftables | ipset | ufw | fail2ban
+Maintainer: Trent Challis <https://trapguardfirewall.com>
+Description: Zero-dependency passive web-log exploit firewall & threat-intel agent
+ TrapGuard passively tails Apache, NGINX, LiteSpeed, OpenLiteSpeed, Caddy,
+ Traefik, HAProxy, and IIS logs with zero HTTP latency and blocks attackers
+ via CSF, Imunify360, fail2ban, nftables, ipset, ufw, firewalld, pf, or iptables.

@@ -1,0 +1,9 @@
+# Datadog OpenMetrics check for TrapGuard Firewall Prometheus metrics
+instances:
+  - openmetrics_endpoint: https://trapguardfirewall.com/metrics
+    namespace: trapguard
+    metrics:
+      - trapguard_master_active_blacklisted
+      - trapguard_master_today_blocks
+      - trapguard_master_rules_count
+      - trapguard_master_connected_nodes
