@@ -3723,9 +3723,38 @@ final class Store
         $last = (int)($rec['last_ts'] ?? 0);
         if ($last <= 0 || $last >= $now) return $base;
         $ageDays = ($now - $last) / 86400;
+        $ctype = strtolower((string)($rec['connection_type'] ?? ''));
+        if ($ctype === 'isp' || $ctype === 'mobile' || $ctype === 'residential') {
+            if ($ageDays < 7) return $base;
+            $pen = $ageDays >= 30 ? 50 : ($ageDays >= 14 ? 30 : 15);
+            return max(10, $base - $pen);
+        }
         if ($ageDays < 30) return $base;
         $pen = $ageDays >= 90 ? 40 : ($ageDays >= 60 ? 25 : 10);
         return max(10, $base - $pen);
+    }
+
+    public function detectFleetCampaigns(int $minServers = 3): array
+    {
+        $rows = $this->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
+        $byRule = [];
+        foreach ($rows as $r) {
+            $sc = is_array($r['servers'] ?? null) ? count($r['servers']) : 1;
+            if ($sc < $minServers) continue;
+            $rule = (string)($r['last_reason'] ?? 'probe');
+            $byRule[$rule][] = [
+                'ip' => (string)$r['ip'],
+                'server_count' => $sc,
+                'risk_score' => (int)($r['risk_score'] ?? 0),
+                'last_seen' => (string)($r['last_seen'] ?? ''),
+            ];
+        }
+        uasort($byRule, fn($a, $b) => count($b) <=> count($a));
+        $out = [];
+        foreach ($byRule as $rule => $list) {
+            $out[] = ['rule' => $rule, 'ip_count' => count($list), 'sample_ips' => array_slice($list, 0, 10)];
+        }
+        return $out;
     }
 
     public function queryCidr(string $cidr): array

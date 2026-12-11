@@ -571,6 +571,54 @@ if ($path === '/metrics') {
     sendCachedBody('text/plain; version=0.0.4; charset=utf-8', $out, 30, true);
 }
 
+if ($path === '/feeds/campaigns.json') {
+    $camps = $store->detectFleetCampaigns(3);
+    $body  = json_encode(['service' => $siteName, 'count' => count($camps), 'campaigns' => $camps], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    sendCachedBody('application/json; charset=utf-8', $body, 60, true);
+}
+
+if ($path === '/api/cf-check') {
+    $viaCf = !empty($_SERVER['HTTP_CF_CONNECTING_IP']) || !empty($_SERVER['HTTP_CF_RAY']);
+    sendJson(200, [
+        'ok'                => true,
+        'your_ip'           => $peerIp,
+        'behind_cloudflare' => $viaCf,
+        'cf_ray'            => (string)($_SERVER['HTTP_CF_RAY'] ?? ''),
+        'cf_ipcountry'      => (string)($_SERVER['HTTP_CF_IPCOUNTRY'] ?? ''),
+    ], true);
+}
+
+if ($path === '/api/transparency') {
+    $stats = $store->computeStats();
+    sendJson(200, [
+        'ok'                 => true,
+        'active_blacklisted' => (int)$stats['active_blacklisted'],
+        'pending_quorum'     => (int)($stats['pending_ips'] ?? 0),
+        'blocked_submitters' => (int)($stats['blocked_submitters'] ?? 0),
+        'open_appeals'       => (int)($stats['open_appeals'] ?? 0),
+        'connected_nodes'    => (int)$stats['connected_nodes'],
+    ], true);
+}
+
+if (preg_match('#^/api/xarf/(.+)$#', $path, $xm)) {
+    $res = $store->lookupIp(rawurldecode($xm[1]), 25);
+    if (!$res['valid'] || empty($res['found'])) sendJson(404, ['ok' => false, 'error' => 'not_listed'], true);
+    $sum = $res['summary'] ?? [];
+    sendJson(200, [
+        'Version'       => '0.2',
+        'ReporterInfo'  => ['ReporterOrg' => $siteName, 'ReporterOrgDomain' => 'trapguardfirewall.com'],
+        'Report'        => [
+            'ReportClass' => 'Abuse',
+            'ReportType'  => 'Login-Attack',
+            'Date'        => (string)($sum['last_seen'] ?? gmdate('Y-m-d\TH:i:s\Z')),
+            'SourceIp'    => $res['ip'],
+            'RiskScore'   => (int)($sum['risk_score'] ?? 80),
+            'Categories'  => $sum['categories'] ?? [],
+            'Evidence'    => array_slice(array_map(fn($e) => (string)($e['rule'] ?? ''), $res['history'] ?? []), 0, 5),
+        ],
+    ], true);
+}
+
 if ($path === '/feeds/top-rules.json') {
     $top  = $store->topRules(20);
     $body = json_encode(['service' => $siteName, 'count' => count($top), 'rules' => $top], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
@@ -1293,6 +1341,19 @@ if ($path === '/directadmin' || $path === '/linux') {
            . '<p><a class="tp-btn tp-btn-primary" href="/install">Full Install Guide</a> <a class="tp-btn" href="/docs/api">API &amp; Feeds</a></p>'
            . '</div></div>';
     echo PortalViews::shell("$title — $siteName", 'install', $body, $siteName);
+    exit;
+}
+
+if (preg_match('#^/cve/(CVE-\d{4}-\d{4,7})$#i', $path, $cvem)) {
+    $cve = strtoupper($cvem[1]);
+    [$rtxt] = $store->getMasterRules();
+    $matched = array_values(array_filter(preg_split('/\r?\n/', $rtxt), fn($l) => stripos($l, $cve) !== false));
+    $body = '<div class="tp-container tp-main"><div class="tp-card">'
+          . '<h1>CVE Signature Reference: <code>' . htmlspecialchars($cve, ENT_QUOTES, 'UTF-8') . '</code></h1>'
+          . '<p><a href="https://nvd.nist.gov/vuln/detail/' . rawurlencode($cve) . '" target="_blank" rel="noopener">View on NIST NVD &rarr;</a></p>'
+          . ($matched ? '<pre>' . htmlspecialchars(implode("\n", $matched), ENT_QUOTES, 'UTF-8') . '</pre>' : '<p>Covered via TrapGuard generic exploit &amp; behavioral signatures. See <a href="/rules">Master Rules</a>.</p>')
+          . '</div></div>';
+    echo PortalViews::shell("$cve — $siteName", 'rules', $body, $siteName);
     exit;
 }
 

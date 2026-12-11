@@ -1,5 +1,17 @@
 # Changelog
 
+## v6.3.0 — 2026-12-11 ("Advanced Behavioral Correlation, SIEM Formats, Admin Auto-Protection & Packaging")
+
+### Behavioral Correlation & Zero-FP Signatures
+- **7 New Advanced Detectors (`Daemon.pm`):** Per-domain rolling traffic volume baseline anomaly tracking (EMA >5x surge), TLS JA3-vs-modern-browser UA mismatch (`ja3-ua-mismatch`), 30-min low-and-slow credential stuffing (`slow-login-brute`), distributed `/24` & `/64` coordinated login-brute (`subnet-login-brute`), PHP file-upload-to-webshell correlation (`upload-webshell-probe`), REST API 429 repeat-offender auto-escalation (`api-429-abuse`), WebDAV verb abuse (`webdav-verb-abuse`), and repeated 500/502/503 crash-inducing fuzzing (`crash-fuzz-burst`).
+- **2024–2026 Enterprise CVE Signatures (`config/rules.conf`):** Added PHP-FPM/CGI CVE-2024-4577, Ivanti `/dana-ws/`, Confluence setup, SharePoint ToolPane, PAN-OS GlobalProtect, Docker Registry `/v2/_catalog`, and Web3 JSON-RPC wallet-drainer signatures (**722 active rules, 0 audit errors, 0 warnings**).
+
+### Admin Safety, Firewall Exporters, SIEM & CLI
+- **Admin & Ecosystem Auto-Protection (`IP.pm`, `Firewall.pm`, `bin/trapguard-ctl`):** Auto-protects active cPanel/WHM root and DirectAdmin admin login IPs, UptimeRobot/BetterStack/Pingdom monitors, and server own IPs (`install.sh` + hard veto in `Firewall::ban_ip` + `doctor` zero-lockout self-test + CSF `DENY_IP_LIMIT` & cluster checks); read-only `/etc` container fallback.
+- **SIEM & Alerting:** Added IBM QRadar **LEEF 2.0** (`format_leef` / `log_format: leef`), **AWS Security Hub ASFF** (`format_asff`), **PagerDuty Events v2**, and **ntfy.sh / Gotify** webhook auto-formatting; `nftables_drop_counters`, `export_nginx_deny_file`, `export_traefik_deny_file`, `push_mikrotik_api`.
+- **New CLI Tools & I18n (`bin/trapguard-ctl`, `I18n.pm`):** Added `sync-cdn`, `sync-webhooks`, `config-drift`, `ab-test`, `gen-ai-policy`, `export-tester` (air-gapped HTML rule tester), and 7-locale `I18n.pm` (`en`, `es`, `de`, `fr`, `pt`, `ar` RTL, `ja`).
+- **Master, Portal & Packaging:** Residential-ISP 7-day faster decay TTL vs datacenter 90-day, cross-fleet campaign clustering (`/feeds/campaigns.json`), `/api/xarf/<IP>`, `/api/cf-check`, `/api/transparency`, `/cve/<CVE-ID>`, plus Terraform module, reusable GitHub Action, Homebrew formula, Arch `PKGBUILD`, Vagrant QA lab, nightly CI workflow, and **39 automated TAP test suites (1,570+ assertions passing)**.
+
 ## v6.2.0 — 2026-12-08 ("Multi-Protocol Parsers, AI Countermeasures, Master Hardening & Cloud Ecosystem")
 
 ### Log Ingestion, Ecosystem Protection & Behavioral/AI Countermeasures

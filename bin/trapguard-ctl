@@ -312,7 +312,7 @@ if ($cmd eq 'doctor') {
         }
     }
 
-    # 6. CSF LFD pignore check (prevents false process alerts on cPanel)
+    # 6. CSF LFD pignore, DENY_IP_LIMIT headroom & cluster propagation check
     if ($eff_drv eq 'csf' && -f '/etc/csf/csf.pignore') {
         my $pi = TrapGuard::Config::read_text_file('/etc/csf/csf.pignore');
         if ($pi =~ /trapguardd/) {
@@ -320,6 +320,35 @@ if ($cmd eq 'doctor') {
         }
         else {
             $say->('WARN', 'CSF/LFD pignore', 'trapguardd missing from /etc/csf/csf.pignore (LFD may email alerts)');
+        }
+    }
+    if ($eff_drv eq 'csf' && -f '/etc/csf/csf.conf' && -f '/etc/csf/csf.deny') {
+        my $cc = TrapGuard::Config::read_text_file('/etc/csf/csf.conf');
+        my $limit = ($cc =~ /^\s*DENY_IP_LIMIT\s*=\s*"?(\d+)"?/m) ? int($1) : 0;
+        if ($limit > 0) {
+            my $deny_cnt = scalar grep { /\S/ && !/^\s*#/ } split /\r?\n/, TrapGuard::Config::read_text_file('/etc/csf/csf.deny');
+            my $pct = int(($deny_cnt * 100) / $limit);
+            if ($pct >= 85) {
+                $say->('WARN', 'CSF DENY_IP_LIMIT', "csf.deny is ${pct}% full ($deny_cnt / $limit) — raise DENY_IP_LIMIT or use ban_mode=temporary");
+            }
+            else {
+                $say->('OK', 'CSF DENY_IP_LIMIT', "$deny_cnt / $limit (${pct}% used)");
+            }
+        }
+        if ($cc =~ /^\s*CLUSTER_SENDALLOW\s*=\s*"?1"?/m) {
+            $say->('OK', 'CSF Cluster', 'CSF cluster propagation enabled');
+        }
+    }
+    # 6a. Zero-lockout self-test verifying server's own IP(s) are protected
+    my $srv_own = TrapGuard::IP::local_server_ips();
+    if (@{$srv_own}) {
+        my $guard_self = TrapGuard::IP->new(allowlist_file => $paths->{allowlist_file}, allowlist_dir => $paths->{allowlist_dir});
+        my @unprot = grep { my ($p) = $guard_self->is_protected($_); !$p } @{$srv_own};
+        if (@unprot) {
+            $say->('WARN', 'Server Self-Lockout', 'Server IP(s) not in IP.pm protection: ' . join(', ', @unprot));
+        }
+        else {
+            $say->('OK', 'Server Self-Lockout', scalar(@{$srv_own}) . ' server own IP(s) verified protected');
         }
     }
 
@@ -2185,6 +2214,101 @@ if ($cmd eq 'exclude-domain') {
     }
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "Disabled & excluded domain $dom ($entry). $rmsg\n";
+    exit 0;
+}
+
+if ($cmd eq 'sync-cdn') {
+    my ($ok, $msg) = TrapGuard::IP::sync_cdn_ips(cache_file => File::Spec->catfile($paths->{data_dir}, 'cdn_ips.conf'));
+    print "$msg\n";
+    TrapGuard::UI::reload_daemon($paths) if $ok;
+    exit($ok ? 0 : 1);
+}
+
+if ($cmd eq 'sync-webhooks') {
+    my ($ok, $msg) = TrapGuard::IP::sync_webhook_ips(cache_file => File::Spec->catfile($paths->{data_dir}, 'webhook_ips.conf'));
+    print "$msg\n";
+    TrapGuard::UI::reload_daemon($paths) if $ok;
+    exit($ok ? 0 : 1);
+}
+
+if ($cmd eq 'config-drift') {
+    require Digest::SHA;
+    my ($record, $as_json) = (0, 0);
+    GetOptionsFromArray(\@ARGV, 'record' => \$record, 'json' => \$as_json);
+    my $snap_f = File::Spec->catfile($paths->{data_dir}, 'config_sha256.txt');
+    my $cur    = Digest::SHA::sha256_hex(TrapGuard::Config::read_text_file($paths->{config_file}));
+    if ($record || !-f $snap_f) {
+        TrapGuard::Config::write_file_atomic($snap_f, "$cur\n", 0600);
+        print($as_json ? TrapGuard::Config::json_codec(1)->encode({ drifted => JSON::PP::false, sha256 => $cur, action => 'recorded' }) : "Recorded config.json baseline SHA-256: $cur\n");
+        exit 0;
+    }
+    my $prev = TrapGuard::Config::read_text_file($snap_f);
+    $prev =~ s/\s+//g;
+    my $drifted = ($prev ne $cur) ? 1 : 0;
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode({ drifted => ($drifted ? JSON::PP::true : JSON::PP::false), expected => $prev, current => $cur });
+    }
+    else {
+        print($drifted ? "DRIFT DETECTED: config.json changed externally (expected=$prev current=$cur)\n" : "OK: config.json matches recorded baseline ($cur)\n");
+    }
+    exit($drifted ? 1 : 0);
+}
+
+if ($cmd eq 'ab-test') {
+    my $as_json = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my ($cand_rules, $log_file) = @ARGV;
+    die "Usage: trapguard-ctl ab-test <candidate_rules.conf> <access.log> [--json]\n" unless defined $cand_rules && defined $log_file && -f $cand_rules && -f $log_file;
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $ci  = TrapGuard::Config::to_bool($cfg->{case_insensitive});
+    my $eng_live = TrapGuard::RuleEngine->new(case_insensitive => $ci, rules_file => $paths->{rules_file}, exclusions_file => $paths->{exclusions_file});
+    my $eng_cand = TrapGuard::RuleEngine->new(case_insensitive => $ci, rules_file => $cand_rules, exclusions_file => $paths->{exclusions_file});
+    open my $lfh, '<', $log_file or die "Cannot open $log_file: $!\n";
+    my ($total, $live_hits, $cand_hits, @only_cand, @only_live) = (0, 0, 0);
+    while (my $ln = <$lfh>) {
+        my $e = TrapGuard::LogParser::parse_line($ln, $log_file) or next;
+        $total++;
+        my $ml = $eng_live->match($e->{target}, $e->{domain}, $e->{user_agent}, $e->{method}, $e->{status});
+        my $mc = $eng_cand->match($e->{target}, $e->{domain}, $e->{user_agent}, $e->{method}, $e->{status});
+        $live_hits++ if $ml;
+        $cand_hits++ if $mc;
+        push @only_cand, { path => $e->{target}, rule => $mc->{rule} } if $mc && !$ml && @only_cand < 20;
+        push @only_live, { path => $e->{target}, rule => $ml->{rule} } if $ml && !$mc && @only_live < 20;
+    }
+    close $lfh;
+    my $res = { lines => $total, live_matches => $live_hits, candidate_matches => $cand_hits, new_matches => \@only_cand, dropped_matches => \@only_live };
+    if ($as_json) { print TrapGuard::Config::json_codec(1)->encode($res); exit 0; }
+    printf "A/B Rule Comparison (%d lines): live=%d candidate=%d (new=%d dropped=%d)\n",
+        $total, $live_hits, $cand_hits, scalar(@only_cand), scalar(@only_live);
+    exit 0;
+}
+
+if ($cmd eq 'gen-ai-policy') {
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my %en  = map { lc($_) => 1 } @{$cfg->{enabled_categories} || []};
+    my $blk = $en{ai_scrapers} ? 1 : 0;
+    my @bots = qw(GPTBot ClaudeBot PerplexityBot Google-Extended Applebot-Extended Bytespider CCBot Meta-ExternalAgent);
+    print "# Generated by TrapGuard Firewall (ai_scrapers=" . ($blk ? 'ENABLED' : 'disabled') . ")\n";
+    for my $b (@bots) {
+        print "User-agent: $b\n" . ($blk ? "Disallow: /\n\n" : "Allow: /\n\n");
+    }
+    exit 0;
+}
+
+if ($cmd eq 'export-tester') {
+    my $out_f = shift @ARGV or die "Usage: trapguard-ctl export-tester <output.html>\n";
+    my $rtxt  = TrapGuard::Config::read_text_file($paths->{rules_file});
+    my @rules = grep { $_ ne '' && substr($_, 0, 1) ne '#' } map { s/\A\s+|\s+\z//gr } split /\r?\n/, $rtxt;
+    my $rjson = TrapGuard::Config::json_codec(0)->encode(\@rules);
+    my $html = <<"HTML";
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>TrapGuard Offline Rule Tester</title>
+<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:32px auto;padding:0 16px;background:#0f172a;color:#e2e8f0}input{width:100%;padding:10px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#fff;font-size:15px}#res{margin-top:16px;padding:14px;border-radius:8px;background:#1e293b}</style>
+</head><body><h1>TrapGuard Offline Rule Tester</h1><p>Loaded <strong id="cnt"></strong> rules (100% air-gapped).</p>
+<input id="u" placeholder="Enter URL path to test (e.g. /.env or /blog/post)" oninput="run()"><div id="res">Type a URL above...</div>
+<script>const R=$rjson;document.getElementById('cnt').textContent=R.length;function run(){const v=document.getElementById('u').value.trim().toLowerCase();const b=v.split('/').pop();const hit=R.find(r=>r.toLowerCase()===v||r.toLowerCase()===b||(r.endsWith('/')&&v.startsWith(r.toLowerCase())));document.getElementById('res').textContent=hit?('MATCHED RULE: '+hit):'CLEAN (no exact/basename/prefix match)';}</script></body></html>
+HTML
+    TrapGuard::Config::write_file_atomic($out_f, $html, 0644);
+    print "Exported air-gapped offline rule tester (" . scalar(@rules) . " rules) to $out_f.\n";
     exit 0;
 }
 

@@ -498,6 +498,9 @@ my @CDN_WEBHOOK_CIDRS = (
     '2a0a:a440::/29',      '2606:50c0::/32',
     # AWS Route53 Health Checkers & Azure Load Balancer / Front Door probes
     '15.177.0.0/18',       '168.63.129.16/32',
+    # Synthetic Uptime Monitors (UptimeRobot, BetterStack, Pingdom core probes)
+    '69.162.124.224/28',   '63.143.42.240/28',    '216.144.248.16/28',   '216.245.221.80/28',
+    '167.235.143.113/32',  '178.128.149.101/32',
 );
 
 # RFC 5737 / RFC 3849 Documentation ranges (used by tests & examples)
@@ -562,6 +565,135 @@ sub verify_crawler_fcrdns {
     }
     $_FCRDNS_CACHE{$ckey} = { ok => $ok, ts => $now };
     return $ok;
+}
+
+sub _load_admin_session_ips {
+    my (%opts) = @_;
+    my (%seen, @ips);
+    my $add = sub {
+        my $n = normalize_ip($_[0]);
+        push @ips, $n if defined $n && !$seen{$n}++;
+    };
+    # 1. Recent successful cPanel/WHM root/reseller logins
+    my $cp_log = defined $opts{cpanel_login_log}
+        ? $opts{cpanel_login_log}
+        : (defined $ENV{TRAPGUARD_CPANEL_LOGIN_LOG} ? $ENV{TRAPGUARD_CPANEL_LOGIN_LOG} : '/usr/local/cpanel/logs/login_log');
+    if (defined $cp_log && $cp_log ne '' && -f $cp_log && open(my $cfh, '<', $cp_log)) {
+        my @lines = <$cfh>;
+        close $cfh;
+        my $start = @lines > 200 ? (@lines - 200) : 0;
+        for my $ln (@lines[$start .. $#lines]) {
+            next if $ln =~ /FAILED|DENIED/i;
+            next unless $ln =~ /\b(?:root|whostmgrd)\b/i;
+            while ($ln =~ /\b((?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F]{0,4}:[0-9a-fA-F:]+:[0-9a-fA-F]{0,4})\b/g) {
+                my $cand = $1;
+                next if $cand =~ /\A\d{2}:\d{2}:\d{2}\z/;    # skip HH:MM:SS timestamps
+                $add->($cand);
+            }
+        }
+    }
+    # 2. Recent successful DirectAdmin admin logins
+    my $da_log = defined $opts{da_login_log}
+        ? $opts{da_login_log}
+        : (defined $ENV{TRAPGUARD_DA_LOGIN_LOG} ? $ENV{TRAPGUARD_DA_LOGIN_LOG} : '/var/log/directadmin/login.log');
+    if (defined $da_log && $da_log ne '' && -f $da_log && open(my $dfh, '<', $da_log)) {
+        my @lines = <$dfh>;
+        close $dfh;
+        my $start = @lines > 100 ? (@lines - 100) : 0;
+        for my $ln (@lines[$start .. $#lines]) {
+            next if $ln =~ /failed/i;
+            if ($ln =~ /'admin'\s+logged in from\s+((?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f:]+)/i
+                || $ln =~ /\b((?:\d{1,3}\.){3}\d{1,3})\b.*\badmin\b.*verified/i)
+            {
+                $add->($1);
+            }
+        }
+    }
+    return @ips;
+}
+
+sub sync_cdn_ips {
+    my (%opts) = @_;
+    require TrapGuard::Config;
+    require JSON::PP;
+    my $cache_file = $opts{cache_file}
+        || File::Spec->catfile(TrapGuard::Config::default_paths()->{data_dir}, 'cdn_ips.conf');
+    my $fetcher = $opts{fetcher};
+    if (!defined $fetcher) {
+        require HTTP::Tiny;
+        my $http = HTTP::Tiny->new(timeout => 15, verify_SSL => 1);
+        $fetcher = sub {
+            my $res = $http->get($_[0]);
+            return ($res->{success} ? 1 : 0, $res->{content} // '', $res->{reason} // 'HTTP error');
+        };
+    }
+    my (@cidrs, %seen);
+    # Fastly public IP list JSON
+    my ($fok, $fbody) = $fetcher->('https://api.fastly.com/public-ip-list');
+    if ($fok && $fbody) {
+        my $j = eval { JSON::PP->new->utf8->decode($fbody) };
+        if (ref($j) eq 'HASH') {
+            for my $c (@{$j->{addresses} || []}, @{$j->{ipv6_addresses} || []}) {
+                push @cidrs, $c if parse_cidr($c) && !$seen{lc($c)}++;
+            }
+        }
+    }
+    # AWS CloudFront public IP ranges JSON
+    my ($cok, $cbody) = $fetcher->('https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips');
+    if ($cok && $cbody) {
+        my $j = eval { JSON::PP->new->utf8->decode($cbody) };
+        if (ref($j) eq 'HASH') {
+            for my $c (@{$j->{CLOUDFRONT_GLOBAL_IP_LIST} || []}, @{$j->{CLOUDFRONT_REGIONAL_EDGE_IP_LIST} || []}) {
+                push @cidrs, $c if parse_cidr($c) && !$seen{lc($c)}++;
+            }
+        }
+    }
+    for my $c (@CDN_WEBHOOK_CIDRS) {
+        push @cidrs, $c unless $seen{lc($c)}++;
+    }
+    return (0, 'No CDN CIDRs fetched', 0) unless @cidrs;
+    TrapGuard::Config::write_file_atomic($cache_file, "# Synced CDN CIDRs (Fastly, CloudFront, baseline)\n" . join("\n", @cidrs) . "\n", 0644);
+    return (1, 'Synced ' . scalar(@cidrs) . " CDN CIDR ranges to $cache_file", scalar(@cidrs));
+}
+
+sub sync_webhook_ips {
+    my (%opts) = @_;
+    require TrapGuard::Config;
+    require JSON::PP;
+    my $cache_file = $opts{cache_file}
+        || File::Spec->catfile(TrapGuard::Config::default_paths()->{data_dir}, 'webhook_ips.conf');
+    my $fetcher = $opts{fetcher};
+    if (!defined $fetcher) {
+        require HTTP::Tiny;
+        my $http = HTTP::Tiny->new(timeout => 15, verify_SSL => 1);
+        $fetcher = sub {
+            my $res = $http->get($_[0], { headers => { 'User-Agent' => 'TrapGuard/6.3' } });
+            return ($res->{success} ? 1 : 0, $res->{content} // '', $res->{reason} // 'HTTP error');
+        };
+    }
+    my (@cidrs, %seen);
+    my ($gok, $gbody) = $fetcher->('https://api.github.com/meta');
+    if ($gok && $gbody) {
+        my $j = eval { JSON::PP->new->utf8->decode($gbody) };
+        if (ref($j) eq 'HASH' && ref($j->{hooks}) eq 'ARRAY') {
+            for my $c (@{$j->{hooks}}) {
+                push @cidrs, $c if parse_cidr($c) && !$seen{lc($c)}++;
+            }
+        }
+    }
+    my ($sok, $sbody) = $fetcher->('https://stripe.com/files/ips/ips_webhooks.json');
+    if ($sok && $sbody) {
+        my $j = eval { JSON::PP->new->utf8->decode($sbody) };
+        if (ref($j) eq 'HASH' && ref($j->{WEBHOOKS}) eq 'ARRAY') {
+            for my $ip (@{$j->{WEBHOOKS}}) {
+                my $c = index($ip, '/') >= 0 ? $ip : "$ip/32";
+                push @cidrs, $c if parse_cidr($c) && !$seen{lc($c)}++;
+            }
+        }
+    }
+    return (0, 'No webhook CIDRs fetched', 0) unless @cidrs;
+    TrapGuard::Config::write_file_atomic($cache_file, "# Synced Official Webhook CIDRs (GitHub, Stripe)\n" . join("\n", @cidrs) . "\n", 0644);
+    return (1, 'Synced ' . scalar(@cidrs) . " official webhook CIDR ranges to $cache_file", scalar(@cidrs));
 }
 
 sub _load_resolv_and_cluster_ips {
@@ -682,6 +814,7 @@ sub new {
         protect_cloudflare_ips  => defined $opts{protect_cloudflare_ips}  ? $opts{protect_cloudflare_ips}  : 1,
         protect_search_crawlers => defined $opts{protect_search_crawlers} ? $opts{protect_search_crawlers} : 1,
         protect_cdn_webhooks    => defined $opts{protect_cdn_webhooks}    ? $opts{protect_cdn_webhooks}    : 1,
+        protect_admin_sessions  => defined $opts{protect_admin_sessions}  ? $opts{protect_admin_sessions}  : 1,
         cloudflare_file        => $opts{cloudflare_file},
         crawler_file           => $opts{crawler_file},
         imunify_whitelist_dir  => defined $opts{imunify_whitelist_dir}
@@ -942,11 +1075,20 @@ sub reload {
         $counts{cloudflare} = scalar(@cf);
     }
 
-    # 7. Verified CDN, Webhook & Cloud Health-Check ranges (Fastly, Stripe, GitHub, GCP HC)
+    # 7. Verified CDN, Webhook, Uptime Monitor & Cloud Health-Check ranges
     if ($self->{protect_cdn_webhooks}) {
         my @cdn = grep { defined } map { parse_cidr($_) } @CDN_WEBHOOK_CIDRS;
         push @groups, { name => 'cdn_webhook', cidrs => \@cdn };
         $counts{cdn_webhook} = scalar(@cdn);
+    }
+
+    # 8. Ephemeral active cPanel/WHM & DirectAdmin admin session IPs
+    if ($self->{protect_admin_sessions}) {
+        my @adm = grep { defined } map { parse_cidr($_) } _load_admin_session_ips();
+        if (@adm) {
+            push @groups, { name => 'admin_session', cidrs => \@adm };
+        }
+        $counts{admin_sessions} = scalar(@adm);
     }
 
     $self->{_groups} = \@groups;

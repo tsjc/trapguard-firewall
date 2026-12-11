@@ -1,0 +1,21 @@
+name: "TrapGuard Rules Auditor"
+description: "Validates custom TrapGuard rules.conf pull requests for ReDoS, catch-alls, syntax errors, and zero false positives"
+inputs:
+  rules_file:
+    description: "Path to rules.conf file to audit"
+    required: false
+    default: "config/rules.conf"
+runs:
+  using: "composite"
+  steps:
+    - name: Audit TrapGuard ruleset
+      shell: bash
+      run: |
+        perl -Ilib -MTrapGuard::RuleEngine -MTrapGuard::Config -e '
+          my $txt = TrapGuard::Config::read_text_file($ARGV[0]);
+          my $r = TrapGuard::RuleEngine::audit_rules($txt, 1);
+          printf "Audited %d rules: %d error(s), %d warning(s)\n", $r->{rule_count}, scalar(@{$r->{errors}}), scalar(@{$r->{warnings}});
+          print "ERR: $_\n" for @{$r->{errors}};
+          print "WARN: $_\n" for @{$r->{warnings}};
+          exit($r->{valid} && !@{$r->{warnings}} ? 0 : 1);
+        ' "${{ inputs.rules_file }}"

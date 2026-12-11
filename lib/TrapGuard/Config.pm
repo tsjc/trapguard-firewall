@@ -9,7 +9,7 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '6.2.0';
+our $VERSION = '6.3.0';
 
 my $_JSON_FAST;
 my $_JSON_PRETTY;
@@ -28,6 +28,12 @@ sub default_paths {
     my $data_dir   = $ENV{TRAPGUARD_DATA_DIR}   || '/var/lib/trapguard';
     my $log_dir    = $ENV{TRAPGUARD_LOG_DIR}    || '/var/log/trapguard';
     my $pid_file   = $ENV{TRAPGUARD_PID_FILE}   || '/run/trapguard.pid';
+
+    # Read-only /etc container fallback: if default /etc/trapguard is read-only and missing config,
+    # fall back cleanly to /var/lib/trapguard when writable.
+    if (!$ENV{TRAPGUARD_CONFIG_DIR} && !-w '/etc' && !-f '/etc/trapguard/config.json' && -d $data_dir && -w $data_dir) {
+        $config_dir = $data_dir;
+    }
 
     return {
         config_dir        => $config_dir,
@@ -157,6 +163,21 @@ sub defaults {
         cache_bust_enabled           => JSON::PP::true,
         cache_bust_threshold         => 40,
         ai_recon_enabled             => JSON::PP::true,
+        ja3_mismatch_enabled         => JSON::PP::true,
+        slow_login_enabled           => JSON::PP::true,
+        slow_login_threshold         => 30,
+        subnet_login_brute_enabled   => JSON::PP::true,
+        upload_probe_enabled         => JSON::PP::true,
+        api_429_enabled              => JSON::PP::true,
+        api_429_threshold            => 20,
+        webdav_abuse_enabled         => JSON::PP::true,
+        crash_fuzz_enabled           => JSON::PP::true,
+        crash_fuzz_threshold         => 15,
+        auto_quarantine_rules        => JSON::PP::true,
+        protect_admin_sessions       => JSON::PP::true,
+        splunk_hec_url               => '',
+        splunk_hec_token             => '',
+        ui_locale                    => 'en',
         anomaly_autobrake_enabled    => JSON::PP::false,
         max_active_firewall_rules    => 0,
         ignore_paths                 => [],
@@ -358,8 +379,8 @@ sub validate_config {
     _check_int(\@errors, $cfg, 'max_rss_mib', 0, 16384) if defined $cfg->{max_rss_mib};
 
     my $log_format = defined $cfg->{log_format} ? lc($cfg->{log_format}) : 'text';
-    if ($log_format !~ /\A(?:text|json|cef)\z/) {
-        push @errors, "log_format must be 'text', 'json', or 'cef'";
+    if ($log_format !~ /\A(?:text|json|cef|leef)\z/) {
+        push @errors, "log_format must be 'text', 'json', 'cef', or 'leef'";
     }
 
     if (defined $cfg->{custom_log_regex} && $cfg->{custom_log_regex} ne '') {

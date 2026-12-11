@@ -1,0 +1,22 @@
+# Maintainer: Trent Challis <https://trapguardfirewall.com>
+pkgname=trapguard-firewall
+pkgver=6.3.0
+pkgrel=1
+pkgdesc="Zero-dependency passive web-log exploit firewall for NGINX, Apache, LiteSpeed & Linux"
+arch=('any')
+url="https://github.com/tsjc/trapguard-firewall"
+license=('MIT')
+depends=('perl' 'bash')
+optdepends=('nftables: native O(1) kernel hash-set blocking' 'ipset: legacy iptables hash-set blocking')
+source=("https://trapguardfirewall.com/downloads/trapguard-latest.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "$srcdir/trapguard"
+  install -dm755 "$pkgdir/usr/local/trapguard" "$pkgdir/usr/local/bin" "$pkgdir/etc/trapguard"
+  cp -a bin lib "$pkgdir/usr/local/trapguard/"
+  cp -a config/* "$pkgdir/etc/trapguard/"
+  ln -sf /usr/local/trapguard/bin/trapguard-ctl "$pkgdir/usr/local/bin/trapguard-ctl"
+  install -Dm644 systemd/trapguard.service "$pkgdir/usr/lib/systemd/system/trapguard.service"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

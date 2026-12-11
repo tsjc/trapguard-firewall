@@ -106,6 +106,40 @@ sub new {
 
 my $MAX_LOG_BYTES = 20 * 1024 * 1024;    # Built-in 20 MiB safety cap on trapguard.log
 
+sub format_leef {
+    my (%ev) = @_;
+    my $sig = $ev{rule} // $ev{event} // 'trapguard';
+    $sig =~ s/[\t|\r\n]/ /g;
+    my @kv;
+    push @kv, "src=$ev{ip}"            if defined $ev{ip}     && $ev{ip} ne '';
+    push @kv, "url=$ev{path}"          if defined $ev{path}   && $ev{path} ne '';
+    push @kv, "method=$ev{method}"     if defined $ev{method} && $ev{method} ne '';
+    push @kv, "action=$ev{action}"     if defined $ev{action} && $ev{action} ne '';
+    push @kv, "mitre=$ev{mitre}"       if defined $ev{mitre}  && $ev{mitre} ne '';
+    push @kv, "score=$ev{score}"       if defined $ev{score};
+    return sprintf("LEEF:2.0|TrapGuard|Firewall|%s|%s|\t%s", $TrapGuard::Config::VERSION, $sig, join("\t", @kv));
+}
+
+sub format_asff {
+    my (%ev) = @_;
+    my $now_iso = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($ev{ts} || CORE::time()));
+    my $score   = defined $ev{score} ? int($ev{score}) : 80;
+    my $sev_lbl = $score >= 90 ? 'CRITICAL' : ($score >= 70 ? 'HIGH' : 'MEDIUM');
+    return {
+        SchemaVersion => '2018-10-08',
+        Id            => 'trapguard-' . ($ev{ip} // '0.0.0.0') . '-' . int($ev{ts} || CORE::time()),
+        ProductArn    => 'arn:aws:securityhub:::product/trapguard/firewall',
+        GeneratorId   => 'trapguard-firewall-' . $TrapGuard::Config::VERSION,
+        CreatedAt     => $now_iso,
+        UpdatedAt     => $now_iso,
+        Title         => 'TrapGuard Blocked Attacker ' . ($ev{ip} // '') . ' (' . ($ev{rule} // 'probe') . ')',
+        Description   => ($ev{message} // 'Blocked malicious web probe'),
+        Severity      => { Label => $sev_lbl, Normalized => $score },
+        Types         => ['Unauthorized Access Attempts/Web Exploit'],
+        Network       => { SourceIpV4 => ($ev{ip} // '') },
+    };
+}
+
 sub format_cef {
     my (%ev) = @_;
     my $sev  = defined $ev{severity_num} ? int($ev{severity_num}) : 7;
@@ -197,6 +231,13 @@ sub log_msg {
         $line = format_cef(
             event   => lc($level),
             title   => "TrapGuard " . uc($level),
+            message => $msg,
+            (ref($extra) eq 'HASH' ? %{$extra} : ()),
+        ) . "\n";
+    }
+    elsif ($fmt eq 'leef') {
+        $line = format_leef(
+            event   => lc($level),
             message => $msg,
             (ref($extra) eq 'HASH' ? %{$extra} : ()),
         ) . "\n";
@@ -487,6 +528,40 @@ sub process_line {
 
     my ($norm_path_pre, $basename_pre) = TrapGuard::RuleEngine::normalize_url_path($entry->{target});
 
+    # Track per-domain rolling 1-min traffic baseline (detects >5x surge above EMA, min 500 req/min)
+    if (defined $entry->{domain} && $entry->{domain} ne '' && $entry->{domain} ne 'unknown' && $entry->{domain} ne 'server-default') {
+        my $dom_b = $self->{_dom_vol}{$entry->{domain}} ||= { win_start => $now, cur => 0, ema => 0, last_alert => 0 };
+        if (($now - $dom_b->{win_start}) >= 60) {
+            my $prev = $dom_b->{cur};
+            if ($dom_b->{ema} > 0 && $prev >= 500 && $prev > ($dom_b->{ema} * 5) && ($now - $dom_b->{last_alert}) >= 300) {
+                $dom_b->{last_alert} = $now;
+                $self->log_msg('warn', sprintf('DOMAIN TRAFFIC ANOMALY: %s spiked to %d req/min (baseline EMA %.0f req/min)', $entry->{domain}, $prev, $dom_b->{ema}));
+            }
+            $dom_b->{ema}       = $dom_b->{ema} > 0 ? ($dom_b->{ema} * 0.8 + $prev * 0.2) : $prev;
+            $dom_b->{win_start} = $now;
+            $dom_b->{cur}       = 0;
+        }
+        $dom_b->{cur}++;
+    }
+
+    # 0c. TLS JA3 vs Modern Browser UA Mismatch Detector (known Python/Go/curl JA3 spoofing Chrome/Safari/Firefox)
+    my %NON_BROWSER_JA3 = (
+        'b32309a26951912be7dba376398abc3b' => 'python-requests',
+        '3b5074b1b5d032e5620f69f9f700ff0e' => 'go-http',
+        '456523fc94726331a4d5a2e1d40b2cd7' => 'curl',
+    );
+    if (TrapGuard::Config::to_bool($self->{config}{ja3_mismatch_enabled})
+        && defined $entry->{ja3} && exists $NON_BROWSER_JA3{$entry->{ja3}}
+        && ($entry->{user_agent} // '') =~ /\b(?:Chrome|Firefox|Safari)\/\d+/i)
+    {
+        $self->{matched_lines}++;
+        return $self->_dispatch_block(
+            $entry,
+            { rule => 'ja3-ua-mismatch:' . $NON_BROWSER_JA3{$entry->{ja3}}, type => 'fake_crawler', path => $norm_path_pre },
+            bypass_threshold => 1, raw_line => $line, source_path => $source_path,
+        );
+    }
+
     # 0. HTTP Method Anomaly Detection (unsolicited TRACE / TRACK / CONNECT proxy abuse)
     if (TrapGuard::Config::to_bool($self->{config}{method_anomaly_enabled})
         && ($entry->{method} // '') =~ /\A(?:TRACE|TRACK|CONNECT)\z/)
@@ -619,6 +694,94 @@ sub process_line {
                     type => 'login_brute',
                     path => $norm_path_pre,
                 };
+            }
+            # Low-and-slow 30-minute credential-stuffing tracker
+            if (!$match && TrapGuard::Config::to_bool($self->{config}{slow_login_enabled})) {
+                my $sarr = $self->{_slow_login}{$entry->{ip}} ||= [];
+                @{$sarr} = grep { ($now - $_) <= 1800 } @{$sarr};
+                push @{$sarr}, $now;
+                my $slim = int($self->{config}{slow_login_threshold} || 30);
+                if (scalar(@{$sarr}) >= $slim) {
+                    my $cnt = scalar(@{$sarr});
+                    delete $self->{_slow_login}{$entry->{ip}};
+                    $is_burst = 1;
+                    $match = { rule => "slow-login-brute:${cnt}-posts/30m", type => 'login_brute', path => $norm_path_pre };
+                }
+            }
+            # Distributed /24 & IPv6 /48 coordinated login-brute correlation
+            if (!$match && TrapGuard::Config::to_bool($self->{config}{subnet_login_brute_enabled})) {
+                my $snet = ($entry->{ip} =~ /\A(\d+\.\d+\.\d+)\.\d+\z/) ? "$1.0/24" : TrapGuard::IP::ipv6_prefix64($entry->{ip});
+                if (defined $snet) {
+                    my $sl = $self->{_subnet_login}{$snet} ||= { ips => {}, last_ts => $now };
+                    $sl->{last_ts} = $now;
+                    $sl->{ips}{$entry->{ip}} = $now;
+                    for my $k (keys %{$sl->{ips}}) { delete $sl->{ips}{$k} if ($now - $sl->{ips}{$k}) > 300; }
+                    if (scalar(keys %{$sl->{ips}}) >= 5) {
+                        my $cnt = scalar(keys %{$sl->{ips}});
+                        $is_burst = 1;
+                        $match = { rule => "subnet-login-brute:${cnt}-ips/5m", type => 'login_brute', path => $norm_path_pre };
+                    }
+                }
+            }
+        }
+
+        # 2o. PHP File-Upload Probe Correlation (POST upload endpoint -> GET /uploads/*.php within 30s)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{upload_probe_enabled})) {
+            if (($entry->{method} // '') eq 'POST' && $norm_path_pre =~ m{/(?:upload|async-upload\.php|filemanager|media-new\.php)\b}i) {
+                $self->{_recent_upload}{$entry->{ip}} = $now;
+            }
+            elsif (($entry->{method} // '') eq 'GET' && $norm_path_pre =~ m{/uploads/[^/]+\.php\z}i
+                   && ($now - ($self->{_recent_upload}{$entry->{ip}} || 0)) <= 30)
+            {
+                delete $self->{_recent_upload}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => 'upload-webshell-probe', type => 'upload_probe', path => $norm_path_pre };
+            }
+        }
+
+        # 2p. REST API 429 Repeat-Offender Auto-Escalation
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{api_429_enabled}) && ($entry->{status} || 0) == 429) {
+            my $arr = $self->{_api_429}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            my $lim = int($self->{config}{api_429_threshold} || 20);
+            if (scalar(@{$arr}) >= $lim) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_api_429}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "api-429-abuse:${cnt}/60s", type => 'api_429', path => $norm_path_pre };
+            }
+        }
+
+        # 2q. WebDAV Verb Abuse Detector (PROPFIND/MKCOL/MOVE/COPY/LOCK/SEARCH)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{webdav_abuse_enabled})
+            && ($entry->{method} // '') =~ /\A(?:PROPFIND|PROPPATCH|MKCOL|MOVE|COPY|LOCK|UNLOCK|SEARCH)\z/)
+        {
+            my $arr = $self->{_webdav_verb}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 5) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_webdav_verb}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "webdav-verb-abuse:${cnt}/60s", type => 'webdav_abuse', path => $norm_path_pre };
+            }
+        }
+
+        # 2r. Repeated 500/502/503 Crash-Inducing Fuzzing Correlation
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{crash_fuzz_enabled})
+            && (($entry->{status} || 0) == 500 || ($entry->{status} || 0) == 502 || ($entry->{status} || 0) == 503))
+        {
+            my $cf = $self->{_crash_fuzz}{$entry->{ip}} ||= { paths => {}, last_ts => $now };
+            $cf->{last_ts} = $now;
+            $cf->{paths}{$norm_path_pre} = $now;
+            for my $p (keys %{$cf->{paths}}) { delete $cf->{paths}{$p} if ($now - $cf->{paths}{$p}) > 60; }
+            my $lim = int($self->{config}{crash_fuzz_threshold} || 15);
+            if (scalar(keys %{$cf->{paths}}) >= $lim) {
+                my $cnt = scalar(keys %{$cf->{paths}});
+                delete $self->{_crash_fuzz}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "crash-fuzz-burst:${cnt}-paths/60s", type => 'crash_fuzz', path => $norm_path_pre };
             }
         }
 
@@ -1753,6 +1916,21 @@ sub _send_webhook_async {
             summary    => $title,
             sections   => [{ activityTitle => $title, text => $text }],
         };
+    }
+    elsif ($url =~ m{events\.pagerduty\.com}i) {
+        $body_obj = {
+            routing_key  => ($self->{config}{pagerduty_routing_key} || ''),
+            event_action => 'trigger',
+            payload      => {
+                summary  => $title,
+                severity => ($event_type eq 'circuit_breaker' ? 'critical' : 'error'),
+                source   => 'trapguard-firewall',
+                custom_details => $data,
+            },
+        };
+    }
+    elsif ($url =~ m{ntfy\.sh/|/message\?token=}i) {
+        $body_obj = { title => $title, message => $text, priority => 4 };
     }
     elsif ($url =~ m{api\.telegram\.org/bot}i) {
         $body_obj = { text => $text };

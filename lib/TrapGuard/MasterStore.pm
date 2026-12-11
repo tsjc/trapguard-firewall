@@ -114,10 +114,46 @@ sub compute_decayed_risk_score {
     my $last = int($rec->{last_ts} || 0);
     return $base if $last <= 0 || $last >= $now;
     my $age_days = ($now - $last) / 86400;
+    # Residential ISP / mobile / CGNAT IPs decay faster (7-day half-life) than datacenter scanners (90-day)
+    my $ctype = lc($rec->{connection_type} // '');
+    if ($ctype eq 'isp' || $ctype eq 'mobile' || $ctype eq 'residential') {
+        return $base if $age_days < 7;
+        my $pen = ($age_days >= 30) ? 50 : ($age_days >= 14 ? 30 : 15);
+        my $out = $base - $pen;
+        return $out < 10 ? 10 : $out;
+    }
     return $base if $age_days < 30;
     my $penalty = ($age_days >= 90) ? 40 : ($age_days >= 60 ? 25 : 10);
     my $out = $base - $penalty;
     return $out < 10 ? 10 : $out;
+}
+
+sub detect_fleet_campaigns {
+    my ($self, $min_servers, $window_sec) = @_;
+    $min_servers ||= 3;
+    $window_sec  ||= 300;
+    my $rows = $self->query_blacklist(status => 'blocked', limit => 5000);
+    my %by_rule;
+    for my $r (@{$rows}) {
+        my $sc = scalar(@{$r->{servers} || []});
+        next if $sc < $min_servers;
+        my $rule = $r->{last_reason} // 'probe';
+        push @{$by_rule{$rule}}, {
+            ip           => $r->{ip},
+            server_count => $sc,
+            risk_score   => int($r->{risk_score} || 0),
+            last_seen    => ($r->{last_seen} // ''),
+        };
+    }
+    my @campaigns;
+    for my $rule (sort { scalar(@{$by_rule{$b}}) <=> scalar(@{$by_rule{$a}}) } keys %by_rule) {
+        push @campaigns, {
+            rule          => $rule,
+            ip_count      => scalar(@{$by_rule{$rule}}),
+            sample_ips    => [ @{$by_rule{$rule}}[0 .. ($#{$by_rule{$rule}} > 9 ? 9 : $#{$by_rule{$rule}})] ],
+        };
+    }
+    return \@campaigns;
 }
 
 sub new {

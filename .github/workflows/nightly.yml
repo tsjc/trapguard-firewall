@@ -1,0 +1,28 @@
+name: Nightly Regression & Live Feed Verification
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+jobs:
+  nightly-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run full test & zero-FP audit suite
+        run: make test
+
+      - name: Verify live Googlebot & Cloudflare official IP feeds parse cleanly
+        run: |
+          perl -Ilib -MTrapGuard::IP -MFile::Temp=tempdir -e '
+            my $t = tempdir(CLEANUP => 1);
+            my ($ok1, $m1, $n1) = TrapGuard::IP::sync_cloudflare_ips(cache_file => "$t/cf.conf");
+            die "Cloudflare sync failed: $m1\n" unless $ok1 && $n1 >= 15;
+            print "OK: $m1\n";
+            my ($ok2, $m2, $n2) = TrapGuard::IP::sync_crawler_ips(cache_file => "$t/cr.conf");
+            die "Crawler sync failed: $m2\n" unless $ok2 && $n2 >= 40;
+            print "OK: $m2\n";
+          '
