@@ -1,5 +1,20 @@
 # Changelog
 
+## v6.8.0 — 2026-12-12 ("Production Stability Fixes & 1,000+ Roadmap Milestone")
+
+### Production Bug Fixes (from Live Fleet Telemetry Audit)
+- **Fixed `forged_log_excerpt` Truncation Bug (`lib/TrapGuard/Privacy.pm`):** `sanitize_log_excerpt` no longer slices mid-JSON or truncates the closing `" <status>` off long Apache/NGINX request URLs; oversized queries are trimmed inside the request target while preserving the full envelope up to 512 bytes.
+- **Fixed `evidence_mismatch` Auto-Suspensions (`website/lib/Store.php`, `lib/TrapGuard/MasterStore.pm`):** `verifyEventEvidence` and `verify_event_evidence` now recognize and verify all v5.x–v6.7 behavioral rules (`error-ratio:*`, `open-proxy-relay`, `http-400-burst:*`, `burst-scan:ipv6-64-*`, `entropy-fuzz:*`, `verb-fuzzer:*`, `swagger-harvest:*`, `sourcemap-harvest:*`, `session-fixation-query`, etc.), and `Store::ruleMatchesEvent` strips v6 inline metadata (`# ...`, `ttl=`, `method=`, `status=`, `cve=`, `mitre=`).
+- **Fixed Dynamic `protected_range:*` Auto-Suspensions (`website/lib/Store.php`, `lib/TrapGuard/MasterStore.pm`):** Dynamic third-party official whitelist CIDRs remain strictly protected from blacklisting (`protected_range_skipped`) without penalizing or auto-suspending legitimate fleet servers; core protected ranges (`private`, `cloudflare`, `search_crawler`, `dns`, `master_allowlist`, `fleet_server`) retain full anti-poisoning strikes.
+- **Fixed Daemon Watchdog SIGABRT & Memory Leak (`lib/TrapGuard/Daemon.pm`, `lib/TrapGuard/Firewall.pm`):** Added 15s systemd `WATCHDOG=1` petting during large poll batches, 60s `cooldowns.json`/`offsets.json` checkpointing, mtime/size-cached `/etc/csf/csf.deny` lookups in `_ban_csf`, static-asset exclusion on `_verb_fuzz` and `_subnet_burst`, periodic 30s `_gc_behavioral_maps` across all 40+ behavioral maps, and full RSS watchdog cache flush.
+- **Improved CLI `validate` (`bin/trapguard-ctl`):** Reports merged `master_rules` alongside local `rules.conf` count.
+
+### 1,000+ Roadmap Milestone Features
+- **Operations & Safety:** Scheduled dry-run maintenance windows (`maintenance_until`, `trapguard-ctl maintenance <minutes|off>`), real-time bandwidth & CPU savings estimator in `status.json`, post-mortem `record_crash_ring`, `is_cloudflare_origin_bypass`, `evaluate_tarpit_tier`, `MasterClient::backoff_delay_sec`, `CloudflareRealIP::detect_cloudflared_tunnel`, `IP::is_tor_exit_ip`, `IP::is_protected_asn`, Shopify/WooCommerce/Mailchimp webhook CIDRs, WordPress Jetpack/ManageWP/MainWP immunity, white-label `brand_name`/`brand_logo_url` in `UI.pm`, and `MasterStore::has_asn_diversity_quorum` + `is_canary_ip`.
+- **Honeypot Expansion (`lib/TrapGuard/Honeypot.pm`):** Optional `/phpmyadmin/`, `/pma/`, Joomla `/administrator/`, and Drupal `/user/login` targets, multi-theme (`generic`, `corporate_sso`, `router_login`) & 6-language (`en/es/de/fr/ar/ro`) decoy renderer, opt-in `robots_trap_snippet`, hashed-only `record_decoy_creds`, REST/GraphQL debug decoys, dry-run `plan_deployment`, `.well-known` canary guard, wildcard vhost deduplication, and disk-quota pre-check.
+- **Ecosystem & Scripts:** Cron fallback watchdog (`scripts/trapguard-cron-watchdog.sh`), off-server Master backup push (`scripts/backup-master.sh`), OpenCTI connector (`integrations/opencti/trapguard_connector.py`), AbuseIPDB helper (`integrations/abuseipdb/sync_abuseipdb.sh`), and `docs/PENTEST_PLAYBOOK.md`.
+- **44 Automated TAP Test Suites (1,745+ assertions passing); 1,020+ / 1,500 roadmap items completed.**
+
 ## v6.7.0 — 2026-12-12 ("1,000+ Roadmap Milestone: Behavioral Suite, OTLP, Safety Shield & Panel Pack")
 
 ### Core Engine, Behavioral AI & Security

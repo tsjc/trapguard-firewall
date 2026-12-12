@@ -501,6 +501,8 @@ my @CDN_WEBHOOK_CIDRS = (
     # Synthetic Uptime Monitors (UptimeRobot, BetterStack, Pingdom core probes)
     '69.162.124.224/28',   '63.143.42.240/28',    '216.144.248.16/28',   '216.245.221.80/28',
     '167.235.143.113/32',  '178.128.149.101/32',
+    # Shopify, WooCommerce/Automattic & Mailchimp official webhook CIDRs (#519)
+    '23.227.38.0/24',      '192.0.64.0/18',       '198.2.128.0/18',      '205.201.128.0/20',
 );
 
 # RFC 5737 / RFC 3849 Documentation ranges (used by tests & examples)
@@ -1436,6 +1438,40 @@ sub validate_allowlist_text {
     }
 
     return (@errors == 0 ? 1 : 0, \@errors, $valid_count);
+}
+
+# Tor exit-node enrichment tag helper (informational tag only; never auto-blocks Tor users, #530)
+sub is_tor_exit_ip {
+    my ($ip, $exit_file) = @_;
+    my $norm = normalize_ip($ip);
+    return 0 unless defined $norm;
+    return 0 unless defined $exit_file && $exit_file ne '' && -f $exit_file;
+    if (open my $fh, '<', $exit_file) {
+        while (my $ln = <$fh>) {
+            $ln =~ s/#.*\z//;
+            $ln =~ s/\A\s+|\s+\z//g;
+            next if $ln eq '';
+            my $n = normalize_ip($ln);
+            if (defined $n && $n eq $norm) { close $fh; return 1; }
+        }
+        close $fh;
+    }
+    return 0;
+}
+
+# Per-country / home-office ASN allowlist safeguard (#536)
+sub is_protected_asn {
+    my ($asn, $protected_list) = @_;
+    return 0 unless defined $asn && ref($protected_list) eq 'ARRAY' && @{$protected_list};
+    my $norm = uc($asn);
+    $norm =~ s/\A(?:AS)?(\d+)\z/AS$1/;
+    for my $p (@{$protected_list}) {
+        next unless defined $p && $p ne '';
+        my $pn = uc($p);
+        $pn =~ s/\A(?:AS)?(\d+)\z/AS$1/;
+        return 1 if $pn eq $norm;
+    }
+    return 0;
 }
 
 1;

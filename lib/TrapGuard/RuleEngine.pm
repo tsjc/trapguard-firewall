@@ -1053,6 +1053,23 @@ sub explain {
         };
     }
 
+    # Built-in WordPress Jetpack / ManageWP / MainWP / VaultPress management immunity (#533)
+    if ($eval_ua ne '' && $eval_ua =~ /\b(?:Jetpack by WordPress\.com|ManageWP|MainWP|VaultPress)\b/i
+        && $cmp_path =~ m{\A(?:/xmlrpc\.php|/wp-json/|/wp-cron\.php)\b})
+    {
+        return {
+            matched         => 0,
+            excluded        => 1,
+            excluded_by     => 'builtin:wp-management-immunity',
+            matched_rule    => undef,
+            rule_type       => undef,
+            category        => undef,
+            normalized_path => $norm_path,
+            basename        => $basename,
+            query           => $query_str,
+        };
+    }
+
     if (@{$self->{_exclusions}}) {
         my $excluded_by = $self->_check_exclusions($eval_path, $cmp_path, $basename, $cmp_base, $domain, $eval_ua, $eval_query);
         if (defined $excluded_by) {

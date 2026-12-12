@@ -741,4 +741,20 @@ sub _run_cmd {
     return ($? >> 8, $out);
 }
 
+# Detect Cloudflare Tunnel (cloudflared) local loopback proxy configuration (#534)
+sub detect_cloudflared_tunnel {
+    my (%opts) = @_;
+    my @paths = ref($opts{config_paths}) eq 'ARRAY'
+        ? @{$opts{config_paths}}
+        : ('/etc/cloudflared/config.yml', '/etc/cloudflared/config.yaml', '/root/.cloudflared/config.yml');
+    for my $p (@paths) {
+        next unless -f $p;
+        my $txt = TrapGuard::Config::read_text_file($p);
+        if ($txt =~ /\b(?:tunnel|ingress)\s*:/i) {
+            return { detected => 1, config_path => $p, note => "Cloudflare Tunnel (cloudflared) detected at $p — trust CF-Connecting-IP from 127.0.0.1/::1" };
+        }
+    }
+    return { detected => 0, config_path => '', note => 'No local cloudflared tunnel configuration detected' };
+}
+
 1;

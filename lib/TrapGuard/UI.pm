@@ -1230,8 +1230,13 @@ sub render_body {
 
     my $logs_pill = '<span class="tg-pill tg-pill-slate">' . int($watched) . ' Watched Log' . ($watched == 1 ? '' : 's') . '</span>';
 
-    my $title_text = ($mode eq 'standalone')  ? 'TrapGuard Security Panel'
-                   : ($mode eq 'directadmin') ? 'TrapGuard Firewall Blocker'
+    my $custom_brand = (ref($cfg) eq 'HASH' && defined $cfg->{brand_name} && $cfg->{brand_name} ne '' && $cfg->{brand_name} ne 'TrapGuard Firewall')
+        ? $cfg->{brand_name} : '';
+    my $custom_logo  = (ref($cfg) eq 'HASH' && defined $cfg->{brand_logo_url} && $cfg->{brand_logo_url} =~ m{\Ahttps?://\S+\z}i)
+        ? $cfg->{brand_logo_url} : '';
+    my $title_text = $custom_brand ne ''        ? $custom_brand
+                   : ($mode eq 'standalone')    ? 'TrapGuard Security Panel'
+                   : ($mode eq 'directadmin')   ? 'TrapGuard Firewall Blocker'
                    : 'TrapGuard CSF Blocker';
     my $sub_text   = ($mode eq 'standalone')
         ? 'Real-time multi-server probe watcher, decoy login honeypot &amp; instant firewall blocker.'
@@ -1249,7 +1254,10 @@ sub render_body {
     $html .= '<div class="tg-hero">';
     $html .= '<div class="tg-hero-main">';
     $html .= '<div class="tg-brand">';
-    $html .= '<div class="tg-logo">' . _shield_svg(36) . '</div>';
+    my $logo_html = $custom_logo ne ''
+        ? '<img src="' . html_escape($custom_logo) . '" alt="' . html_escape($title_text) . '" style="width:36px;height:36px;object-fit:contain;border-radius:6px">'
+        : _shield_svg(36);
+    $html .= '<div class="tg-logo">' . $logo_html . '</div>';
     $html .= '<div>';
     $html .= '<div class="tg-title-row"><h1 class="tg-title">' . $title_text . '</h1>'
            . '<span class="tg-edition">' . $edition_lbl . '</span></div>';

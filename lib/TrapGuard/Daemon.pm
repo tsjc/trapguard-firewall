@@ -190,6 +190,72 @@ sub apply_confidence_damping {
     return $s < 10 ? 10 : $s;
 }
 
+# Scheduled maintenance window check (#399): temporarily runs in dry-run until maintenance_until expires
+sub is_maintenance_active {
+    my ($cfg, $now) = @_;
+    return 0 unless ref($cfg) eq 'HASH';
+    $now ||= CORE::time();
+    my $until = int($cfg->{maintenance_until} || 0);
+    return ($until > $now) ? 1 : 0;
+}
+
+# Fake-Cloudflare origin-bypass detector (#526): flags direct non-Cloudflare hits to CF-proxied domains
+sub is_cloudflare_origin_bypass {
+    my ($ip, $cf_domains, $domain) = @_;
+    return 0 unless defined $ip && defined $domain && ref($cf_domains) eq 'ARRAY' && @{$cf_domains};
+    my $dl = lc($domain);
+    my $is_cf_dom = grep { lc($_) eq $dl } @{$cf_domains};
+    return 0 unless $is_cf_dom;
+    return (!TrapGuard::IP::is_cloudflare_ip($ip) && !TrapGuard::IP::is_bogon_ip($ip)) ? 1 : 0;
+}
+
+# Tarpit / rate-limit action tier before hard firewall drop (#150)
+sub evaluate_tarpit_tier {
+    my ($hits, $tarpit_threshold, $ban_threshold) = @_;
+    my $h = int($hits || 0);
+    my $t = int($tarpit_threshold || 0);
+    my $b = int($ban_threshold || 1);
+    return 'ban'    if $h >= $b;
+    return 'tarpit' if $t > 0 && $h >= $t;
+    return 'allow';
+}
+
+# Real-time bandwidth & CPU savings estimator (#392)
+sub estimate_resource_savings {
+    my ($blocked_count) = @_;
+    my $b = int($blocked_count || 0);
+    $b = 0 if $b < 0;
+    # Conservative averages per prevented automated scanner session: 180 reqs, 1.4 MB, 0.9s PHP/worker CPU
+    my $reqs = $b * 180;
+    my $mb   = sprintf('%.1f', $b * 1.4) + 0;
+    my $cpu  = sprintf('%.1f', $b * 0.9) + 0;
+    return {
+        estimated_requests_dropped   => $reqs,
+        estimated_bandwidth_saved_mb => $mb,
+        estimated_cpu_sec_saved      => $cpu,
+    };
+}
+
+# Unit-level post-mortem crash/error ring buffer (keeps last 20 entries, #343)
+sub record_crash_ring {
+    my ($file, $error_msg, $now) = @_;
+    return 0 unless defined $file && $file ne '';
+    $now ||= CORE::time();
+    my $ring = [];
+    if (-f $file) {
+        my $dec = TrapGuard::Config::decode_json_safe(TrapGuard::Config::read_text_file($file), []);
+        $ring = $dec if ref($dec) eq 'ARRAY';
+    }
+    push @{$ring}, {
+        ts       => $now,
+        iso_time => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($now)),
+        error    => substr($error_msg // 'unknown', 0, 400),
+    };
+    splice(@{$ring}, 0, scalar(@{$ring}) - 20) if @{$ring} > 20;
+    TrapGuard::Config::write_file_atomic($file, TrapGuard::Config::json_codec(1)->encode($ring), 0640);
+    return scalar(@{$ring});
+}
+
 sub format_udm {
     my (%ev) = @_;
     my $now_iso = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($ev{ts} || CORE::time()));
@@ -1040,7 +1106,8 @@ sub process_line {
                     };
                 }
             }
-            if (!$match && TrapGuard::Config::to_bool($self->{config}{subnet_burst_enabled})
+            my $is_static_asset_404 = ($norm_path =~ /\.(?:css|js|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm|pdf)\z/i) ? 1 : 0;
+            if (!$match && !$is_static_asset_404 && TrapGuard::Config::to_bool($self->{config}{subnet_burst_enabled})
                    && $entry->{ip} =~ /\A(\d+\.\d+\.\d+)\.\d+\z/)
             {
                 my $sub_key = "$1.0/24";
@@ -1064,7 +1131,7 @@ sub process_line {
             }
 
             # IPv6 /64 prefix-level coordinated burst detector (stops IPv6 rotation floods)
-            if (!$match && TrapGuard::Config::to_bool($self->{config}{ipv6_subnet_burst_enabled})
+            if (!$match && !$is_static_asset_404 && TrapGuard::Config::to_bool($self->{config}{ipv6_subnet_burst_enabled})
                 && index($entry->{ip}, ':') >= 0)
             {
                 my $p64 = TrapGuard::IP::ipv6_prefix64($entry->{ip});
@@ -1381,8 +1448,14 @@ sub process_line {
                 $match = { rule => "path-confusion-burst:${cnt}/60s", type => 'path_confusion', path => $norm_path_pre, verdict_detail => "$cnt path-evasion probes in 60s" };
             }
         }
-        if (!$match && ($entry->{method} // '') =~ /\A(?:GET|POST|OPTIONS|HEAD|PUT|DELETE)\z/) {
+        if (!$match && ($entry->{method} // '') =~ /\A(?:GET|POST|OPTIONS|HEAD|PUT|DELETE)\z/
+            && $norm_path_pre !~ /\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm|pdf)\z/i)
+        {
             my $vk = "$entry->{ip}\0$norm_path_pre";
+            if (!exists $self->{_verb_fuzz}{$vk} && scalar(keys %{$self->{_verb_fuzz} || {}}) >= 4000) {
+                # Hard ceiling prevents unbounded memory growth on high-traffic shared hosts
+                $self->{_verb_fuzz} = {};
+            }
             my $vf = $self->{_verb_fuzz}{$vk} ||= { verbs => {}, last_ts => $now };
             if (($now - ($vf->{last_ts} || 0)) > 15) { $vf->{verbs} = {}; }
             $vf->{last_ts} = $now; $vf->{verbs}{$entry->{method}} = 1;
@@ -1587,6 +1660,9 @@ sub _dispatch_block {
     my $threat_score = score_event($entry, $match);
     my $mitre_id     = $match->{mitre} || mitre_for_rule($match->{rule}, $match->{type});
 
+    # Scheduled maintenance window: transparently switch to dry-run until maintenance_until expires (#399)
+    local $self->{fw}{dry_run} = 1 if is_maintenance_active($self->{config}, $now);
+
     my $res = $self->{fw}->ban_ip(
         ip         => $entry->{ip},
         domain     => $entry->{domain},
@@ -1725,6 +1801,112 @@ sub _dispatch_block {
     return $res;
 }
 
+sub _gc_behavioral_maps {
+    my ($self, $now) = @_;
+    $now ||= CORE::time();
+    my $window = int($self->{config}{burst_scan_window_sec} || 30);
+
+    for my $k (keys %{$self->{_burst} || {}}) {
+        my $b = $self->{_burst}{$k};
+        delete $self->{_burst}{$k} if !defined $b->{last_ts} || ($now - $b->{last_ts}) > $window;
+    }
+    if (scalar(keys %{$self->{_burst} || {}}) > 10000) {
+        my @by_age = sort { ($self->{_burst}{$a}{last_ts} // 0) <=> ($self->{_burst}{$b}{last_ts} // 0) } keys %{$self->{_burst}};
+        delete $self->{_burst}{$_} for @by_age[0 .. (@by_age - 5001)];
+    }
+
+    my $hit_win = int($self->{config}{hit_window_sec} || 60);
+    for my $k (keys %{$self->{_hits} || {}}) {
+        my @fresh = grep { ($now - $_) <= $hit_win } @{$self->{_hits}{$k} || []};
+        if (@fresh) { $self->{_hits}{$k} = \@fresh; }
+        else        { delete $self->{_hits}{$k}; }
+    }
+    if (scalar(keys %{$self->{_hits} || {}}) > 10000) {
+        my @ks = keys %{$self->{_hits}};
+        delete $self->{_hits}{$_} for @ks[0 .. (@ks - 5001)];
+    }
+
+    # Prune all hash-of-buckets behavioral maps (including v6.3–v6.7 detectors!)
+    for my $spec (
+        ['_verb_fuzz',       20,  4000],
+        ['_cross_domain',   120,  5000],
+        ['_subnet_burst',   120,  5000],
+        ['_error_ratio',    180,  5000],
+        ['_entropy_fuzz',   180,  5000],
+        ['_wp_plugin_enum', 180,  5000],
+        ['_idor_enum',      180,  5000],
+        ['_cache_bust',     180,  5000],
+        ['_ai_recon',       180,  5000],
+        ['_swagger_hits',   120,  3000],
+        ['_sourcemap_hits', 120,  3000],
+        ['_paginate',       180,  3000],
+        ['_direct_ip',      180,  3000],
+        ['_subnet_login',   600,  3000],
+        ['_upload_shell',   600,  3000],
+        ['_domain_ema',     600,  2000],
+        ['_subnet_bans',   3600,  2000],
+    ) {
+        my ($map_name, $ttl, $cap) = @{$spec};
+        my $m = $self->{$map_name};
+        next unless ref($m) eq 'HASH' && %{$m};
+        for my $k (keys %{$m}) {
+            my $v = $m->{$k};
+            my $ts = ref($v) eq 'HASH' ? ($v->{last_ts} || $v->{promoted_at} || $v->{ts} || 0) : (int($v || 0));
+            delete $m->{$k} if ($now - $ts) > $ttl;
+        }
+        if (scalar(keys %{$m}) > $cap) {
+            my @ks = keys %{$m};
+            delete $m->{$_} for @ks[0 .. (@ks - int($cap / 2) - 1)];
+        }
+    }
+
+    # Prune all array-of-timestamps behavioral maps (including v6.3–v6.7 detectors!)
+    for my $spec (
+        ['_login_brute',   120, 4000],
+        ['_auth_spray',    120, 4000],
+        ['_graphql_abuse', 120, 4000],
+        ['_slowloris_408', 120, 4000],
+        ['_nginx_499',     120, 4000],
+        ['_wp_flood',      120, 4000],
+        ['_auth_log_hits', 180, 4000],
+        ['_http10_bot',    120, 4000],
+        ['_http400',       120, 4000],
+        ['_checkout_abuse',120, 4000],
+        ['_signup_flood',  120, 4000],
+        ['_path_confuse',  120, 4000],
+        ['_form_spam',     120, 4000],
+        ['_ws_flood',      120, 4000],
+        ['_open_proxy',    120, 4000],
+        ['_slow_login',   1800, 4000],
+        ['_api_429',       180, 4000],
+        ['_webdav',        180, 4000],
+        ['_crash_5xx',     180, 4000],
+        ['_ua_burst',      120, 4000],
+        ['_domain_ban_ts', 120, 2000],
+    ) {
+        my ($arr_map, $ttl, $cap) = @{$spec};
+        my $m = $self->{$arr_map};
+        next unless ref($m) eq 'HASH' && %{$m};
+        for my $k (keys %{$m}) {
+            my $a = $m->{$k};
+            delete $m->{$k} if ref($a) ne 'ARRAY' || !@{$a} || ($now - $a->[-1]) > $ttl;
+        }
+        if (scalar(keys %{$m}) > $cap) {
+            my @ks = keys %{$m};
+            delete $m->{$_} for @ks[0 .. (@ks - int($cap / 2) - 1)];
+        }
+    }
+
+    # Cap telemetry counter maps so unique dynamic rule names never grow unbounded over weeks
+    for my $cmap (qw(_domain_counts _rule_counts)) {
+        my $m = $self->{$cmap};
+        next unless ref($m) eq 'HASH' && scalar(keys %{$m}) > 2000;
+        my @sorted = sort { ($m->{$b} || 0) <=> ($m->{$a} || 0) } keys %{$m};
+        delete $m->{$_} for @sorted[1000 .. $#sorted];
+    }
+    return 1;
+}
+
 sub _record_burst_error {
     my ($self, $ip, $norm_path, $now) = @_;
     my $window = int($self->{config}{burst_scan_window_sec} || 30);
@@ -1732,63 +1914,7 @@ sub _record_burst_error {
     # Periodic GC so memory stays bounded under distributed botnets
     if (($now - $self->{_last_burst_gc}) >= 60 || scalar(keys %{$self->{_burst}}) > 5000 || scalar(keys %{$self->{_hits}}) > 5000) {
         $self->{_last_burst_gc} = $now;
-        for my $k (keys %{$self->{_burst}}) {
-            my $b = $self->{_burst}{$k};
-            if (!defined $b->{last_ts} || ($now - $b->{last_ts}) > $window) {
-                delete $self->{_burst}{$k};
-            }
-        }
-        my $hit_win = int($self->{config}{hit_window_sec} || 60);
-        for my $k (keys %{$self->{_hits}}) {
-            my @fresh = grep { ($now - $_) <= $hit_win } @{$self->{_hits}{$k} || []};
-            if (@fresh) {
-                $self->{_hits}{$k} = \@fresh;
-            }
-            else {
-                delete $self->{_hits}{$k};
-            }
-        }
-        # Hard cap under massive distributed floods
-        if (scalar(keys %{$self->{_burst}}) > 10000) {
-            my @by_age = sort { ($self->{_burst}{$a}{last_ts} // 0) <=> ($self->{_burst}{$b}{last_ts} // 0) } keys %{$self->{_burst}};
-            delete $self->{_burst}{$_} for @by_age[0 .. (@by_age - 5001)];
-        }
-        # Bounded GC for v4 behavioral maps (_login_brute, _auth_spray, _cross_domain, _subnet_burst)
-        for my $k (keys %{$self->{_login_brute} || {}}) {
-            my $a = $self->{_login_brute}{$k};
-            delete $self->{_login_brute}{$k} if !@{$a} || ($now - $a->[-1]) > 120;
-        }
-        for my $k (keys %{$self->{_auth_spray} || {}}) {
-            my $a = $self->{_auth_spray}{$k};
-            delete $self->{_auth_spray}{$k} if !@{$a} || ($now - $a->[-1]) > 120;
-        }
-        for my $k (keys %{$self->{_cross_domain} || {}}) {
-            delete $self->{_cross_domain}{$k} if ($now - ($self->{_cross_domain}{$k}{last_ts} || 0)) > 120;
-        }
-        for my $k (keys %{$self->{_subnet_burst} || {}}) {
-            delete $self->{_subnet_burst}{$k} if ($now - ($self->{_subnet_burst}{$k}{last_ts} || 0)) > 120;
-        }
-        for my $map_name (qw(_error_ratio _entropy_fuzz _wp_plugin_enum _idor_enum _cache_bust _ai_recon)) {
-            my $m = $self->{$map_name} || {};
-            for my $k (keys %{$m}) {
-                delete $m->{$k} if ($now - ($m->{$k}{last_ts} || 0)) > 180;
-            }
-            if (scalar(keys %{$m}) > 5000) {
-                my @ks = keys %{$m};
-                delete $m->{$_} for @ks[0 .. (@ks - 2501)];
-            }
-        }
-        for my $arr_map (qw(_graphql_abuse _slowloris_408 _nginx_499 _wp_flood _auth_log_hits _http10_bot _http400 _checkout_abuse _signup_flood)) {
-            my $m = $self->{$arr_map} || {};
-            for my $k (keys %{$m}) {
-                my $a = $m->{$k};
-                delete $m->{$k} if !@{$a} || ($now - $a->[-1]) > 120;
-            }
-        }
-        if (scalar(keys %{$self->{_hits}}) > 10000) {
-            my @ks = keys %{$self->{_hits}};
-            delete $self->{_hits}{$_} for @ks[0 .. (@ks - 5001)];
-        }
+        $self->_gc_behavioral_maps($now);
     }
 
     my $bucket = $self->{_burst}{$ip} ||= { paths => {}, last_ts => $now };
@@ -1887,6 +2013,8 @@ sub write_status {
     my $active_cats = scalar(grep { $_->{enabled} } @{$cats});
 
     my $w_stats = $self->{watcher} ? $self->{watcher}->stats() : {};
+    my $savings = estimate_resource_savings($self->{blocked_count});
+    my $maint_on = is_maintenance_active($cfg, CORE::time());
     my $payload = {
         pid             => $$,
         version         => $TrapGuard::Config::VERSION,
@@ -1897,6 +2025,11 @@ sub write_status {
         log_sources     => $w_stats->{top_sources} || [],
         rss_mib         => $rss_mib,
         disk_guard_tripped => $self->{_disk_full} ? JSON::PP::true : JSON::PP::false,
+        maintenance_active => $maint_on ? JSON::PP::true : JSON::PP::false,
+        maintenance_until  => int($cfg->{maintenance_until} || 0),
+        estimated_requests_dropped   => $savings->{estimated_requests_dropped},
+        estimated_bandwidth_saved_mb => $savings->{estimated_bandwidth_saved_mb},
+        estimated_cpu_sec_saved      => $savings->{estimated_cpu_sec_saved},
         enabled         => TrapGuard::Config::to_bool($cfg->{enabled}) ? JSON::PP::true : JSON::PP::false,
         dry_run         => TrapGuard::Config::to_bool($cfg->{dry_run}) ? JSON::PP::true : JSON::PP::false,
         paused_until    => int($cfg->{paused_until} || 0),
@@ -1953,6 +2086,11 @@ sub step {
     my $cb = sub {
         my ($line, $path) = @_;
         $self->process_line($line, $path);
+        my $t_now = CORE::time();
+        if (($t_now - ($self->{_last_watchdog} || 0)) >= 15) {
+            $self->{_last_watchdog} = $t_now;
+            $self->sd_notify("WATCHDOG=1");
+        }
     };
 
     my $rescan_every = $self->{config}{rescan_interval_sec} || 5;
@@ -2017,6 +2155,12 @@ sub step {
         $self->write_status();
     }
 
+    # Periodic behavioral-map garbage collection every 30s (prevents RSS growth on high-traffic hosts)
+    if (($now - ($self->{_last_burst_gc} || 0)) >= 30) {
+        $self->{_last_burst_gc} = $now;
+        $self->_gc_behavioral_maps($now);
+    }
+
     # Periodic system health guards (disk-space watermark, soft RSS memory watchdog, load-average governor)
     if (($now - ($self->{_last_sys_guard} || 0)) >= 60) {
         $self->{_last_sys_guard} = $now;
@@ -2027,6 +2171,19 @@ sub step {
     if (($now - $self->{_last_watchdog}) >= 15) {
         $self->{_last_watchdog} = $now;
         $self->sd_notify("WATCHDOG=1");
+    }
+
+    # Periodically checkpoint cooldowns and log offsets every 60s so restarts preserve state
+    if (($now - ($self->{_last_checkpoint} || 0)) >= 60) {
+        $self->{_last_checkpoint} = $now;
+        eval {
+            if ($self->{fw} && $self->{paths}{data_dir}) {
+                $self->{fw}->save_cooldowns(File::Spec->catfile($self->{paths}{data_dir}, 'cooldowns.json'));
+            }
+            if ($self->{watcher} && $self->{paths}{offsets_file}) {
+                $self->{watcher}->save_offsets($self->{paths}{offsets_file});
+            }
+        };
     }
 
     # Periodically drain Master server offline retry queue & reap finished background children
@@ -2526,7 +2683,15 @@ sub _check_system_guards {
         if (defined $ml && $ml =~ /\A\d+\s+(\d+)/) {
             my $rss_mib = ($1 * 4096) / 1048576;
             if ($rss_mib >= $max_rss) {
-                $self->{$_} = {} for qw(_burst _hits _error_ratio _entropy_fuzz _idor_enum _wp_plugin_enum _cross_domain);
+                $self->{$_} = {} for qw(
+                    _burst _hits _error_ratio _entropy_fuzz _idor_enum _wp_plugin_enum _cross_domain
+                    _subnet_burst _cache_bust _ai_recon _login_brute _auth_spray _graphql_abuse
+                    _slowloris_408 _nginx_499 _wp_flood _auth_log_hits _http10_bot _http400
+                    _checkout_abuse _signup_flood _verb_fuzz _swagger_hits _sourcemap_hits
+                    _path_confuse _form_spam _ws_flood _paginate _direct_ip _open_proxy
+                    _slow_login _subnet_login _upload_shell _api_429 _webdav _crash_5xx
+                    _ua_burst _domain_ema _domain_ban_ts
+                );
                 $self->log_msg('warn', sprintf('RSS memory watchdog triggered (%.1f MiB >= %d MiB); flushed transient tracking caches', $rss_mib, $max_rss));
             }
         }

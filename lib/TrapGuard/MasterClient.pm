@@ -648,4 +648,17 @@ sub sync_blocklist {
     return (1, \@ips, "Fetched " . scalar(@ips) . " validated IP(s) from $url");
 }
 
+# Exponential backoff with jitter for upstream 5xx rules fetches (#346)
+sub backoff_delay_sec {
+    my ($attempt, %opts) = @_;
+    my $n   = int($attempt || 1);
+    $n      = 1 if $n < 1;
+    my $base = int($opts{base_sec} || 15);
+    my $cap  = int($opts{max_sec}  || 3600);
+    my $exp  = $base * (2 ** ($n - 1));
+    $exp     = $cap if $exp > $cap;
+    my $j    = defined $opts{jitter_frac} ? $opts{jitter_frac} : rand(0.25);
+    return int($exp + ($exp * $j));
+}
+
 1;

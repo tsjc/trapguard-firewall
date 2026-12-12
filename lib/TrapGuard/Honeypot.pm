@@ -825,7 +825,7 @@ sub audit {
     my (%opts) = @_;
     my $paths  = $opts{paths}  || default_paths();
     my $config = $opts{config} || TrapGuard::Config::load_config();
-    my $vhosts = discover_vhosts($paths, web_roots => ($config->{web_roots} || []));
+    my $vhosts = (ref($opts{vhosts}) eq 'ARRAY') ? $opts{vhosts} : discover_vhosts($paths, web_roots => ($config->{web_roots} || []));
 
     my %dis_users = map { lc($_) => 1 } @{$config->{disabled_users} || []};
     if (@{$config->{disabled_resellers} || []}) {
@@ -900,6 +900,134 @@ sub repair {
     }
     save_manifest($paths->{manifest_file}, $manifest) if $pruned || $altered;
     return { healthy => $healthy, pruned_missing => $pruned, removed_altered => $altered };
+}
+
+# Optional /phpmyadmin, /pma, Joomla /administrator, Drupal /user/login decoys when not installed (#166, #167)
+sub optional_decoy_paths {
+    my ($docroot) = @_;
+    return [] unless defined $docroot && -d $docroot;
+    my @targets;
+    for my $p (qw(phpmyadmin pma administrator)) {
+        push @targets, "/$p/index.html" unless -e File::Spec->catdir($docroot, $p);
+    }
+    if (!-e File::Spec->catfile($docroot, 'wp-config.php') && !-e File::Spec->catdir($docroot, 'user')) {
+        push @targets, '/user/login';
+    }
+    return \@targets;
+}
+
+# Multi-theme & multi-language decoy login renderer (#171, #199)
+sub render_themed_decoy {
+    my ($marker, %opts) = @_;
+    my $theme = lc($opts{theme} || 'generic');
+    my $lang  = lc($opts{lang}  || 'en');
+    my %i18n = (
+        en => { title => 'Portal Sign In',      user => 'Username',       pass => 'Password',        btn => 'Sign In' },
+        es => { title => 'Iniciar Sesion',      user => 'Usuario',        pass => 'Contrasena',      btn => 'Entrar' },
+        de => { title => 'Anmeldung',           user => 'Benutzername',   pass => 'Passwort',        btn => 'Anmelden' },
+        fr => { title => 'Connexion',           user => 'Identifiant',    pass => 'Mot de passe',    btn => 'Se connecter' },
+        ar => { title => 'تسجيل الدخول',         user => 'اسم المستخدم',    pass => 'كلمة المرور',      btn => 'دخول' },
+        ro => { title => 'Autentificare',       user => 'Utilizator',     pass => 'Parola',          btn => 'Conectare' },
+    );
+    my $t = $i18n{$lang} || $i18n{en};
+    my $hdr = $theme eq 'corporate_sso' ? "Enterprise SSO — $t->{title}"
+            : $theme eq 'router_login'  ? "Gateway Admin — $t->{title}"
+            : $t->{title};
+    my $dir = $lang eq 'ar' ? ' dir="rtl"' : '';
+    return qq{<!DOCTYPE html><html lang="$lang"$dir><head><meta charset="utf-8"><meta name="robots" content="noindex, nofollow"><title>$hdr</title></head><body><h1>$hdr</h1><form method="post" action="/$marker"><label>$t->{user}<input name="u"></label><label>$t->{pass}<input type="password" name="p"></label><button type="submit">$t->{btn}</button></form></body></html>\n};
+}
+
+# Strictly opt-in robots.txt disallowed trap snippet (#174)
+sub robots_trap_snippet {
+    my ($trap_path) = @_;
+    $trap_path ||= '/internal-staff-portal/';
+    $trap_path = '/' . $trap_path unless $trap_path =~ m{\A/};
+    return "User-agent: *\nDisallow: $trap_path\n";
+}
+
+# Privacy-preserving decoy credential analytics: SHA-256 hashes only, zero plaintext PII (#175)
+sub record_decoy_creds {
+    my ($file, $username, $password) = @_;
+    return 0 unless defined $file && $file ne '';
+    require Digest::SHA;
+    my $u_hash = substr(Digest::SHA::sha256_hex(defined $username ? $username : ''), 0, 16);
+    my $p_hash = substr(Digest::SHA::sha256_hex(defined $password ? $password : ''), 0, 16);
+    my $data = {};
+    if (-f $file) {
+        my $raw = TrapGuard::Config::read_text_file($file);
+        my $dec = TrapGuard::Config::decode_json_safe($raw, {});
+        $data = $dec if ref($dec) eq 'HASH';
+    }
+    $data->{usernames}{$u_hash} = int($data->{usernames}{$u_hash} || 0) + 1;
+    $data->{passwords}{$p_hash} = int($data->{passwords}{$p_hash} || 0) + 1;
+    $data->{total} = int($data->{total} || 0) + 1;
+    TrapGuard::Config::write_file_atomic($file, TrapGuard::Config::json_codec(1)->encode($data), 0640);
+    return 1;
+}
+
+# Decoy REST API debug endpoint & GraphQL debug endpoint payloads (#177, #178)
+sub render_api_debug_decoy {
+    my ($marker) = @_;
+    return TrapGuard::Config::json_codec(0)->encode({
+        status => 'unauthorized', error => 'token_required', trace_id => ($marker // 'tgdecoy'),
+    }) . "\n";
+}
+
+sub render_graphql_debug_decoy {
+    my ($marker) = @_;
+    return TrapGuard::Config::json_codec(0)->encode({
+        errors => [{ message => 'Introspection disabled', extensions => { code => 'FORBIDDEN', id => ($marker // 'tgdecoy') } }],
+    }) . "\n";
+}
+
+# Dry-run diff preview showing exact directories to create vs skip before applying (#185)
+sub plan_deployment {
+    my (%opts) = @_;
+    my $a = audit(%opts);
+    return {
+        dry_run        => 1,
+        would_deploy   => $a->{eligible} || [],
+        would_skip     => $a->{skipped}  || [],
+        deploy_count   => scalar(@{$a->{eligible} || []}),
+        skip_count     => scalar(@{$a->{skipped}  || []}),
+    };
+}
+
+# Guard ensuring ACME / RFC 8615 .well-known paths are never touched by decoys (#187)
+sub is_reserved_well_known {
+    my ($path) = @_;
+    return 0 unless defined $path;
+    return ($path =~ m{(?:\A|/)\.well-known/(?:acme-challenge|pki-validation|security\.txt|openid-configuration)}i) ? 1 : 0;
+}
+
+# Subdomain wildcard docroot deduplication preventing redundant manifest entries (#189)
+sub dedupe_vhosts {
+    my ($vhosts) = @_;
+    return [] unless ref($vhosts) eq 'ARRAY';
+    my (%seen_doc, @out);
+    for my $v (@{$vhosts}) {
+        next unless ref($v) eq 'HASH' && defined $v->{docroot};
+        my $d = $v->{docroot};
+        $d =~ s{/+\z}{};
+        next if $seen_doc{$d}++;
+        push @out, $v;
+    }
+    return \@out;
+}
+
+# Disk-quota pre-check before writing decoy files on shared accounts (#190)
+sub has_sufficient_disk_space {
+    my ($dir, $min_kb) = @_;
+    $min_kb = int($min_kb || 512);
+    return 0 unless defined $dir && -d $dir;
+    if (open my $df, '-|', 'df', '-Pk', $dir) {
+        my @lines = <$df>;
+        close $df;
+        if (@lines >= 2 && $lines[1] =~ /\A\S+\s+\d+\s+\d+\s+(\d+)\s+/) {
+            return (int($1) >= $min_kb) ? 1 : 0;
+        }
+    }
+    return 1;
 }
 
 1;

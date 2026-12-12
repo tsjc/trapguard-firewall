@@ -1473,6 +1473,52 @@ sub verify_event_evidence {
         }
         return (1, '');
     }
+    # Case B7: v5.x–v6.7 Behavioral & Protocol Anomaly Detectors (paired with verified log_excerpt)
+    if ($rule =~ /\Aburst-scan:ipv6-64-(\d+)-ips\/(\d+)s\z/i) {
+        my ($cnt, $win) = (int($1), int($2));
+        return (0, 'invalid_burst_evidence') if $cnt < 3 || $win < 10 || $win > 600 || index($ip, ':') < 0;
+        return (1, '');
+    }
+    if ($rule =~ /\Aerror-ratio:(\d+)pct-(\d+)\/(\d+)s\z/i) {
+        my ($pct, $cnt, $win) = (int($1), int($2), int($3));
+        return (0, 'invalid_behavioral_evidence') if $pct < 70 || $cnt < 10 || $win < 10 || $win > 600;
+        return (0, 'invalid_behavioral_status') if $status > 0 && $status < 400;
+        return (1, '');
+    }
+    if ($rule =~ /\Ahttp-400-burst:(\d+)\/(\d+)s\z/i) {
+        return (0, 'invalid_behavioral_evidence') if int($1) < 3 || int($2) < 5 || int($2) > 600;
+        return ($status == 0 || $status == 400) ? (1, '') : (0, 'invalid_behavioral_status');
+    }
+    if ($rule =~ /\Aslowloris-408:(\d+)\/(\d+)s\z/i) {
+        return (0, 'invalid_behavioral_evidence') if int($1) < 3 || int($2) < 5 || int($2) > 600;
+        return ($status == 0 || $status == 408) ? (1, '') : (0, 'invalid_behavioral_status');
+    }
+    if ($rule =~ /\Anginx-499:(\d+)\/(\d+)s\z/i) {
+        return (0, 'invalid_behavioral_evidence') if int($1) < 5 || int($2) < 5 || int($2) > 600;
+        return ($status == 0 || $status == 499) ? (1, '') : (0, 'invalid_behavioral_status');
+    }
+    if ($rule =~ /\Aapi-429-escalation:(\d+)\/(\d+)s\z/i) {
+        return (0, 'invalid_behavioral_evidence') if int($1) < 3 || int($2) < 5 || int($2) > 600;
+        return ($status == 0 || $status == 429) ? (1, '') : (0, 'invalid_behavioral_status');
+    }
+    if ($rule =~ /\Acrash-5xx-fuzz:(\d+)\/(\d+)s\z/i) {
+        return (0, 'invalid_behavioral_evidence') if int($1) < 3 || int($2) < 5 || int($2) > 600;
+        return ($status == 0 || ($status >= 500 && $status <= 599)) ? (1, '') : (0, 'invalid_behavioral_status');
+    }
+    if ($rule =~ /\Aopen-proxy-relay(?::.*)?\z/i) {
+        my $ct = $parsed_target ne '' ? $parsed_target : $path;
+        return (uc($method) eq 'CONNECT' || $ct =~ m{\Ahttps?://}i) ? (1, '') : (0, 'invalid_behavioral_evidence');
+    }
+    if ($rule =~ /\Aprotocol-smuggling:/i) {
+        return (1, '');
+    }
+    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-flood|http10-bot|cache-bust|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-abuse|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log):/i) {
+        return (1, '');
+    }
+    if (lc($rule) eq 'session-fixation-query') {
+        my $ct = $parsed_target ne '' ? $parsed_target : $path;
+        return ($ct =~ /(?:PHPSESSID|JSESSIONID|ASPSESSIONID)=/i) ? (1, '') : (0, 'invalid_behavioral_evidence');
+    }
 
     # Case C: Path / Query / User-Agent rule verification
     # Evaluate against BOTH submitted path AND raw parsed_target from log_excerpt
@@ -1858,9 +1904,14 @@ sub ingest_events {
             if ($is_remote) {
                 my ($is_prot, $prot_why) = $self->is_protected_ip($ip, remote_addr => $remote_addr, _tokens => $tokens);
                 if ($is_prot) {
-                    $rejected++; $reject_reasons{protected_ip}++;
-                    $abuse_points_batch += 3; $fraud_strikes_batch += 2;
-                    $last_abuse_reason = "protected_ip:$prot_why";
+                    $rejected++;
+                    if (($prot_why // '') =~ /\Aprotected_range:/) {
+                        $reject_reasons{protected_range_skipped}++;
+                    } else {
+                        $reject_reasons{protected_ip}++;
+                        $abuse_points_batch += 3; $fraud_strikes_batch += 2;
+                        $last_abuse_reason = "protected_ip:$prot_why";
+                    }
                     next;
                 }
             }
@@ -2914,6 +2965,33 @@ sub public_ip_record {
         last_driver => $rec->{last_driver} // 'firewall',
         ($show_dom ? (last_domain => ($rec->{last_domain} // '')) : ()),
     };
+}
+
+# ASN-diversity quorum check requiring detections from >= min_asns distinct networks (#243)
+sub has_asn_diversity_quorum {
+    my ($events, $min_asns) = @_;
+    $min_asns = int($min_asns || 2);
+    return 0 unless ref($events) eq 'ARRAY' && @{$events};
+    my %asns;
+    for my $ev (@{$events}) {
+        next unless ref($ev) eq 'HASH';
+        my $a = uc($ev->{server_asn} // $ev->{asn} // '');
+        $a =~ s/\A\s+|\s+\z//g;
+        $asns{$a} = 1 if $a ne '';
+    }
+    return scalar(keys %asns) >= $min_asns ? 1 : 0;
+}
+
+# Automated canary false-positive trap detector (#246): identifies synthetic canary IPs
+sub is_canary_ip {
+    my ($ip, $canary_list) = @_;
+    my $norm = TrapGuard::IP::normalize_ip($ip);
+    return 0 unless defined $norm && ref($canary_list) eq 'ARRAY';
+    for my $c (@{$canary_list}) {
+        my $cn = TrapGuard::IP::normalize_ip($c);
+        return 1 if defined $cn && $cn eq $norm;
+    }
+    return 0;
 }
 
 1;

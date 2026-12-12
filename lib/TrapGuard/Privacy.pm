@@ -402,17 +402,42 @@ sub sanitize_log_excerpt {
             }
             for my $uk (qw(uri request_uri RequestPath)) {
                 if (defined $obj->{$uk} && !ref($obj->{$uk})) {
-                    $obj->{$uk} = sanitize_public_path($obj->{$uk}, $context_domain, $context_user);
+                    my $u = sanitize_public_path($obj->{$uk}, $context_domain, $context_user);
+                    if (length($u) > 200) {
+                        my ($p, $q) = split /\?/, $u, 2;
+                        $p = substr($p, 0, 180) if length($p) > 180;
+                        $u = defined($q) ? $p . '?' . substr($q, 0, 200 - length($p) - 1) : $p;
+                    }
+                    $obj->{$uk} = $u;
                 }
             }
             if (defined $obj->{request} && !ref($obj->{request})
                 && $obj->{request} =~ m{\A([A-Z]+)\s+(.+?)(\s+HTTP/[0-9.]+)?\z})
             {
                 my ($m, $t, $v) = ($1, $2, $3 // '');
-                $obj->{request} = $m . ' ' . sanitize_public_path($t, $context_domain, $context_user) . $v;
+                my $st = sanitize_public_path($t, $context_domain, $context_user);
+                if (length($st) > 200) {
+                    my ($p, $q) = split /\?/, $st, 2;
+                    $p = substr($p, 0, 180) if length($p) > 180;
+                    $st = defined($q) ? $p . '?' . substr($q, 0, 200 - length($p) - 1) : $p;
+                }
+                $obj->{request} = $m . ' ' . $st . $v;
+            }
+            for my $uak (qw(user_agent http_user_agent UserAgent)) {
+                if (defined $obj->{$uak} && !ref($obj->{$uak}) && length($obj->{$uak}) > 120) {
+                    $obj->{$uak} = substr($obj->{$uak}, 0, 120);
+                }
             }
             my $enc = eval { JSON::PP->new->utf8(0)->canonical->encode($obj) };
-            return substr($enc, 0, 320) if defined $enc && $enc ne '';
+            # Keep valid JSON intact (never chop mid-JSON object!)
+            if (defined $enc && length($enc) > 512) {
+                my %slim;
+                for my $keep (qw(remote_addr client_ip ip ClientHost request_method method RequestMethod request_uri uri RequestPath request status DownstreamStatus OriginStatus ts time)) {
+                    $slim{$keep} = $obj->{$keep} if exists $obj->{$keep};
+                }
+                $enc = eval { JSON::PP->new->utf8(0)->canonical->encode(\%slim) };
+            }
+            return $enc if defined $enc && $enc ne '' && length($enc) <= 1024;
         }
     }
 
@@ -424,15 +449,28 @@ sub sanitize_log_excerpt {
     if ($ex =~ m{\A("?[0-9a-fA-F:.]+"?)\s+\S+\s+\S+\s+(\[[^\]]+\])\s+"([A-Z]+)\s+(.+?)(\s+HTTP/[0-9.]+)?"\s+(\d{3}|-)(.*)\z}) {
         my ($ip_tok, $ts_tok, $method, $target, $ver, $status, $tail) = ($1, $2, $3, $4, $5 // '', $6, $7 // '');
         my $safe_target = sanitize_public_path($target, $context_domain, $context_user);
+        # Preserve request envelope ("METHOD target HTTP/x.y" STATUS) intact so Master log_excerpt parser never fails!
+        if (length($safe_target) > 220) {
+            my ($tp, $tq) = split /\?/, $safe_target, 2;
+            if (defined $tq && length($tp) <= 200) {
+                my $rem = 220 - length($tp) - 1;
+                $safe_target = $rem > 0 ? "$tp?" . substr($tq, 0, $rem) : $tp;
+            } else {
+                $safe_target = substr($safe_target, 0, 220);
+            }
+        }
         # Strip Referer quoted string (first quoted string after status + bytes) to "-"
         $tail =~ s{\A(\s+\S+\s+)"[^"]*"}{$1"-"}s;
         $tail = _redact_context_identity($tail, $context_domain, $context_user);
-        $ex = qq{$ip_tok - - $ts_tok "$method $safe_target$ver" $status$tail};
+        my $head = qq{$ip_tok - - $ts_tok "$method $safe_target$ver" $status};
+        my $budget = 512 - length($head);
+        $tail = ($budget > 0) ? substr($tail, 0, $budget) : '';
+        return $head . $tail;
     } else {
         $ex = _redact_context_identity(_redact_domains_and_paths($ex), $context_domain, $context_user);
     }
 
-    return substr($ex, 0, 320);
+    return substr($ex, 0, 512);
 }
 
 # Sanitize outbound firewall status messages (e.g. CSF stdout echoing "TrapGuard: /path on domain")

@@ -442,6 +442,12 @@ if ($cmd eq 'validate') {
 
     my $ci = TrapGuard::Config::to_bool($cfg->{case_insensitive});
     my ($rok, $rerr, $rcnt) = TrapGuard::RuleEngine::validate_rules_text(TrapGuard::Config::read_text_file($paths->{rules_file}), $ci);
+    my $master_rules_file = File::Spec->catfile($paths->{data_dir}, 'master_rules.conf');
+    my $mrcnt = 0;
+    if (-f $master_rules_file) {
+        my (undef, undef, $mc) = TrapGuard::RuleEngine::validate_rules_text(TrapGuard::Config::read_text_file($master_rules_file), $ci);
+        $mrcnt = $mc || 0;
+    }
     my ($eok, $eerr, $ecnt) = TrapGuard::RuleEngine::validate_exclusions_text(TrapGuard::Config::read_text_file($paths->{exclusions_file}), $ci);
     my ($aok, $aerr, $acnt) = TrapGuard::IP::validate_allowlist_text(TrapGuard::Config::read_text_file($paths->{allowlist_file}));
     my $cwarns = TrapGuard::Config::config_warnings($cfg);
@@ -451,7 +457,7 @@ if ($cmd eq 'validate') {
     if ($as_json) {
         print TrapGuard::Config::json_codec(1)->encode({
             ok => (@all_errs ? JSON::PP::false : JSON::PP::true),
-            rules => $rcnt, exclusions => $ecnt, allowlist => $acnt,
+            rules => $rcnt, master_rules => $mrcnt, exclusions => $ecnt, allowlist => $acnt,
             warnings => $cwarns, errors => \@all_errs,
         });
         exit(@all_errs ? 1 : 0);
@@ -461,7 +467,8 @@ if ($cmd eq 'validate') {
         exit 1;
     }
 
-    printf "OK: config valid | %d rules | %d exclusions | %d allowlist entries\n", $rcnt, $ecnt, $acnt;
+    printf "OK: config valid | %d local rules%s | %d exclusions | %d allowlist entries\n",
+        $rcnt, ($mrcnt ? " (+$mrcnt master rules)" : ''), $ecnt, $acnt;
     exit 0;
 }
 
@@ -2242,6 +2249,27 @@ if ($cmd eq 'exclude-domain') {
     }
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "Disabled & excluded domain $dom ($entry). $rmsg\n";
+    exit 0;
+}
+
+if ($cmd eq 'maintenance') {
+    my $arg = shift @ARGV;
+    die "Usage: trapguard-ctl maintenance <minutes|off>\n" unless defined $arg && $arg ne '';
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    if (lc($arg) eq 'off' || $arg eq '0') {
+        $cfg->{maintenance_until} = 0;
+        TrapGuard::Config::save_config($cfg, $paths->{config_file});
+        TrapGuard::UI::reload_daemon($paths);
+        print "Maintenance window ended; normal enforcement restored.\n";
+        exit 0;
+    }
+    die "Invalid minutes '$arg' (1..1440)\n" unless $arg =~ /\A\d+\z/ && $arg >= 1 && $arg <= 1440;
+    my $until = time() + ($arg * 60);
+    $cfg->{maintenance_until} = $until;
+    TrapGuard::Config::save_config($cfg, $paths->{config_file});
+    TrapGuard::UI::reload_daemon($paths);
+    printf "Maintenance window enabled for %d minute(s) (dry-run until %s).\n",
+        $arg, strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($until));
     exit 0;
 }
 

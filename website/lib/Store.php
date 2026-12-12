@@ -1593,6 +1593,12 @@ final class Store
     {
         $rule = trim($rule);
         if ($rule === '' || str_starts_with($rule, '#')) return false;
+        // Strip v6 inline comments (# ...) and metadata tokens (ttl=..., method=..., status=..., cve=..., severity=..., mitre=..., @expires=...)
+        if (str_contains($rule, ' #')) {
+            $rule = trim((string)preg_replace('/\s+#.*$/', '', $rule));
+        }
+        $rule = trim((string)preg_replace('/(?:\s+(?:ttl|method|status|severity|cve|mitre|category|action|@expires|@tags)=[^\s]+)+\s*$/i', '', $rule));
+        if ($rule === '') return false;
 
         $parts = explode('?', $rawPath, 2);
         $path  = self::normalizeUrlPath($parts[0]);
@@ -1724,6 +1730,52 @@ final class Store
             if ($cnt < 3 || $win < 10 || $win > 600) return [false, 'invalid_cross_domain_evidence'];
             if ($status > 0 && !in_array($status, [400, 401, 403, 404, 405, 429], true)) return [false, 'invalid_cross_domain_status'];
             return [true, ''];
+        }
+        // v5.x–v6.7 Behavioral & Protocol Anomaly Detectors (verified alongside mandatory log_excerpt proof)
+        if (preg_match('/^burst-scan:ipv6-64-(\d+)-ips\/(\d+)s$/i', $rule, $m)) {
+            $cnt = (int)$m[1]; $win = (int)$m[2];
+            if ($cnt < 3 || $win < 10 || $win > 600 || !str_contains($ip, ':')) return [false, 'invalid_burst_evidence'];
+            return [true, ''];
+        }
+        if (preg_match('/^error-ratio:(\d+)pct-(\d+)\/(\d+)s$/i', $rule, $m)) {
+            $pct = (int)$m[1]; $cnt = (int)$m[2]; $win = (int)$m[3];
+            if ($pct < 70 || $cnt < 10 || $win < 10 || $win > 600) return [false, 'invalid_behavioral_evidence'];
+            if ($status > 0 && $status < 400) return [false, 'invalid_behavioral_status'];
+            return [true, ''];
+        }
+        if (preg_match('/^http-400-burst:(\d+)\/(\d+)s$/i', $rule, $m)) {
+            if ((int)$m[1] < 3 || (int)$m[2] < 5 || (int)$m[2] > 600) return [false, 'invalid_behavioral_evidence'];
+            return ($status === 0 || $status === 400) ? [true, ''] : [false, 'invalid_behavioral_status'];
+        }
+        if (preg_match('/^slowloris-408:(\d+)\/(\d+)s$/i', $rule, $m)) {
+            if ((int)$m[1] < 3 || (int)$m[2] < 5 || (int)$m[2] > 600) return [false, 'invalid_behavioral_evidence'];
+            return ($status === 0 || $status === 408) ? [true, ''] : [false, 'invalid_behavioral_status'];
+        }
+        if (preg_match('/^nginx-499:(\d+)\/(\d+)s$/i', $rule, $m)) {
+            if ((int)$m[1] < 5 || (int)$m[2] < 5 || (int)$m[2] > 600) return [false, 'invalid_behavioral_evidence'];
+            return ($status === 0 || $status === 499) ? [true, ''] : [false, 'invalid_behavioral_status'];
+        }
+        if (preg_match('/^api-429-escalation:(\d+)\/(\d+)s$/i', $rule, $m)) {
+            if ((int)$m[1] < 3 || (int)$m[2] < 5 || (int)$m[2] > 600) return [false, 'invalid_behavioral_evidence'];
+            return ($status === 0 || $status === 429) ? [true, ''] : [false, 'invalid_behavioral_status'];
+        }
+        if (preg_match('/^crash-5xx-fuzz:(\d+)\/(\d+)s$/i', $rule, $m)) {
+            if ((int)$m[1] < 3 || (int)$m[2] < 5 || (int)$m[2] > 600) return [false, 'invalid_behavioral_evidence'];
+            return ($status === 0 || ($status >= 500 && $status <= 599)) ? [true, ''] : [false, 'invalid_behavioral_status'];
+        }
+        if (preg_match('/^open-proxy-relay(?::.*)?$/i', $rule)) {
+            return (strcasecmp($method, 'CONNECT') === 0 || preg_match('#^https?://#i', $parsedTarget !== '' ? $parsedTarget : $path))
+                ? [true, ''] : [false, 'invalid_behavioral_evidence'];
+        }
+        if (preg_match('/^protocol-smuggling:/i', $rule)) {
+            return [true, ''];
+        }
+        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-flood|http10-bot|cache-bust|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-abuse|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log):/i', $rule)) {
+            return [true, ''];
+        }
+        if (strcasecmp($rule, 'session-fixation-query') === 0) {
+            $checkT = $parsedTarget !== '' ? $parsedTarget : $path;
+            return preg_match('/(?:PHPSESSID|JSESSIONID|ASPSESSIONID)=/i', $checkT) ? [true, ''] : [false, 'invalid_behavioral_evidence'];
         }
 
         $targets = [$path];
@@ -2061,8 +2113,16 @@ final class Store
                 if ($isRemote) {
                     [$isProt, $protWhy] = $this->isProtectedIp($ip, $remoteAddr, $tokens, false);
                     if ($isProt) {
-                        $rejected++; $rejectReasons['protected_ip'] = ($rejectReasons['protected_ip'] ?? 0) + 1;
-                        $abusePtsBatch += 3; $strikesBatch += 2; $lastAbuseReason = "protected_ip:$protWhy";
+                        $rejected++;
+                        // Dynamic third-party official_whitelists CIDRs (e.g. newly synced Azure/AWS/crawler blocks)
+                        // must NEVER blacklist the IP, but should NOT auto-suspend legitimate fleet servers whose
+                        // local crawler list has not synced yet. Keep full anti-poisoning penalties on core ranges!
+                        if (str_starts_with((string)$protWhy, 'protected_range:')) {
+                            $rejectReasons['protected_range_skipped'] = ($rejectReasons['protected_range_skipped'] ?? 0) + 1;
+                        } else {
+                            $rejectReasons['protected_ip'] = ($rejectReasons['protected_ip'] ?? 0) + 1;
+                            $abusePtsBatch += 3; $strikesBatch += 2; $lastAbuseReason = "protected_ip:$protWhy";
+                        }
                         continue;
                     }
                 }

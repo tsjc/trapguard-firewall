@@ -621,6 +621,8 @@ sub unban_ip {
         my ($rc_p, $out_p) = $self->_run_csf_tool('-dr', $ip);
         my ($rc_t, $out_t) = $self->_run_csf_tool('-tr', $ip);
         $any_ok = 1 if $rc_p == 0 || $rc_t == 0;
+        delete $self->{_csf_deny_cache}{$ip} if ref($self->{_csf_deny_cache}) eq 'HASH';
+        $self->{_csf_deny_sig} = '';
         push @outputs, $out_p, $out_t;
     }
     elsif ($self->{driver} eq 'imunify360') {
@@ -771,9 +773,44 @@ sub iptables_pending {
 # Driver internals
 # ---------------------------------------------------------------------------
 
+sub _csf_deny_has_ip {
+    my ($self, $ip) = @_;
+    my $file = defined $self->{csf_deny_file}
+        ? $self->{csf_deny_file}
+        : (($self->{csf_bin} // '') eq '/usr/sbin/csf' ? '/etc/csf/csf.deny' : undef);
+    return 0 unless defined $file && -r $file;
+
+    my @st = stat($file);
+    return 0 unless @st;
+    my $sig = join(':', $st[1], $st[7], $st[9]);
+    if (($self->{_csf_deny_sig} // '') ne $sig || ref($self->{_csf_deny_cache}) ne 'HASH') {
+        my %ips;
+        if (open my $fh, '<', $file) {
+            while (my $line = <$fh>) {
+                next if $line =~ /\A\s*(?:#|\z)/;
+                $line =~ s/\A\s+//;
+                my ($tok) = split /\s+/, $line, 2;
+                next unless defined $tok && $tok ne '';
+                next if index($tok, '/') >= 0 || index($tok, '|') >= 0;
+                my $norm = TrapGuard::IP::normalize_ip($tok);
+                $ips{$norm} = 1 if defined $norm;
+            }
+            close $fh;
+        }
+        $self->{_csf_deny_cache} = \%ips;
+        $self->{_csf_deny_sig}   = $sig;
+    }
+    return $self->{_csf_deny_cache}{$ip} ? 1 : 0;
+}
+
 sub _ban_csf {
     my ($self, $ip, $ban_mode, $comment, $args) = @_;
     $args ||= {};
+
+    # Fast-path: skip spawning slow `/usr/sbin/csf -d` when IP is already permanently in csf.deny
+    if ($ban_mode eq 'permanent' && $self->_csf_deny_has_ip($ip)) {
+        return (1, 'already_blocked', $ban_mode, 'Already present in csf.deny (cached)');
+    }
 
     my $csf = TrapGuard::CSF->new(
         csf_bin         => $self->{csf_bin},
@@ -815,6 +852,9 @@ sub _ban_csf {
     my $ok     = $res->{ok};
     # Normalize a couple of statuses for the generic schema
     $status = 'blocked' if $status eq 'blocked';
+    if ($ok && $ban_mode eq 'permanent' && ($status eq 'blocked' || $status eq 'already_blocked')) {
+        $self->{_csf_deny_cache}{$ip} = 1 if ref($self->{_csf_deny_cache}) eq 'HASH';
+    }
     return ($ok, $status, $ban_mode, $res->{message} || 'via CSF');
 }
 
