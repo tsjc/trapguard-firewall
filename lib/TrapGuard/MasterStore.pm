@@ -219,6 +219,185 @@ sub rule_attribution_stats {
     };
 }
 
+# Automatic trust-score auto-promotion after 14 days of zero fraud strikes & corroborated reports (#1415)
+sub auto_promote_eligible_tokens {
+    my ($self, $min_days, $min_events) = @_;
+    $min_days   ||= 14;
+    $min_events ||= 10;
+    my $now = time();
+    return $self->_with_lock(sub {
+        my $tokens = _read_json_hash($self->{tokens_file});
+        my @promoted;
+        for my $h (keys %{$tokens}) {
+            my $t = $tokens->{$h};
+            next unless ref($t) eq 'HASH';
+            next unless ($t->{status} // '') eq 'active' && ($t->{trust_tier} // 'probation') eq 'probation';
+            next if int($t->{fraud_strikes} || 0) > 0;
+            next if int($t->{events_accepted} || 0) < $min_events;
+            my $created = int($t->{created_ts} || 0);
+            next if $created <= 0 || ($now - $created) < ($min_days * 86400);
+            $t->{trust_tier}  = 'trusted';
+            $t->{promoted_at} = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($now));
+            push @promoted, ($t->{node} // $t->{token_id} // $h);
+        }
+        _write_json_hash($self->{tokens_file}, $tokens, 0600) if @promoted;
+        return \@promoted;
+    });
+}
+
+# GDPR / CCPA daily raw archive retention auto-purge (#899)
+sub purge_old_daily_logs {
+    my ($self, $retain_days) = @_;
+    $retain_days = int($retain_days || 0);
+    return 0 if $retain_days <= 0 || !-d $self->{daily_dir};
+    my $cutoff = time() - ($retain_days * 86400);
+    my $removed = 0;
+    if (opendir my $dh, $self->{daily_dir}) {
+        for my $f (readdir($dh)) {
+            next unless $f =~ /\A(\d{4})-(\d{2})-(\d{2})\.jsonl\z/;
+            my $full = File::Spec->catfile($self->{daily_dir}, $f);
+            my @st = stat($full);
+            if (@st && $st[9] < $cutoff && unlink($full)) {
+                $removed++;
+            }
+        }
+        closedir $dh;
+    }
+    return $removed;
+}
+
+# Weekly Master data-hygiene job pruning expired nonces & stale rate-limit windows (#1439)
+sub run_data_hygiene {
+    my ($self) = @_;
+    my $now = time();
+    my %stats = (pruned_nonces => 0, pruned_reg_rl => 0);
+    $self->_with_lock(sub {
+        my $nc = _read_json_hash($self->{nonce_file});
+        for my $k (keys %{$nc}) {
+            if (($now - int($nc->{$k} || 0)) > 600) {
+                delete $nc->{$k};
+                $stats{pruned_nonces}++;
+            }
+        }
+        _write_json_hash($self->{nonce_file}, $nc, 0600) if $stats{pruned_nonces};
+        my $rr = _read_json_hash($self->{reg_rl_file});
+        for my $k (keys %{$rr}) {
+            if (ref($rr->{$k}) eq 'ARRAY') {
+                my @fresh = grep { ($now - $_) < 86400 } @{$rr->{$k}};
+                if (@fresh != @{$rr->{$k}}) {
+                    $stats{pruned_reg_rl} += (@{$rr->{$k}} - @fresh);
+                    if (@fresh) { $rr->{$k} = \@fresh; } else { delete $rr->{$k}; }
+                }
+            }
+        }
+        _write_json_hash($self->{reg_rl_file}, $rr, 0640) if $stats{pruned_reg_rl};
+    });
+    return \%stats;
+}
+
+# Fleet-wide version/OS distribution & rules SHA-256 sync compliance audit (#1431, #1433)
+# Automated zero-day URI spike detector & candidate rule generator across fleet telemetry (#711, #712)
+sub detect_zeroday_uri_spikes {
+    my ($self, $min_servers) = @_;
+    $min_servers ||= 3;
+    my $rows = $self->query_blacklist(status => 'blocked', limit => 5000);
+    my $eng  = $self->_master_rule_engine();
+    my %by_path;
+    for my $r (@{$rows}) {
+        my $srv_cnt = scalar(@{$r->{servers} || []});
+        for my $p (@{$r->{paths} || []}) {
+            next unless defined $p && $p =~ m{\A/[A-Za-z0-9._/\-]{4,120}\z};
+            next if $p eq '/' || $p eq '/index.php' || $p eq '/login.php';
+            next if defined $eng->match($p, 'example.com', 'Mozilla/5.0');
+            $by_path{$p}{ips}{$r->{ip}} = 1;
+            $by_path{$p}{servers} += $srv_cnt;
+        }
+    }
+    my @spikes;
+    for my $p (sort { scalar(keys %{$by_path{$b}{ips}}) <=> scalar(keys %{$by_path{$a}{ips}}) } keys %by_path) {
+        next if ($by_path{$p}{servers} || 0) < $min_servers;
+        my ($cand_rule) = TrapGuard::RuleEngine::suggest_rule_from_url($p);
+        push @spikes, {
+            path           => $p,
+            unique_ips     => scalar(keys %{$by_path{$p}{ips}}),
+            server_hits    => $by_path{$p}{servers},
+            candidate_rule => $cand_rule,
+        };
+    }
+    return \@spikes;
+}
+
+# Scoped read-only API key minting & verification for commercial/SOC threat-intel consumers (#290, #1435)
+sub mint_api_key {
+    my ($self, $label, $tier) = @_;
+    $tier ||= 'standard';
+    my $rpm = $tier eq 'enterprise' ? 600 : ($tier eq 'pro' ? 240 : 60);
+    my $raw = 'tgk_' . _rand_hex(24);
+    my $h   = sha256_hex($raw);
+    my $file = File::Spec->catfile($self->{data_dir}, 'api_keys.json');
+    $self->_with_lock(sub {
+        my $all = _read_json_hash($file);
+        $all->{$h} = {
+            label      => _clean_str($label // 'api-client', 80),
+            tier       => $tier,
+            rpm        => $rpm,
+            role       => 'read_only_auditor',
+            status     => 'active',
+            created_at => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
+        };
+        _write_json_hash($file, $all, 0600);
+    });
+    return { key => $raw, tier => $tier, rpm => $rpm };
+}
+
+sub verify_api_key {
+    my ($self, $raw_key) = @_;
+    return undef unless defined $raw_key && $raw_key =~ /\Atgk_[0-9a-f]{48}\z/;
+    my $all = _read_json_hash(File::Spec->catfile($self->{data_dir}, 'api_keys.json'));
+    my $rec = $all->{sha256_hex($raw_key)};
+    return (ref($rec) eq 'HASH' && ($rec->{status} // '') eq 'active') ? $rec : undef;
+}
+
+# Time-weighted reputation bonus rewarding clean, long-lived trusted nodes with up to +50% higher quotas (#245)
+sub effective_node_quotas {
+    my ($self, $token_rec) = @_;
+    my $tier = (ref($token_rec) eq 'HASH' && ($token_rec->{trust_tier} // '') eq 'trusted') ? 'trusted' : 'probation';
+    my $q = $self->tier_quotas($tier);
+    if ($tier eq 'trusted' && int($token_rec->{fraud_strikes} || 0) == 0) {
+        my $age_days = (time() - int($token_rec->{created_ts} || time())) / 86400;
+        my $mult = $age_days >= 90 ? 1.5 : ($age_days >= 30 ? 1.25 : 1.0);
+        return {
+            per_min   => int($q->{per_min}   * $mult),
+            per_hour  => int($q->{per_hour}  * $mult),
+            per_day   => int($q->{per_day}   * $mult),
+            max_batch => int($q->{max_batch} * $mult),
+        };
+    }
+    return $q;
+}
+
+sub fleet_compliance_audit {
+    my ($self) = @_;
+    my (undef, $rmeta) = $self->get_master_rules();
+    my $latest_sha = $rmeta->{sha256} // '';
+    my $nodes = $self->list_nodes();
+    my (%versions, %platforms, @outdated_rules);
+    for my $n (@{$nodes}) {
+        $versions{$n->{version} || 'unknown'}++;
+        $platforms{$n->{panel} || $n->{platform} || 'Linux'}++;
+        if ($latest_sha ne '' && ($n->{rules_sha256} // '') ne '' && $n->{rules_sha256} ne $latest_sha) {
+            push @outdated_rules, $n->{node};
+        }
+    }
+    return {
+        total_nodes    => scalar(@{$nodes}),
+        latest_sha256  => $latest_sha,
+        versions       => \%versions,
+        platforms      => \%platforms,
+        outdated_rules => \@outdated_rules,
+    };
+}
+
 sub export_misp_manifest {
     my ($self) = @_;
     my $stats = $self->compute_stats();

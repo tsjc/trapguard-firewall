@@ -402,6 +402,10 @@ if ($cmd eq 'doctor') {
         }
         if (($cfg->{master_token_id} // '') ne '') {
             $say->('OK', 'Master Server Token', "$cfg->{master_token_id} (tier: " . uc($cfg->{master_trust_tier} || 'probation') . ", HMAC: " . (($cfg->{master_signing_secret} // '') ne '' ? 'active' : 'missing') . ")");
+            my @cst = stat($paths->{config_file});
+            if (@cst && (time() - $cst[9]) > (180 * 86400)) {
+                $say->('WARN', 'Token Rotation', 'Master server token config unchanged for >180 days — consider running: trapguard-ctl rotate-token');
+            }
         }
     }
     if (defined $paths->{master_queue_file} && -f $paths->{master_queue_file}) {
@@ -2215,6 +2219,78 @@ if ($cmd eq 'exclude-domain') {
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "Disabled & excluded domain $dom ($entry). $rmsg\n";
     exit 0;
+}
+
+if ($cmd eq 'prune-allowlist') {
+    my $pruned = TrapGuard::IP::prune_expired_allowlist($paths->{allowlist_file});
+    TrapGuard::UI::reload_daemon($paths) if $pruned > 0;
+    printf "Pruned %d expired allowlist entry(ies) from %s.\n", $pruned, $paths->{allowlist_file};
+    exit 0;
+}
+
+if ($cmd eq 'learn') {
+    my $as_json = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $file = shift @ARGV or die "Usage: trapguard-ctl learn <access.log> [--json]\n";
+    die "Cannot read $file\n" unless -f $file && -r $file;
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $eng = TrapGuard::RuleEngine->new(
+        case_insensitive => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file       => $paths->{rules_file},
+        exclusions_file  => $paths->{exclusions_file},
+    );
+    open my $fh, '<', $file or die "Cannot open $file: $!\n";
+    my (%sugg, $scanned);
+    $scanned = 0;
+    while (my $ln = <$fh>) {
+        my $e = TrapGuard::LogParser::parse_line($ln, $file) or next;
+        $scanned++;
+        next unless ($e->{status} || 0) == 200;
+        my $m = $eng->match($e->{target}, $e->{domain}, $e->{user_agent}, $e->{method}, $e->{status});
+        if ($m) {
+            my $ex = "domain:$e->{domain}:$m->{path}";
+            $sugg{$ex}++;
+        }
+    }
+    close $fh;
+    my @list = map { { exclusion => $_, hits_200 => $sugg{$_} } } sort { $sugg{$b} <=> $sugg{$a} } keys %sugg;
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode({ scanned => $scanned, suggestions => \@list });
+        exit 0;
+    }
+    printf "Benign Traffic Learner (%d lines scanned, %d suggested exclusion(s)):\n", $scanned, scalar(@list);
+    printf "  %-55s (%d HTTP 200 hits)\n", $_->{exclusion}, $_->{hits_200} for @list;
+    exit 0;
+}
+
+if ($cmd eq 'scan-uploads') {
+    my $as_json = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $root = shift @ARGV or die "Usage: trapguard-ctl scan-uploads <docroot> [--json]\n";
+    die "Directory not found: $root\n" unless -d $root;
+    my @suspects;
+    my @queue = ($root);
+    while (@queue) {
+        my $dir = shift @queue;
+        next unless opendir(my $dh, $dir);
+        for my $ent (readdir($dh)) {
+            next if $ent eq '.' || $ent eq '..';
+            my $full = File::Spec->catfile($dir, $ent);
+            next if -l $full;
+            if (-d $full) { push @queue, $full; next; }
+            if ($full =~ m{/uploads/}i && $ent =~ /\.p(?:hp\d?|html)\z/i) {
+                push @suspects, $full;
+            }
+        }
+        closedir $dh;
+    }
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode({ docroot => $root, suspect_php_in_uploads => \@suspects });
+        exit(@suspects ? 1 : 0);
+    }
+    printf "Uploads Webshell Scanner (%s): %d suspicious PHP file(s) found\n", $root, scalar(@suspects);
+    print "  [ALERT] $_\n" for @suspects;
+    exit(@suspects ? 1 : 0);
 }
 
 if ($cmd eq 'fleet') {

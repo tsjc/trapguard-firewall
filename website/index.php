@@ -571,6 +571,28 @@ if ($path === '/metrics') {
     sendCachedBody('text/plain; version=0.0.4; charset=utf-8', $out, 30, true);
 }
 
+if ($path === '/taxii2/' || $path === '/taxii2') {
+    sendCachedBody('application/taxii+json;version=2.1', json_encode([
+        'title'       => "$siteName TAXII 2.1 Server",
+        'description' => 'STIX 2.1 / TAXII 2.1 web exploit threat-intelligence feed.',
+        'default'     => $pubUrl . '/taxii2/api/',
+        'api_roots'   => [$pubUrl . '/taxii2/api/'],
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", 300, true);
+}
+
+if ($path === '/taxii2/api/collections/' || $path === '/taxii2/api/collections') {
+    sendCachedBody('application/taxii+json;version=2.1', json_encode([
+        'collections' => [[
+            'id'          => 'trapguard-active-blocklist',
+            'title'       => 'TrapGuard Active Blocklist (STIX 2.1)',
+            'can_read'    => true,
+            'can_write'   => false,
+            'media_types' => ['application/stix+json;version=2.1'],
+            'objects_url' => $pubUrl . '/feeds/stix2.json',
+        ]],
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", 300, true);
+}
+
 if ($path === '/feeds/misp-manifest.json') {
     $body = json_encode($store->exportMispManifest(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
     sendCachedBody('application/json; charset=utf-8', $body, 120, true);

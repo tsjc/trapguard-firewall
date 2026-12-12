@@ -137,6 +137,55 @@ sub format_leef {
     return sprintf("LEEF:2.0|TrapGuard|Firewall|%s|%s|\t%s", $TrapGuard::Config::VERSION, $sig, join("\t", @kv));
 }
 
+sub format_udm {
+    my (%ev) = @_;
+    my $now_iso = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($ev{ts} || CORE::time()));
+    return {
+        metadata => {
+            event_timestamp => $now_iso,
+            event_type      => 'NETWORK_HTTP',
+            vendor_name     => 'TrapGuard',
+            product_name    => 'TrapGuard Firewall',
+            product_version => $TrapGuard::Config::VERSION,
+        },
+        principal => { ip => [ ($ev{ip} // '') ] },
+        target    => { url => ($ev{path} // '/'), hostname => ($ev{domain} // '') },
+        security_result => [{
+            action      => ['BLOCK'],
+            rule_name   => ($ev{rule} // 'probe'),
+            severity    => (($ev{score} || 80) >= 90 ? 'CRITICAL' : 'HIGH'),
+            description => ($ev{message} // 'Blocked malicious web probe'),
+        }],
+    };
+}
+
+sub push_splunk_hec {
+    my ($self, $ev) = @_;
+    my $url = $self->{config}{splunk_hec_url}   // '';
+    my $tok = $self->{config}{splunk_hec_token} // '';
+    return 0 unless $url =~ m{\Ahttps?://\S+\z}i && $tok ne '';
+    return 0 if scalar(keys %{$self->{_webhook_pids} || {}}) >= 4;
+    my $body = TrapGuard::Config::json_codec(0)->encode({
+        time       => ($ev->{ts} || CORE::time()),
+        sourcetype => 'trapguard:json',
+        event      => $ev,
+    });
+    my $pid = fork();
+    return 0 unless defined $pid;
+    if ($pid == 0) {
+        eval {
+            require HTTP::Tiny;
+            HTTP::Tiny->new(timeout => 4, verify_SSL => 1)->post($url, {
+                headers => { Authorization => "Splunk $tok", 'Content-Type' => 'application/json' },
+                content => $body,
+            });
+        };
+        POSIX::_exit(0);
+    }
+    $self->{_webhook_pids}{$pid} = CORE::time();
+    return 1;
+}
+
 sub format_asff {
     my (%ev) = @_;
     my $now_iso = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($ev{ts} || CORE::time()));
@@ -397,8 +446,13 @@ sub load_all {
         history_file => $paths->{history_file},
         logger       => $logger,
     );
-    # Preserve cooldown entries across hot reloads
-    $self->{fw}{_cooldown} = $prev_cooldown;
+    # Preserve cooldown entries across hot reloads (and load persisted cooldowns on initial boot)
+    if (%{$prev_cooldown}) {
+        $self->{fw}{_cooldown} = $prev_cooldown;
+    }
+    elsif ($opts{initial}) {
+        $self->{fw}->load_cooldowns(File::Spec->catfile($paths->{data_dir}, 'cooldowns.json'));
+    }
 
     $self->{master} = TrapGuard::MasterClient->new(
         config            => $cfg,
@@ -618,11 +672,14 @@ sub process_line {
         }
     }
 
-    # 1. DECOY LOGIN HONEYPOT: any request touching the hidden decoy marker
-    #    endpoint is a bot interacting with a login page no genuine visitor
-    #    knows about -> immediate ban (immune to hit-threshold and burst rules)
+    # 1. DECOY LOGIN HONEYPOT: checks current marker + grace-window previous marker (#168)
     if (TrapGuard::Config::to_bool($self->{config}{honeypot_enabled}) && $self->{config}{honeypot_marker}) {
-        if (TrapGuard::Honeypot::is_marker_hit($self->{config}{honeypot_marker}, $norm_path_pre)) {
+        my $cur_m  = $self->{config}{honeypot_marker};
+        my $prev_m = ($self->{config}{honeypot_prev_marker} // '');
+        my $prev_u = int($self->{config}{honeypot_prev_until} || 0);
+        my $hp_hit = TrapGuard::Honeypot::is_marker_hit($cur_m, $norm_path_pre)
+            || ($prev_m ne '' && $prev_u > $now && TrapGuard::Honeypot::is_marker_hit($prev_m, $norm_path_pre));
+        if ($hp_hit) {
             $self->{matched_lines}++;
             $self->log_msg('info', sprintf(
                 'HONEYPOT HIT: IP %s submitted decoy login (domain=%s, path=%s)',
@@ -636,6 +693,35 @@ sub process_line {
                 source_path      => $source_path,
             );
         }
+    }
+
+    # 1b. Open-Proxy Absolute-URI Relay Abuse Detector (http://external-host/... proxy probes, #1166)
+    if (TrapGuard::Config::to_bool($self->{config}{open_proxy_relay_enabled})
+        && ($entry->{target} // '') =~ m{\Ahttps?://([A-Za-z0-9.\-]+)(?::(\d+))?/}i)
+    {
+        my ($req_host, $req_port) = (lc($1), $2 // '');
+        my $dom_lc = lc($entry->{domain} // '');
+        if ($req_host ne $dom_lc && $req_host ne "www.$dom_lc" && ($req_port eq '' || $req_port !~ /\A(?:80|443)\z/ || $req_host !~ /\Q$dom_lc\E\z/)) {
+            $self->{matched_lines}++;
+            return $self->_dispatch_block(
+                $entry,
+                { rule => 'open-proxy-relay', type => 'open_proxy', path => $norm_path_pre },
+                bypass_threshold => 1, raw_line => $line, source_path => $source_path,
+            );
+        }
+    }
+
+    # 1c. Direct-to-IP Raw-Scanner Detection (opt-in: hitting bare server IP without valid Host, #1179)
+    if (TrapGuard::Config::to_bool($self->{config}{direct_ip_scan_enabled})
+        && defined $entry->{domain} && defined TrapGuard::IP::ipv4_to_u32($entry->{domain})
+        && ($entry->{status} || 0) >= 400)
+    {
+        $self->{matched_lines}++;
+        return $self->_dispatch_block(
+            $entry,
+            { rule => 'direct-ip-raw-scan', type => 'direct_ip_scan', path => $norm_path_pre },
+            bypass_threshold => 0, raw_line => $line, source_path => $source_path,
+        );
     }
 
     # Fast path: check rules (path, query-string, JA3/JA4, method/status scopes, and scanner User-Agent) reusing pre-normalized path!
@@ -799,6 +885,41 @@ sub process_line {
                 delete $self->{_crash_fuzz}{$entry->{ip}};
                 $is_burst = 1;
                 $match = { rule => "crash-fuzz-burst:${cnt}-paths/60s", type => 'crash_fuzz', path => $norm_path_pre };
+            }
+        }
+
+        # 2s. WebSocket Handshake Flood Detector (101/400 storms on /ws or /socket.io) (#721, #1195)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{ws_flood_enabled})
+            && (($entry->{status} || 0) == 101 || ($entry->{status} || 0) == 400)
+            && $norm_path_pre =~ m{\A(?:/ws|/websocket|/socket\.io)\b}i)
+        {
+            my $arr = $self->{_ws_flood}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            my $lim = int($self->{config}{ws_flood_threshold} || 25);
+            if (scalar(@{$arr}) >= $lim) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_ws_flood}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "ws-flood:${cnt}/60s", type => 'ws_flood', path => $norm_path_pre };
+            }
+        }
+
+        # 2t. Headless-Scraper Sequential Pagination Velocity Detector (?page=N > 60/min) (#1163)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{pagination_scrape_enabled})
+            && ($entry->{target} // '') =~ /[?&](?:page|paged|p)=(\d{1,6})\b/i)
+        {
+            my $pg = int($1);
+            my $ps = $self->{_page_scrape}{$entry->{ip}} ||= { pages => {}, last_ts => $now };
+            $ps->{last_ts} = $now;
+            $ps->{pages}{$pg} = $now;
+            for my $k (keys %{$ps->{pages}}) { delete $ps->{pages}{$k} if ($now - $ps->{pages}{$k}) > 60; }
+            my $lim = int($self->{config}{pagination_scrape_threshold} || 60);
+            if (scalar(keys %{$ps->{pages}}) >= $lim) {
+                my $cnt = scalar(keys %{$ps->{pages}});
+                delete $self->{_page_scrape}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "pagination-scrape:${cnt}-pages/60s", type => 'pagination_scrape', path => $norm_path_pre };
             }
         }
 
@@ -1184,6 +1305,60 @@ sub process_line {
 sub _dispatch_block {
     my ($self, $entry, $match, %opts) = @_;
     my $now = CORE::time();
+
+    # Auto-quarantine guard: if a static rule triggers >5% of >=200 total requests in 5 min, quarantine it (#1146)
+    if (TrapGuard::Config::to_bool($self->{config}{auto_quarantine_rules}) && defined $match->{rule} && !$opts{bypass_threshold}) {
+        my $rq = $self->{_rule_quarantine}{$match->{rule}};
+        if (defined $rq && $rq > $now) {
+            return { ok => 1, status => 'quarantined_rule', rule => $match->{rule} };
+        }
+        my $qw = $self->{_quar_win} ||= { start => $now, total => 0, by_rule => {} };
+        if (($now - $qw->{start}) > 300) {
+            $qw->{start} = $now; $qw->{total} = 0; $qw->{by_rule} = {};
+        }
+        $qw->{by_rule}{$match->{rule}}++;
+        my $tot_seen = $self->{processed_lines} - ($self->{_quar_base_lines} // 0);
+        if ($tot_seen >= 200 && ($qw->{by_rule}{$match->{rule}} / $tot_seen) > 0.05) {
+            $self->{_rule_quarantine}{$match->{rule}} = $now + 3600;
+            $self->log_msg('warn', "AUTO-QUARANTINE: rule '$match->{rule}' exceeded 5% traffic rate; quarantined for 1h");
+            return { ok => 1, status => 'quarantined_rule', rule => $match->{rule} };
+        }
+    }
+
+    # Pre-ban sanity check: refuse to ban >max_domain_ban_pct% of unique hourly visitors on a single domain (#1235)
+    my $max_dom_pct = int($self->{config}{max_domain_ban_pct} || 0);
+    if ($max_dom_pct > 0 && defined $entry->{domain} && $entry->{domain} ne '' && $entry->{domain} ne 'unknown') {
+        my $dv = $self->{_dom_visitors}{$entry->{domain}} ||= { start => $now, seen => {}, banned => {} };
+        if (($now - $dv->{start}) >= 3600) { $dv->{start} = $now; $dv->{seen} = {}; $dv->{banned} = {}; }
+        $dv->{seen}{$entry->{ip}} = 1;
+        my $tot_v = scalar(keys %{$dv->{seen}});
+        my $ban_v = scalar(keys %{$dv->{banned}});
+        if ($tot_v >= 20 && (($ban_v + 1) * 100 / $tot_v) > $max_dom_pct) {
+            $self->{protected_skips}++;
+            return { ok => 1, status => 'protected', reason => 'domain_ban_pct_guard', ip => $entry->{ip} };
+        }
+        $dv->{banned}{$entry->{ip}} = 1;
+    }
+
+    # Ban-rate anomaly auto-brake: if hourly bans jump >= 10x above rolling baseline (min 100), auto-switch to dry-run (#1082)
+    if (TrapGuard::Config::to_bool($self->{config}{anomaly_autobrake_enabled}) && !TrapGuard::Config::to_bool($self->{config}{dry_run})) {
+        my $ab = $self->{_autobrake} ||= { hour_start => $now, count => 0, baseline => 10 };
+        if (($now - $ab->{hour_start}) >= 3600) {
+            $ab->{baseline}   = $ab->{count} > 0 ? ($ab->{baseline} * 0.7 + $ab->{count} * 0.3) : $ab->{baseline};
+            $ab->{hour_start} = $now;
+            $ab->{count}      = 0;
+        }
+        $ab->{count}++;
+        if ($ab->{count} >= 100 && $ab->{baseline} > 0 && $ab->{count} >= ($ab->{baseline} * 10)) {
+            $self->{config}{dry_run} = JSON::PP::true;
+            $self->log_msg('error', "ANOMALY AUTO-BRAKE TRIPPED: $ab->{count} bans this hour (>=10x baseline); switched to DRY-RUN automatically");
+            $self->_send_webhook_async('circuit_breaker', {
+                title   => 'TrapGuard Anomaly Auto-Brake Tripped',
+                message => "Switched to DRY-RUN after $ab->{count} bans/hour (>=10x baseline).",
+            });
+            return { ok => 1, status => 'autobrake_dry_run', ip => $entry->{ip} };
+        }
+    }
 
     # Check IP protections (loopback, private, server IPs, allowlist, per-domain allowlist, CSF lists, Cloudflare, CDN/webhooks)
     my ($protected, $reason) = $self->{ip_guard}->is_protected($entry->{ip}, $entry->{domain});
@@ -2302,6 +2477,9 @@ sub run {
 
     $self->sd_notify("STOPPING=1\nSTATUS=Stopping cleanly");
     $self->log_msg('info', "TrapGuard daemon stopping cleanly (PID=$$)");
+    if ($self->{fw}) {
+        $self->{fw}->save_cooldowns(File::Spec->catfile($self->{paths}{data_dir}, 'cooldowns.json'));
+    }
     if ($self->{watcher}) {
         if (TrapGuard::Config::to_bool($self->{config}{persist_offsets})) {
             $self->{watcher}->save_offsets($self->{paths}{offsets_file});

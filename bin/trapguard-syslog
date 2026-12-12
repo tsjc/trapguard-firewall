@@ -1,0 +1,67 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use FindBin qw($RealBin);
+use lib "$RealBin/../lib", '/usr/local/trapguard/lib';
+use Getopt::Long qw(GetOptions);
+use IO::Socket::INET ();
+use TrapGuard::Config ();
+use TrapGuard::Daemon ();
+
+# Zero-dependency Syslog UDP listener & systemd journald pipe adapter (#82)
+# Examples:
+#   journalctl -u nginx -f -o cat | trapguard-syslog --stdin
+#   trapguard-syslog --host 127.0.0.1 --port 5514
+
+my $opt_stdin = 0;
+my $opt_host  = '127.0.0.1';
+my $opt_port  = 5514;
+my $opt_help  = 0;
+
+GetOptions(
+    'stdin'  => \$opt_stdin,
+    'host=s' => \$opt_host,
+    'port=i' => \$opt_port,
+    'help|h' => \$opt_help,
+) or die "Usage: trapguard-syslog [--stdin | --host 127.0.0.1 --port 5514]\n";
+
+if ($opt_help) {
+    print "TrapGuard Syslog / Journald Adapter\nUsage: trapguard-syslog [--stdin | --host ADDR --port N]\n";
+    exit 0;
+}
+
+my $daemon = TrapGuard::Daemon->new(foreground => 1);
+my $running = 1;
+$SIG{INT} = $SIG{TERM} = sub { $running = 0; };
+
+sub _strip_syslog_pri {
+    my ($ln) = @_;
+    $ln =~ s/\A<\d{1,3}>//;
+    $ln =~ s/\A[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\S+\s+\S+?:\s*//;
+    return $ln;
+}
+
+if ($opt_stdin) {
+    while ($running && defined(my $line = <STDIN>)) {
+        $daemon->process_line(_strip_syslog_pri($line), 'journald-stdin');
+    }
+    exit 0;
+}
+
+my $sock = IO::Socket::INET->new(
+    LocalAddr => $opt_host,
+    LocalPort => $opt_port,
+    Proto     => 'udp',
+    ReuseAddr => 1,
+) or die "Cannot bind UDP $opt_host:$opt_port: $!\n";
+
+while ($running) {
+    my $pkt = '';
+    my $peer = $sock->recv($pkt, 8192);
+    next unless defined $peer && length($pkt);
+    for my $ln (split /\r?\n/, $pkt) {
+        next unless $ln =~ /\S/;
+        $daemon->process_line(_strip_syslog_pri($ln), 'syslog-udp');
+    }
+}
+exit 0;

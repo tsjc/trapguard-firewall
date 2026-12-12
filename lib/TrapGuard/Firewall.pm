@@ -1234,6 +1234,71 @@ sub push_caddy_admin_api {
     return { ok => ($res->{success} ? 1 : 0), status => $res->{status} };
 }
 
+# Watchdog self-test verifying firewall subprocess responds cleanly without hanging (#327)
+sub health_probe {
+    my ($self) = @_;
+    my $d = $self->{driver};
+    return { ok => 1, driver => $d, message => 'noop healthy' } if $d eq 'noop' || $self->{dry_run};
+    my ($rc, $out) = (0, '');
+    if ($d eq 'nftables' && defined $self->{nft_bin}) {
+        ($rc, $out) = $self->_run_tool($self->{nft_bin}, 'list', 'tables');
+    }
+    elsif ($d eq 'iptables' && defined $self->{iptables_bin}) {
+        ($rc, $out) = $self->_run_tool($self->{iptables_bin}, '-S', 'INPUT', '-w', '3');
+    }
+    elsif ($d eq 'ipset' && defined $self->{ipset_bin}) {
+        ($rc, $out) = $self->_run_tool($self->{ipset_bin}, 'list', '-n');
+    }
+    elsif ($d eq 'pf' && defined $self->{pf_bin}) {
+        ($rc, $out) = $self->_run_tool($self->{pf_bin}, '-t', 'trapguard', '-T', 'show');
+    }
+    elsif ($d eq 'csf' && -x $self->{csf_bin}) {
+        ($rc, $out) = $self->_run_csf_tool('-v');
+    }
+    else {
+        return { ok => ($self->is_available() ? 1 : 0), driver => $d, message => 'binary presence check' };
+    }
+    return { ok => ($rc == 0 ? 1 : 0), driver => $d, rc => $rc, message => substr(($out || 'ok'), 0, 120) };
+}
+
+# OPNsense alias REST API push helper (#1262)
+sub push_opnsense_alias {
+    my ($self, $ip, %opts) = @_;
+    my ($url, $key, $sec) = ($opts{api_url} || '', $opts{api_key} || '', $opts{api_secret} || '');
+    return { ok => 0, message => 'OPNsense api_url/api_key/api_secret required' } if $url eq '' || $key eq '' || $sec eq '';
+    $url =~ s{/+\z}{};
+    my $alias = $opts{alias} || 'trapguard';
+    require HTTP::Tiny;
+    require MIME::Base64;
+    my $auth = 'Basic ' . MIME::Base64::encode_base64("$key:$sec", '');
+    my $res = HTTP::Tiny->new(timeout => 5, verify_SSL => 0)->post(
+        "$url/api/firewall/alias_util/add/$alias",
+        {
+            headers => { Authorization => $auth, 'Content-Type' => 'application/json' },
+            content => TrapGuard::Config::json_codec(0)->encode({ address => $ip }),
+        },
+    );
+    return { ok => ($res->{success} ? 1 : 0), status => $res->{status} };
+}
+
+# OpenLiteSpeed / LiteSpeed Enterprise native .htaccess Require-not-ip exporter (#1267)
+sub export_litespeed_deny {
+    my ($self, $out_file) = @_;
+    my $dump = $self->dump_state();
+    my @ips = map { $_->{ip} } @{$dump->{bans} || []};
+    my @lines = (
+        '# BEGIN TrapGuard LiteSpeed Deny',
+        '<RequireAll>',
+        '    Require all granted',
+        (map { "    Require not ip $_" } @ips),
+        '</RequireAll>',
+        '# END TrapGuard LiteSpeed Deny',
+    );
+    my $txt = join("\n", @lines) . "\n";
+    TrapGuard::Config::write_file_atomic($out_file, $txt, 0644) if defined $out_file && $out_file ne '';
+    return ($txt, scalar(@ips));
+}
+
 sub push_mikrotik_api {
     my ($self, $ip, %opts) = @_;
     my $url  = $opts{router_url} || '';
@@ -1554,6 +1619,39 @@ sub _run_tool {
 # ---------------------------------------------------------------------------
 # iptables temporary-ban state persistence
 # ---------------------------------------------------------------------------
+
+sub save_cooldowns {
+    my ($self, $file) = @_;
+    $file ||= File::Spec->catfile(TrapGuard::Config::default_paths()->{data_dir}, 'cooldowns.json');
+    my $now = CORE::time();
+    my $ttl = $self->{cooldown_sec} || 3600;
+    my %fresh;
+    for my $ip (keys %{$self->{_cooldown} || {}}) {
+        my $ts = int($self->{_cooldown}{$ip} || 0);
+        $fresh{$ip} = $ts if ($now - $ts) < $ttl;
+    }
+    eval { TrapGuard::Config::write_file_atomic($file, TrapGuard::Config::json_codec(0)->encode(\%fresh) . "\n", 0600); };
+    return scalar(keys %fresh);
+}
+
+sub load_cooldowns {
+    my ($self, $file) = @_;
+    $file ||= File::Spec->catfile(TrapGuard::Config::default_paths()->{data_dir}, 'cooldowns.json');
+    return 0 unless defined $file && -f $file;
+    my $obj = eval { TrapGuard::Config::json_codec(0)->decode(TrapGuard::Config::read_text_file($file)) };
+    return 0 unless ref($obj) eq 'HASH';
+    my $now = CORE::time();
+    my $ttl = $self->{cooldown_sec} || 3600;
+    my $loaded = 0;
+    for my $ip (keys %{$obj}) {
+        my $ts = int($obj->{$ip} || 0);
+        if (($now - $ts) < $ttl) {
+            $self->{_cooldown}{$ip} = $ts;
+            $loaded++;
+        }
+    }
+    return $loaded;
+}
 
 sub _load_iptables_state {
     my ($self) = @_;

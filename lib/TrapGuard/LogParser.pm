@@ -73,6 +73,16 @@ sub parse_line {
     # Skip W3C comment header lines early
     return undef if substr($line, 0, 1) eq '#';
 
+    # Fast short-circuit on internal loopback healthcheck lines before regex/hash allocation (#1036)
+    if ((substr($line, 0, 10) eq '127.0.0.1 ' || substr($line, 0, 4) eq '::1 ')
+        && (index($line, '"GET /healthz ') >= 0 || index($line, '"GET /ping ') >= 0 || index($line, '"GET /server-status ') >= 0))
+    {
+        return undef;
+    }
+
+    # Cheap index() pre-screen: valid HTTP access/proxy lines always contain a space and quote (except IIS W3C) (#1043)
+    return undef if index($line, ' ') < 0;
+
     # IIS W3C Extended log format (YYYY-MM-DD HH:MM:SS s-ip cs-method cs-uri-stem cs-uri-query ...)
     if ($line =~ /\A\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+/ && $line =~ $RE_IIS_W3C) {
         my ($ts, $m, $stem, $qs, $raw_ip, $ua, $st) = ($1, $2, $3, $4, $5, $6, $7);

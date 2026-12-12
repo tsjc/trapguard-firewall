@@ -1,5 +1,24 @@
 # Changelog
 
+## v6.6.0 — 2026-12-12 ("Syslog/Journald Adapter, Decoy Rotation & AI Canary, Zero-Day Spikes & UDM/HEC")
+
+### Ingestion, Honeypot & Engine Hardening
+- **Syslog UDP & `journald` Stdin Pipe Adapter (`bin/trapguard-syslog`):** Pure-Perl UDP syslog receiver and `journalctl -f | trapguard-syslog --stdin` adapter feeding directly into `TrapGuard::Daemon`.
+- **Honeypot Rotation, Integrity Watchdog & AI Canary (`Honeypot.pm`, `Daemon.pm`):** Added `rotate_marker` with configurable grace window (`honeypot_prev_marker`/`honeypot_prev_until`), `verify_integrity` watchdog, invisible CSS honeypot field, and invisible LLM prompt-injection canary comment.
+- **Safety & SIEM (`Config.pm`, `Daemon.pm`, `Firewall.pm`, `RuleEngine.pm`):** Added strict `decode_json_safe` (size/depth/NUL guard), `format_udm` (Google Chronicle UDM), `push_splunk_hec`, ban-rate anomaly auto-brake (`anomaly_autobrake_enabled`), open-proxy absolute-URI relay & direct-to-IP raw-scanner detectors, `Firewall::health_probe`, `push_opnsense_alias`, `export_litespeed_deny`, and `RuleEngine::suggest_rule_from_url`.
+- **Master Intelligence (`MasterStore.pm`):** Added fleet-wide zero-day URI spike detector & candidate-rule generator (`detect_zeroday_uri_spikes`), tiered read-only API keys (`mint_api_key`/`verify_api_key`), time-weighted reputation quota bonuses (`effective_node_quotas`), and **42 automated TAP test suites (1,670+ assertions, including a 500-URL benign crawl zero-FP gate)**.
+
+## v6.5.0 — 2026-12-12 ("UDP DNSBL Responder, IPv6 Prefix Trie, TAXII 2.1, Master Hygiene & Zero-FP Safety")
+
+### DNSBL, IPv6 Trie & Query De-Obfuscation
+- **Lightweight UDP DNSBL / RBL Responder (`bin/trapguard-dnsbl`):** Zero-dependency RFC 1035 UDP responder answering `<d.c.b.a>.bl.trapguardfirewall.com` A (`127.0.0.2`) and TXT queries directly from `master_blacklist.json`.
+- **IPv6 & Allowlist Hardening (`IP.pm`):** Added 128-bit binary prefix trie (`compile_ipv6_trie`/`lookup_ipv6_trie`), automatic server IPv6 `/64` self-protection, and `prune_expired_allowlist` (`trapguard-ctl prune-allowlist`).
+- **Rule & Parser Speedups (`RuleEngine.pm`, `LogParser.pm`, `Firewall.pm`):** Added `\u00XX` + Base64 query payload de-obfuscation, category slug migration (`migrate_category_slug`), loopback `/healthz` parser short-circuit, and firewall cooldown persistence (`save_cooldowns`/`load_cooldowns`) across restarts.
+
+### Behavioral Safety, Master Hygiene, TAXII 2.1 & CLI
+- **Daemon Safety (`Daemon.pm`):** Added WebSocket handshake flood (`ws-flood`), headless pagination velocity scraper (`pagination-scrape`), >5% traffic rule auto-quarantine (`auto_quarantine_rules`), and per-domain hourly visitor ban-rate guard (`max_domain_ban_pct`).
+- **Master & CLI (`MasterStore.pm`, `website/index.php`, `bin/trapguard-ctl`):** Added TAXII 2.1 discovery & collections (`/taxii2/`, `/taxii2/api/collections/`), trust auto-promotion (`auto_promote_eligible_tokens`), GDPR daily log retention purge (`purge_old_daily_logs`), weekly nonce/rate-limit hygiene (`run_data_hygiene`), fleet version/rules compliance audit (`fleet_compliance_audit`), token >180d rotation reminder in `doctor`, `trapguard-ctl learn`, `trapguard-ctl scan-uploads`, and **41 automated TAP test suites (1,640+ assertions passing)**.
+
 ## v6.4.0 — 2026-12-11 ("eBPF/XDP, BGP/ExaBGP, TOTP 2FA & RBAC, Aho-Corasick/Bloom, Fleet & Packaging")
 
 ### Zero-Dependency Cryptography, Performance & Kernel Defense

@@ -9,7 +9,21 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '6.4.0';
+our $VERSION = '6.6.0';
+
+# Strict JSON decode guard enforcing max payload size, control-char hygiene & max nesting depth (#873, #888)
+sub decode_json_safe {
+    my ($raw, %opts) = @_;
+    my $max_bytes = int($opts{max_bytes} || 262144);
+    my $max_depth = int($opts{max_depth} || 32);
+    return (undef, 'Empty JSON payload') unless defined $raw && $raw ne '';
+    return (undef, "Payload exceeds ${max_bytes}-byte limit") if length($raw) > $max_bytes;
+    return (undef, 'Payload contains forbidden NUL control byte') if index($raw, "\x00") >= 0;
+    my $codec = JSON::PP->new->utf8->max_depth($max_depth);
+    my $obj = eval { $codec->decode($raw) };
+    return (undef, "Invalid JSON: $@") if $@ || !defined $obj;
+    return ($obj, undef);
+}
 
 my $_JSON_FAST;
 my $_JSON_PRETTY;
@@ -178,6 +192,13 @@ sub defaults {
         splunk_hec_url               => '',
         splunk_hec_token             => '',
         ui_locale                    => 'en',
+        ws_flood_enabled             => JSON::PP::true,
+        ws_flood_threshold           => 25,
+        pagination_scrape_enabled    => JSON::PP::true,
+        pagination_scrape_threshold  => 60,
+        max_domain_ban_pct           => 0,
+        gdpr_retention_days          => 0,
+        zero_knowledge_nodes         => JSON::PP::false,
         anomaly_autobrake_enabled    => JSON::PP::false,
         max_active_firewall_rules    => 0,
         ignore_paths                 => [],
@@ -214,6 +235,11 @@ sub defaults {
         hooks_enabled                => JSON::PP::true,
         honeypot_enabled        => JSON::PP::true,
         honeypot_marker         => '',
+        honeypot_prev_marker    => '',
+        honeypot_prev_until     => 0,
+        ban_ports               => '',
+        open_proxy_relay_enabled => JSON::PP::true,
+        direct_ip_scan_enabled   => JSON::PP::false,
         ignore_status_codes     => [],
         watch_dirs             => [
             '/etc/apache2/logs/domlogs',

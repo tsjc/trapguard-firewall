@@ -1,0 +1,110 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use FindBin qw($RealBin);
+use lib "$RealBin/../lib", '/usr/local/trapguard/lib';
+use Getopt::Long qw(GetOptions);
+use IO::Socket::INET ();
+use Socket qw(inet_aton);
+use TrapGuard::Config ();
+use TrapGuard::MasterStore ();
+
+# Zero-dependency lightweight RFC 1035 UDP DNSBL / RBL responder daemon.
+# Answers <d.c.b.a>.<zone> A queries with 127.0.0.2 (and TXT reason) for active blocked IPs,
+# or NXDOMAIN for clean IPs.
+
+my $opt_host     = '127.0.0.1';
+my $opt_port     = 5353;
+my $opt_zone     = 'bl.trapguardfirewall.com';
+my $opt_data_dir = $ENV{TRAPGUARD_MASTER_DATA_DIR} || '/var/lib/trapguard-master';
+my $opt_help     = 0;
+
+GetOptions(
+    'host=s'     => \$opt_host,
+    'port=i'     => \$opt_port,
+    'zone=s'     => \$opt_zone,
+    'data-dir=s' => \$opt_data_dir,
+    'help|h'     => \$opt_help,
+) or die "Usage: trapguard-dnsbl [--host 127.0.0.1] [--port 5353] [--zone bl.trapguardfirewall.com] [--data-dir DIR]\n";
+
+if ($opt_help) {
+    print "TrapGuard DNSBL / RBL Responder\nUsage: trapguard-dnsbl [--host ADDR] [--port N] [--zone ZONE] [--data-dir DIR]\n";
+    exit 0;
+}
+
+$opt_zone = lc($opt_zone);
+$opt_zone =~ s/\.\z//;
+
+my $store = TrapGuard::MasterStore->new(data_dir => $opt_data_dir);
+my $sock  = IO::Socket::INET->new(
+    LocalAddr => $opt_host,
+    LocalPort => $opt_port,
+    Proto     => 'udp',
+    ReuseAddr => 1,
+) or die "Cannot bind UDP $opt_host:$opt_port: $!\n";
+
+my $running = 1;
+$SIG{INT} = $SIG{TERM} = sub { $running = 0; };
+
+sub _decode_qname {
+    my ($pkt, $off) = @_;
+    my @labels;
+    my $len = length($pkt);
+    while ($off < $len) {
+        my $l = ord(substr($pkt, $off, 1));
+        $off++;
+        last if $l == 0;
+        return (undef, $off) if $l > 63 || ($off + $l) > $len;
+        push @labels, substr($pkt, $off, $l);
+        $off += $l;
+    }
+    return (lc(join('.', @labels)), $off);
+}
+
+sub _build_response {
+    my ($pkt, $store_ref, $zone) = @_;
+    return undef if length($pkt) < 12;
+    my ($id, $flags, $qdcount) = unpack('nnn', substr($pkt, 0, 6));
+    return undef unless $qdcount >= 1;
+    my ($qname, $qend) = _decode_qname($pkt, 12);
+    return undef unless defined $qname && ($qend + 4) <= length($pkt);
+    my ($qtype, $qclass) = unpack('nn', substr($pkt, $qend, 4));
+    my $question = substr($pkt, 12, ($qend + 4) - 12);
+
+    my ($listed, $rec) = (0, undef);
+    if ($qname =~ /\A(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\Q$zone\E\z/) {
+        my $ip = "$4.$3.$2.$1";
+        my $lu = $store_ref->lookup_ip($ip, 1);
+        if ($lu && $lu->{found} && ($lu->{summary}{status} // '') eq 'blocked') {
+            $listed = 1;
+            $rec    = $lu->{summary};
+        }
+    }
+
+    if (!$listed) {
+        # QR=1, AA=1, RCODE=3 (NXDOMAIN)
+        return pack('nnnnnn', $id, 0x8403, 1, 0, 0, 0) . $question;
+    }
+
+    my $ans = '';
+    if ($qtype == 16) {    # TXT
+        my $txt = sprintf('TrapGuard Listed: risk=%d/100 rule=%s', int($rec->{risk_score} || 80), ($rec->{last_reason} // 'probe'));
+        $txt = substr($txt, 0, 200);
+        my $rdata = chr(length($txt)) . $txt;
+        $ans = pack('nnnNn', 0xC00C, 16, 1, 60, length($rdata)) . $rdata;
+    }
+    else {                 # A (127.0.0.2)
+        my $rdata = inet_aton('127.0.0.2');
+        $ans = pack('nnnNn', 0xC00C, 1, 1, 60, 4) . $rdata;
+    }
+    return pack('nnnnnn', $id, 0x8400, 1, 1, 0, 0) . $question . $ans;
+}
+
+while ($running) {
+    my $pkt = '';
+    my $peer = $sock->recv($pkt, 512);
+    next unless defined $peer && length($pkt) >= 12;
+    my $resp = _build_response($pkt, $store, $opt_zone);
+    $sock->send($resp, 0, $peer) if defined $resp;
+}
+exit 0;

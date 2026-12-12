@@ -994,6 +994,66 @@ sub lookup_ipv4_table {
     return 0;
 }
 
+# 128-bit prefix trie for fast IPv6 CIDR matching across 10,000+ ranges (#1016)
+sub compile_ipv6_trie {
+    my ($cidrs) = @_;
+    my $root = {};
+    for my $c (@{$cidrs || []}) {
+        my $p = ref($c) eq 'HASH' ? $c : parse_cidr($c);
+        next unless defined $p && $p->{family} == 6;
+        my $bits = substr(unpack('B128', $p->{network}), 0, $p->{prefix});
+        my $node = $root;
+        for (my $i = 0; $i < length($bits); $i++) {
+            last if $node->{match};
+            my $b = substr($bits, $i, 1);
+            $node = ($node->{$b} ||= {});
+        }
+        $node->{match} = 1;
+    }
+    return $root;
+}
+
+sub lookup_ipv6_trie {
+    my ($root, $ip) = @_;
+    return 0 unless ref($root) eq 'HASH';
+    my ($fam, $packed) = pack_ip($ip);
+    return 0 unless defined $fam && $fam == 6;
+    my $bits = unpack('B128', $packed);
+    my $node = $root;
+    return 1 if $node->{match};
+    for (my $i = 0; $i < 128; $i++) {
+        my $b = substr($bits, $i, 1);
+        $node = $node->{$b} or return 0;
+        return 1 if $node->{match};
+    }
+    return 0;
+}
+
+# Automatically prune expired temporary allowlist entries (# expires:YYYY-MM-DD) from allowlist.conf (#548)
+sub prune_expired_allowlist {
+    my ($file, $now) = @_;
+    return 0 unless defined $file && $file ne '' && -f $file;
+    $now ||= CORE::time();
+    require TrapGuard::Config;
+    my $txt = TrapGuard::Config::read_text_file($file);
+    my (@kept, $pruned);
+    $pruned = 0;
+    for my $ln (split /\r?\n/, $txt) {
+        if ($ln =~ /(#.*)\z/) {
+            my $exp = _parse_expiry_comment($1);
+            if (defined $exp && $exp <= $now) {
+                $pruned++;
+                next;
+            }
+        }
+        push @kept, $ln;
+    }
+    if ($pruned > 0) {
+        TrapGuard::Config::write_file_atomic($file, join("\n", @kept) . "\n", 0640);
+    }
+    return $pruned;
+}
+
 sub dedupe_cidrs {
     my ($list) = @_;
     return [] unless ref($list) eq 'ARRAY';
@@ -1222,6 +1282,14 @@ sub _load_server_ips {
             next unless defined $norm && !$seen{$norm}++;
             my $c = parse_cidr($norm);
             push @cidrs, $c if $c;
+            # Auto-protect multi-homed server's own public IPv6 /64 allocation (#542, #1227)
+            if (index($norm, ':') >= 0 && $norm !~ /\A(?:::1\z|fe80:|fc|fd)/i) {
+                my $p64 = ipv6_prefix64($norm);
+                if (defined $p64 && !$seen{$p64}++) {
+                    my $c64 = parse_cidr($p64);
+                    push @cidrs, $c64 if $c64;
+                }
+            }
         }
     }
 

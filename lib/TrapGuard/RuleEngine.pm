@@ -203,8 +203,9 @@ my $MAX_EVAL_UA_LEN    = 512;
 sub _percent_decode {
     my ($s) = @_;
     return '' unless defined $s && $s ne '';
-    # Decode nginx-style \xHH escapes in addition to %HH percent-encoding
-    $s =~ s/\\x([0-9A-Fa-f]{2})/chr(hex($1))/ge if index($s, '\\x') >= 0;
+    # Decode \u00XX JSON/JS Unicode escapes and nginx-style \xHH escapes
+    $s =~ s/\\u00([0-9A-Fa-f]{2})/chr(hex($1))/ge if index($s, '\\u00') >= 0;
+    $s =~ s/\\x([0-9A-Fa-f]{2})/chr(hex($1))/ge   if index($s, '\\x') >= 0;
     for (1 .. 2) {
         last unless index($s, '%') >= 0;
         my $decoded = $s;
@@ -228,7 +229,31 @@ sub extract_query_string {
     my $qs = substr($raw, $qpos + 1);
     $qs =~ s/#.*\z//;
     $qs =~ tr/+/ /;
-    return _percent_decode($qs);
+    my $dec = _percent_decode($qs);
+    # Best-effort base64 payload de-obfuscation for long encoded parameter values (#739)
+    if ($dec =~ /(?:^|&)[A-Za-z0-9_\-]+=([A-Za-z0-9+\/]{16,128}={0,2})(?:&|\z)/) {
+        require MIME::Base64;
+        my $b64 = eval { MIME::Base64::decode_base64($1) };
+        if (defined $b64 && $b64 ne '' && $b64 =~ /\A[\x20-\x7e\t\r\n]+\z/) {
+            $dec .= ' ' . $b64;
+        }
+    }
+    return $dec;
+}
+
+my %CATEGORY_MIGRATIONS = (
+    'secrets'        => 'env_secrets',
+    'ai_bots'        => 'ai_scrapers',
+    'scanners'       => 'offensive_scanners',
+    'webshells'      => 'cve_webshells',
+    'sql_dumps'      => 'db_dumps',
+);
+
+sub migrate_category_slug {
+    my ($slug) = @_;
+    return '' unless defined $slug;
+    my $s = lc($slug);
+    return $CATEGORY_MIGRATIONS{$s} // $s;
 }
 
 sub normalize_url_path {
@@ -1397,6 +1422,22 @@ sub audit_rules {
         errors     => $errors,
         warnings   => \@warnings,
     };
+}
+
+# Visual/CLI rule authoring helper translating a sample attacker URL into a minimal safe rule (#1132)
+sub suggest_rule_from_url {
+    my ($sample_url) = @_;
+    return (undef, 'Empty URL') unless defined $sample_url && $sample_url ne '';
+    my ($norm, $base) = normalize_url_path($sample_url);
+    my $qs = extract_query_string($sample_url);
+    if ($qs ne '' && $qs =~ /(union\s+select|jndi:|php:\/\/filter|<script|169\.254\.169\.254)/i) {
+        return ('query:regex:' . quotemeta($1), 'Suggested query-string exploit rule');
+    }
+    return (undef, 'Refusing to generate catch-all rule for root path "/"') if $norm eq '/' || $norm eq '/index.php' || $norm eq '/index.html';
+    if ($norm =~ m{\A/(\.[a-z0-9_\-]+)/}i) {
+        return ("/$1/", "Suggested hidden-directory prefix rule for $norm");
+    }
+    return ($norm, "Suggested exact path rule for $norm");
 }
 
 sub audit_exclusions_conflicts {
