@@ -7,6 +7,8 @@ declare(strict_types=1);
  */
 require_once __DIR__ . '/../website/lib/Store.php';
 
+use TrapGuard\Store;
+
 $tmp = sys_get_temp_dir() . '/tg-php-smoke-' . getmypid();
 @mkdir($tmp, 0700, true);
 $store = new Store($tmp);
@@ -21,15 +23,26 @@ $assert(Store::ruleMatchesEvent('/.env # ttl=3600 cve=CVE-2024-0001', '/.env', '
 $assert(Store::ruleMatchesEvent('ua:Nuclei # mitre=T1595', '/', 'Nuclei - Open-source project'), 'ruleMatchesEvent matches ua: rule with metadata');
 $assert(Store::normalizeUrlPath('/a//b/../.env') === '/a/.env', 'normalizeUrlPath collapses traversal');
 
-$tok = $store->createToken('php-smoke-node');
-$auth = $store->authenticateToken($tok['token']);
-$settings = $store->getSettings();
-$ex = '45.9.20.44 - - [12/Dec/2026:12:00:00 +0000] "GET /probe HTTP/1.1" 404 100 "-" "Bot"';
-foreach (['error-ratio:95pct-30/60s', 'verb-fuzzer:4-methods/15s', 'cloud-key-harvest', 'git-repo-dump', 'rag-html-scrape:30/60s'] as $rule) {
+$reg  = $store->registerServerToken(['server_name' => 'php-smoke-node'], '198.51.100.10', true, true);
+$tok  = (string)($reg['token'] ?? '');
+$assert($tok !== '', 'registerServerToken minted server token');
+$auth = $store->authenticateAgent($tok, '198.51.100.10', '', false);
+$assert(!empty($auth['ok']), 'authenticateAgent verified token (' . ($auth['error'] ?? '') . ')');
+$settings = $store->getSecuritySettings();
+
+$cases = [
+    ['error-ratio:95pct-30/60s', 'GET',  '/probe',           404],
+    ['verb-fuzzer:4-methods/15s','POST', '/probe',           404],
+    ['cloud-key-harvest',        'GET',  '/.aws/credentials',404],
+    ['git-repo-dump:2/60s',      'GET',  '/.git/HEAD',       404],
+    ['rag-html-scrape:100/60s',  'GET',  '/docs/page-1',     200],
+];
+foreach ($cases as [$rule, $meth, $path, $st]) {
+    $ex = sprintf('45.9.20.44 - - [12/Dec/2026:12:00:00 +0000] "%s %s HTTP/1.1" %d 100 "-" "Bot"', $meth, $path, $st);
     [$ok, $err] = $store->verifyEventEvidence([
-        'ip' => '45.9.20.44', 'rule' => $rule, 'method' => 'GET', 'path' => '/probe',
-        'status' => 404, 'user_agent' => 'Bot', 'source' => 'logwatcher',
-        'log_excerpt' => $ex, 'log_hash' => hash('sha256', $ex),
+        'ip' => '45.9.20.44', 'rule' => $rule, 'method' => $meth, 'path' => $path,
+        'status' => $st, 'user_agent' => 'Bot', 'source' => 'logwatcher',
+        'log_excerpt' => $ex, 'log_source_hash' => hash('sha256', 'access_log'),
     ], $auth, $settings);
     $assert($ok, "verifyEventEvidence accepts v6.9 behavioral rule $rule ($err)");
 }
