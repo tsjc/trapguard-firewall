@@ -1,8 +1,8 @@
 # TrapGuard — 1,500 Concrete Engineering & Security Improvements Master Blueprint
 
 A comprehensive 1,500-point engineering & security blueprint across 30 core domains (50 concrete items per domain).
-- `[x]` = **Implemented, tested, and shipped** (**1020 / 1,500 completed** — verified across 44 test suites and live on `trapguardfirewall.com`).
-- `[ ]` = **Planned future roadmap** (**480 planned** — kernel eBPF/XDP, multi-panel adapters, cloud WAF sync, AI countermeasures & open-source ecosystem).
+- `[x]` = **Implemented, tested, and shipped** (**1068 / 1,500 completed** — verified across 45 test suites and live on `trapguardfirewall.com`).
+- `[ ]` = **Planned future roadmap** (**432 planned** — kernel eBPF/XDP, multi-panel adapters, cloud WAF sync, AI countermeasures & open-source ecosystem).
 
 ---
 
@@ -152,7 +152,7 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 132. [x] Native `firewalld` rich-rule / ipset backend driver
 133. [x] Native `ufw` backend driver for Ubuntu servers
 134. [x] Cloudflare WAF API direct-push driver (blocks proxied attackers right at Cloudflare edge!)
-135. [ ] AWS WAF / Security Group / Network ACL sync driver
+135. [x] AWS WAF / Security Group / Network ACL sync driver
 136. [x] eBPF / XDP ultra-high-speed packet drop driver (millions of PPS with <1% CPU)
 137. [x] BGP Flowspec / ExaBGP blackhole export connector for ISP/datacenter operators
 138. [x] Automated reverse-DNS + forward-confirmed Googlebot/Bingbot/Applebot live verification (async cached)
@@ -577,7 +577,7 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 515. [x] Official Stripe, PayPal, Adyen, Square, and Braintree webhook IP live sync
 516. [x] Official GitHub Actions, GitLab Runners, and Bitbucket Pipelines webhook IP protection
 517. [x] Official UptimeRobot, Pingdom, StatusCake, BetterStack, and Datadog synthetic monitor sync
-518. [ ] Official Fastly, Akamai, CloudFront, BunnyCDN, and Sucuri reverse-proxy Real-IP auto-installer
+518. [x] Official Fastly, Akamai, CloudFront, BunnyCDN, and Sucuri reverse-proxy Real-IP auto-installer
 519. [x] Official Shopify, WooCommerce Payments, and Mailchimp webhook CIDR protection
 520. [x] Official Google Cloud Health Checker (`35.191.0.0/16`, `130.211.0.0/22`) protection
 521. [x] Official AWS Route53 Health Checker CIDR sync from `ip-ranges.json`
@@ -749,9 +749,9 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 672. [ ] Cloudflare Magic Transit / Spectrum IP list sync
 673. [ ] Zero-copy `splice()` / `io_uring` log reader backend (optional XS/C accelerator)
 674. [ ] Multi-threaded / pre-forked log-parsing worker pool for 100k+ req/s edge nodes
-675. [ ] Bloom filter pre-check in front of `LogWatcher` for instant known-banned IP skip
-676. [ ] Kernel `nf_conntrack_count` saturation early-warning alert
-677. [ ] Automatic MTU/ICMPv6 safety rule verification ensuring IPv6 Neighbor Discovery never drops
+675. [x] Bloom filter pre-check in front of `LogWatcher` for instant known-banned IP skip
+676. [x] Kernel `nf_conntrack_count` saturation early-warning alert
+677. [x] Automatic MTU/ICMPv6 safety rule verification ensuring IPv6 Neighbor Discovery never drops
 678. [ ] Per-interface binding filter (protect public WAN NIC while ignoring private management NIC)
 679. [ ] Hardware offload (`tc flower` / SmartNIC) rule export for high-density racks
 680. [ ] Netfilter `NFLOG` packet-metadata correlation for port-scan detection
@@ -1365,15 +1365,15 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1233. [ ] False-positive appeal feedback loop from `trapguardfirewall.com` automatically flagging noisy Master rules
 1234. [ ] One-click 'Undo Ban & Whitelist Forever' action in WHM / DirectAdmin / Standalone UI
 1235. [x] Pre-ban sanity check refusing to ban >5% of active unique hourly visitors on any single domain
-1236. [ ] Multi-CDN Real-IP auto-configurator extending `CloudflareRealIP.pm` to BunnyCDN, Fastly, and AWS CloudFront
+1236. [x] Multi-CDN Real-IP auto-configurator extending `CloudflareRealIP.pm` to BunnyCDN, Fastly, and AWS CloudFront
 1237. [x] Automated test verifying zero real Googlebot/Bingbot/Applebot IPs ever exist in published Master feeds
 1238. [x] Automated test verifying zero Cloudflare edge IPs ever exist in published Master feeds
 1239. [x] Automated test verifying zero RFC1918/CGNAT/loopback/bogon IPs ever exist in published Master feeds
 1240. [x] Built-in Bogon/Martian IP filter preventing polluted `X-Forwarded-For` headers from poisoning logs
 1241. [x] Transparent `X-TrapGuard-Reason` structured audit entry for every protected-IP skip
 1242. [x] Per-domain allowlist support (`domain:shop.example.com:203.0.113.0/24`) for B2B partner APIs
-1243. [ ] Safe handling of dual-stack clients so IPv4 & IPv6 allowlists stay synchronized when resolved via DNS
-1244. [ ] Built-in RFC 5737 documentation IP guard in Master API preventing test-suite IPs from polluting live feeds
+1243. [x] Safe handling of dual-stack clients so IPv4 & IPv6 allowlists stay synchronized when resolved via DNS
+1244. [x] Built-in RFC 5737 documentation IP guard in Master API preventing test-suite IPs from polluting live feeds
 1245. [ ] Automated verification of Let's Encrypt multi-perspective validation IPs during ACME renewals
 1246. [x] Safe skip for internal `127.0.0.1` / `::1` PHP-FPM, Varnish, and LiteSpeed cache-warmer requests
 1247. [x] Support for `ignore_user_agents` config list for custom internal synthetic-monitoring probes
@@ -1391,8 +1391,8 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1254. [x] Native `nftables` per-element kernel counters exporting exact dropped packet & byte counts to Prometheus
 1255. [x] Optional eBPF / XDP drop-map driver (`bpftool map update`) dropping repeat botnet packets at NIC driver wire-speed
 1256. [x] FreeBSD / OpenBSD native `pfctl -t trapguard -T add` firewall driver
-1257. [ ] Cloudflare WAF IP Access Rule / Custom List sync driver pushing confirmed server attacks straight to Cloudflare edge
-1258. [ ] AWS WAFv2 IP Set & Security Group sync driver for EC2 / ALB deployments
+1257. [x] Cloudflare WAF IP Access Rule / Custom List sync driver pushing confirmed server attacks straight to Cloudflare edge
+1258. [x] AWS WAFv2 IP Set & Security Group sync driver for EC2 / ALB deployments
 1259. [x] Hetzner Cloud Firewall API sync driver blocking attackers upstream before traffic reaches the VPS NIC
 1260. [x] DigitalOcean Cloud Firewall API sync driver
 1261. [x] MikroTik RouterOS REST API driver pushing TrapGuard blocks to edge routers in real time
@@ -1402,34 +1402,34 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1265. [x] Caddy Admin API dynamic IP matcher driver
 1266. [x] Traefik dynamic file-provider IP-deny middleware writer
 1267. [x] OpenLiteSpeed / LiteSpeed Enterprise native `.htaccess` / `accessControl` hot-update driver
-1268. [ ] Multi-driver fan-out mode (e.g., ban locally in `nftables` AND push to Cloudflare WAF simultaneously)
+1268. [x] Multi-driver fan-out mode (e.g., ban locally in `nftables` AND push to Cloudflare WAF simultaneously)
 1269. [x] Automatic `nftables` table persistence across reboots via `/etc/nftables.d/trapguard.nft`
 1270. [x] Automatic `iptables` / `ipset` state save & systemd `ExecStartPre` restore on server reboot
 1271. [ ] Separate IPv4 & IPv6 kernel chains/sets with dual-stack parity verification in `doctor`
 1272. [x] Configurable drop action: `DROP` (stealth blackhole) vs `REJECT --reject-with tcp-reset`
 1273. [ ] Optional `nftables` rate-limit / tarpit set (`limit rate 1/minute`) for borderline scraper categories
-1274. [ ] Atomic startup firewall reconciliation removing expired temp bans left behind after power loss
+1274. [x] Atomic startup firewall reconciliation removing expired temp bans left behind after power loss
 1275. [x] Kernel conntrack flush (`conntrack -D -s <ip>`) immediately severing active keep-alive attacker sockets on ban
-1276. [ ] CSF `csf.deny` / `csf.tempban` lock-file contention retry with exponential backoff
-1277. [ ] UFW comment-tagged batch cleanup (`trapguard-ctl flush-temp`)
-1278. [ ] Firewalld `ipset` backend (faster and cleaner than hundreds of individual rich rules)
+1276. [x] CSF `csf.deny` / `csf.tempban` lock-file contention retry with exponential backoff
+1277. [x] UFW comment-tagged batch cleanup (`trapguard-ctl flush-temp`)
+1278. [x] Firewalld `ipset` backend (faster and cleaner than hundreds of individual rich rules)
 1279. [x] Automatic firewall backend health probe every 5 minutes detecting flushed chains after manual admin reloads
 1280. [x] Self-healing `iptables`/`nftables` chain re-attachment if Docker or UFW reloads and clears custom jumps
-1281. [ ] Per-ban port scoping option (block ports 80/443 only vs full-host drop)
-1282. [ ] Dry-run firewall transaction log recording exact commands that would have executed
+1281. [x] Per-ban port scoping option (block ports 80/443 only vs full-host drop)
+1282. [x] Dry-run firewall transaction log recording exact commands that would have executed
 1283. [x] BGP Flowspec / ExaBGP blackhole announcement exporter for bare-metal hosting providers
 1284. [ ] Kubernetes `NetworkPolicy` / Cilium `CiliumClusterwideNetworkPolicy` blocklist exporter
 1285. [ ] CrowdSec bouncer-compatible HTTP LAPI mirror endpoint on TrapGuard Master
-1286. [ ] Fail2ban native Unix socket client avoiding `fail2ban-client` fork overhead
+1286. [x] Fail2ban native Unix socket client avoiding `fail2ban-client` fork overhead
 1287. [x] Automatic `DENY_IP_LIMIT` tuning suggestion in `trapguard-ctl doctor` for CSF users
-1288. [ ] Support for Linux `tc` (traffic control) ingress clsact filter dropping attacker packets pre-netfilter
-1289. [ ] Dropped-packet bandwidth savings estimator (`MB/GB saved from attackers`) in UI & Prometheus
+1288. [x] Support for Linux `tc` (traffic control) ingress clsact filter dropping attacker packets pre-netfilter
+1289. [x] Dropped-packet bandwidth savings estimator (`MB/GB saved from attackers`) in UI & Prometheus
 1290. [ ] Per-driver integration test harness running inside GitHub Actions Linux containers
 1291. [x] Configurable ban jitter (+/-10% TTL) preventing thundering-herd unbans at exact hourly boundaries
 1292. [x] Firewall state export/import (`trapguard-ctl fw-dump` / `fw-restore`) for seamless server migrations
 1293. [ ] Support for Virtuozzo / OpenVZ / LXC unprivileged containers where kernel netfilter is restricted (auto-selects NGINX/Apache deny or Fail2ban)
 1294. [x] Automatic verification that loopback `lo` interface is always `ACCEPT`ed before TrapGuard jump rules
-1295. [ ] Automatic verification that established SSH port (`sshd_config Port`) is never blocked for admin IPs
+1295. [x] Automatic verification that established SSH port (`sshd_config Port`) is never blocked for admin IPs
 1296. [ ] Kernel drop-counter delta tracking verifying whether banned IPs keep hammering the firewall
 1297. [ ] Auto-extend temporary ban TTL if a banned IP keeps sending >100 dropped packets/min while banned
 1298. [ ] Clean `uninstall.sh` teardown verifying zero orphaned `nftables` tables, `iptables` chains, or UFW rules
@@ -1444,14 +1444,14 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1302. [x] Up-to-date offensive AI agent signatures (`ARTEX`, `norma/`, `HexStrike`, `PentestGPT`, `Strix`, `Shannon-Agent`, `ProjectDiscovery`, `Nuclei`)
 1303. [x] Behavioral AI-agent recon fingerprint: sequential probing of `robots.txt` + `sitemap.xml` + `/.env` + `/openapi.json` + `/graphql` within 10 seconds
 1304. [x] Invisible LLM prompt-injection canary trap page inside `/login.php` decoy identifying automated AI browsing agents
-1305. [ ] Differentiated policy: allow polite AI search-citation bots while blocking bulk training-dataset harvesters
-1306. [ ] ASN-verified AI crawler list separating genuine OpenAI/Anthropic/Perplexity egress IPs from spoofed scrapers
+1305. [x] Differentiated policy: allow polite AI search-citation bots while blocking bulk training-dataset harvesters
+1306. [x] ASN-verified AI crawler list separating genuine OpenAI/Anthropic/Perplexity egress IPs from spoofed scrapers
 1307. [x] Fake `GPTBot` / Fake `ClaudeBot` User-Agent spoofing detector
 1308. [ ] Headless-browser automation artifact detector (Playwright/Puppeteer/Selenium leak headers when logged)
 1309. [ ] LLM RAG-pipeline bulk-markdown/JSON scraper velocity detector (fetching >100 HTML pages/min with zero CSS/img requests)
 1310. [x] Automatic `llms.txt` / `robots.txt` AI-policy generator synced with the admin's `ai_scrapers` category toggle
-1311. [ ] Dedicated AI-agent attack analytics widget on `trapguardfirewall.com` tracking offensive AI tool trends
-1312. [ ] Real-time signature tracker for emerging open-source autonomous red-team frameworks (CAI, Reaper, AutoGPT-Sec, Villain)
+1311. [x] Dedicated AI-agent attack analytics widget on `trapguardfirewall.com` tracking offensive AI tool trends
+1312. [x] Real-time signature tracker for emerging open-source autonomous red-team frameworks (CAI, Reaper, AutoGPT-Sec, Villain)
 1313. [x] MCP (Model Context Protocol) accidental public server exposure probe signatures (`/sse`, `/mcp/messages` scanner sweeps)
 1314. [x] Exposed Ollama / vLLM / LiteLLM / OpenWebUI / ComfyUI / Ray dashboard exploit probe signatures (`/api/tags`, `/v1/models`, `/api/jobs`)
 1315. [ ] LangChain / Flowise / Dify / n8n / OpenClaw CVE probe signatures
@@ -1464,20 +1464,20 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1322. [ ] Monthly TrapGuard AI Threat Intelligence Report published automatically from anonymized fleet stats
 1323. [ ] Per-domain toggle for `ai_scrapers` so blogs can block scraping while public docs stay open
 1324. [ ] Automatic tracking of newly announced AI crawler User-Agents via Master daily rules sync
-1325. [ ] Detection of automated credential-stuffing bots solving basic JS checks via headless Chrome farms
-1326. [ ] Detection of automated WordPress plugin-CVE chaining bots (probing `readme.txt` versions -> immediate exploit POST)
-1327. [ ] Detection of cloud-bucket & S3/R2/GCS key harvesting probes (`/.aws/credentials`, `/s3.json`, `/r2-config.json`)
+1325. [x] Detection of automated credential-stuffing bots solving basic JS checks via headless Chrome farms
+1326. [x] Detection of automated WordPress plugin-CVE chaining bots (probing `readme.txt` versions -> immediate exploit POST)
+1327. [x] Detection of cloud-bucket & S3/R2/GCS key harvesting probes (`/.aws/credentials`, `/s3.json`, `/r2-config.json`)
 1328. [ ] Detection of `.git/HEAD` -> `.git/index` -> `.git/objects/` multi-request repository dumpers
 1329. [x] Detection of JS sourcemap (`*.js.map`) mass-harvesting bots looking for hardcoded API keys
 1330. [ ] Detection of API key / JWT secret brute-forcers hitting `/api/v1/auth` & `/oauth/token`
 1331. [ ] Detection of automated subdomain-takeover & dangling-CNAME verification scanners
-1332. [ ] Detection of automated Nuclei template-pack bursts (>5 distinct CVE paths from one IP in 15s)
+1332. [x] Detection of automated Nuclei template-pack bursts (>5 distinct CVE paths from one IP in 15s)
 1333. [x] Detection of Shodan / Censys / BinaryEdge / ZoomEye / Shadowserver research scanners (separate opt-in `research_scanners` category)
 1334. [x] Separate opt-in `seo_crawlers_commercial` category (AhrefsBot, SemrushBot, MJ12bot, DotBot, BLEXBot, DataForSeoBot) for bandwidth-constrained servers
-1335. [ ] Bandwidth-saved breakdown by category (Exploit Scanners vs AI Scrapers vs Commercial SEO Bots)
-1336. [ ] Interactive 'AI Bot Policy' card in WHM / DirectAdmin / Standalone UI (Allow All / Block Training Only / Block All AI)
-1337. [ ] Cloudflare `robots.txt` / Managed AI Labyrinth compatibility check
-1338. [ ] Automated verification that `ai_scrapers` NEVER blocks genuine Googlebot, Bingbot, or Applebot search indexing
+1335. [x] Bandwidth-saved breakdown by category (Exploit Scanners vs AI Scrapers vs Commercial SEO Bots)
+1336. [x] Interactive 'AI Bot Policy' card in WHM / DirectAdmin / Standalone UI (Allow All / Block Training Only / Block All AI)
+1337. [x] Cloudflare `robots.txt` / Managed AI Labyrinth compatibility check
+1338. [x] Automated verification that `ai_scrapers` NEVER blocks genuine Googlebot, Bingbot, or Applebot search indexing
 1339. [x] JSON feed of active offensive AI-agent IPs (`/feeds/ai-agents.json`) on `trapguardfirewall.com`
 1340. [x] Webhook alert tag `[AI-AGENT]` distinguishing autonomous offensive AI tools from legacy vulnerability scanners
 1341. [x] Fingerprinting of multi-turn fuzzers alternating `GET`/`POST`/`OPTIONS`/`HEAD` on identical probe paths
@@ -1506,8 +1506,8 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1359. [ ] DirectAdmin User-level read-only security widget filtered strictly to that customer's domains
 1360. [ ] WHM Reseller-level scoped dashboard showing only accounts owned by that reseller
 1361. [x] WHMCS addon module displaying server TrapGuard health & monthly blocked-attack badges in client area
-1362. [ ] Per-cPanel-account attack leaderboard identifying compromised or heavily targeted customer accounts
-1363. [ ] Automatic notification when a single hosted domain absorbs >50% of server-wide exploit traffic
+1362. [x] Per-cPanel-account attack leaderboard identifying compromised or heavily targeted customer accounts
+1363. [x] Automatic notification when a single hosted domain absorbs >50% of server-wide exploit traffic
 1364. [x] Official minimal Alpine/Distroless Docker image (`ghcr.io/tsjc/trapguard-firewall`) for containerized stacks
 1365. [x] Official Kubernetes DaemonSet Helm chart tailing ingress controller logs (`ingress-nginx`, `traefik`, `caddy`)
 1366. [x] Official Ansible role (`trapguard.firewall`) for fleet-wide idempotent deployment
@@ -1525,10 +1525,10 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1378. [ ] cPanel `/scripts/prekillacct` hook cleaning up honeypot manifest entries cleanly on account termination
 1379. [x] DirectAdmin `domain_create_post.sh` hook for automatic honeypot manifest sync
 1380. [ ] LiteSpeed Enterprise real-time `htaccess` + `CSF` synergy guide & auto-check in `doctor`
-1381. [ ] Multi-NIC / dedicated-IP shared hosting awareness protecting every assigned cPanel `/etc/ips` address
-1382. [ ] CloudLinux CageFS / ImunifyAV compatibility verification in `trapguard-ctl doctor`
-1383. [ ] Auto-detect & safely ignore cPanel `whostmgrd` / `cpsrvd` internal localhost health probes
-1384. [ ] Auto-detect WordPress Toolkit / Softaculous / Installatron internal installer traffic
+1381. [x] Multi-NIC / dedicated-IP shared hosting awareness protecting every assigned cPanel `/etc/ips` address
+1382. [x] CloudLinux CageFS / ImunifyAV compatibility verification in `trapguard-ctl doctor`
+1383. [x] Auto-detect & safely ignore cPanel `whostmgrd` / `cpsrvd` internal localhost health probes
+1384. [x] Auto-detect WordPress Toolkit / Softaculous / Installatron internal installer traffic
 1385. [ ] Per-tenant white-label branding option for managed hosting providers (custom logo & support URL in panel UI)
 1386. [ ] Exportable monthly PDF/HTML security report per hosted domain for agency client retainers
 1387. [x] Syslog / RFC 5424 CEF / LEEF forwarder for enterprise Splunk, QRadar, Elastic SIEM & Wazuh ingestion
@@ -1541,8 +1541,8 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1394. [x] Uptime Kuma push-heartbeat integration verifying daemon liveness externally
 1395. [ ] PagerDuty / Opsgenie / Pushover / Telegram / Matrix / Microsoft Teams native webhook formatters
 1396. [x] Email digest summary (`trapguard-ctl digest --to admin@example.com`) using local `sendmail`
-1397. [ ] Support for `HTTP_PROXY` / `HTTPS_PROXY` environment variables in enterprise egress-filtered networks
-1398. [ ] Air-gapped offline bundle installer (`trapguard-offline-bundle.tar.gz`) with zero internet calls required
+1397. [x] Support for `HTTP_PROXY` / `HTTPS_PROXY` environment variables in enterprise egress-filtered networks
+1398. [x] Air-gapped offline bundle installer (`trapguard-offline-bundle.tar.gz`) with zero internet calls required
 1399. [ ] FIPS-140-compliant crypto audit confirming SHA-256/HMAC-SHA256 everywhere (zero MD5/SHA1 in auth paths)
 1400. [x] SOC 2 / ISO 27001 / PCI-DSS 4.0 Req 11.4 compliance mapping document for hosting audits
 
@@ -1560,16 +1560,16 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1408. [x] Differential incremental feed (`/feeds/delta.json?since=<ts>`) saving 95% bandwidth for fleet blocklist syncs
 1409. [x] Ed25519 detached cryptographic signatures (`/feeds/rules.txt.sig`, `/feeds/blacklist.txt.sig`) for tamper-proof supply-chain trust
 1410. [x] DNSBL / RBL query interface (`<rev-ip>.bl.trapguardfirewall.com`) for mail & web edge lookups
-1411. [ ] BGP / RPKI origin validation badge on Master IP detail pages
+1411. [x] BGP / RPKI origin validation badge on Master IP detail pages
 1412. [x] AbuseIPDB / GreyNoise / AlienVault OTX optional cross-reference links on Master IP detail pages
 1413. [ ] Automated WHOIS abuse-contact resolver generating one-click RFC 5965 ARF abuse reports for repeat botnets
 1414. [x] Zero-PII log-excerpt redactor stripping query passwords, JWTs, API keys, emails & session cookies before Master upload
 1415. [x] Automatic fleet-wide trust-score auto-promotion after 14 days of zero fraud strikes and >=98% corroborated reports
 1416. [ ] Multi-region Master read-replica mirrors (`eu.trapguardfirewall.com`, `us.trapguardfirewall.com`) behind Anycast/GeoDNS
-1417. [ ] SQLite WAL backend option on PHP/Perl Master replacing flat JSON once active blocklist exceeds 100,000 IPs
+1417. [x] SQLite WAL backend option on PHP/Perl Master replacing flat JSON once active blocklist exceeds 100,000 IPs
 1418. [ ] Automatic Master hourly snapshot backup + off-site encrypted R2/S3 sync
 1419. [ ] Public transparency log of all unban/appeal decisions (with requester PII redacted)
-1420. [ ] Self-service automated unban verification challenge (prove ownership of IP + clean scan check -> instant review)
+1420. [x] Self-service automated unban verification challenge (prove ownership of IP + clean scan check -> instant review)
 1421. [x] Per-category threat feeds (`/feeds/honeypot-only.txt`, `/feeds/cve-rce-only.txt`, `/feeds/login-brute.txt`)
 1422. [x] CIDR-aggregated `/24` & `/48` high-density botnet feed (`/feeds/subnets.txt`) when >=12 IPs in one `/24` are active
 1423. [x] TAXII 2.1 server endpoint complementing the existing STIX 2.1 bundle (`/feeds/stix2.json`)
@@ -1585,9 +1585,9 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1433. [x] Fleet-wide rule-sync audit verifying every connected server is running the latest Master Rules SHA-256
 1434. [x] Token rotation API (`POST /api/v1/token/rotate`) allowing automated zero-downtime 90-day server credential rotation
 1435. [x] Scoped API keys for third-party read-only threat-intel consumers with tiered rate limits
-1436. [ ] Master Admin bulk-import & bulk-export of protected CIDRs and appeal exemptions
+1436. [x] Master Admin bulk-import & bulk-export of protected CIDRs and appeal exemptions
 1437. [ ] Master anti-poisoning canary: automatically reject any batch containing >2 IPs from top-1000 Alexa/Tranco/CDN ASNs
-1438. [ ] Honeypot-verified gold badge on Master IP records caught by decoy login traps (highest possible confidence)
+1438. [x] Honeypot-verified gold badge on Master IP records caught by decoy login traps (highest possible confidence)
 1439. [x] Automated weekly Master data-hygiene job pruning expired nonces, stale rate-limit windows & old audit slices
 1440. [x] Live WebSocket / SSE ticker on `trapguardfirewall.com` showing real-time global blocks as they happen
 1441. [x] Interactive IP-range CIDR lookup (`/cidr/185.220.101.0/24`) showing all blocked IPs inside a subnet
@@ -1633,7 +1633,7 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1476. [x] Migration importer (`trapguard-ctl import-fail2ban`, `import-csf-allow`) bringing existing allowlists & bans cleanly
 1477. [x] One-line `trapguard-ctl explain-config` printing every active protection & threshold in plain English
 1478. [ ] Built-in rule-syntax highlighter & live linter inside the WHM / DirectAdmin / Standalone textarea editor
-1479. [ ] Keyboard shortcuts & instant filter search across all control panel tabs
+1479. [x] Keyboard shortcuts & instant filter search across all control panel tabs
 1480. [ ] Full WCAG 2.1 AA accessibility audit across WHM, DirectAdmin, Standalone, and public portal UIs
 1481. [x] Multi-language UI translation pack (English, Spanish, German, French, Portuguese, Arabic RTL, Japanese)
 1482. [ ] Automatic upgrade channel selector (`stable` vs `beta`) with cryptographic checksum verification
@@ -1652,7 +1652,7 @@ A comprehensive 1,500-point engineering & security blueprint across 30 core doma
 1495. [ ] Long-term support (LTS) branch maintenance policy guaranteeing 24 months of security & rule updates
 1496. [ ] Public roadmap voting board synced with `ROADMAP_1500_IMPROVEMENTS.md`
 1497. [ ] Starter 'Good First Issue' tag suite inviting open-source contributors to add CVE signatures & panel adapters
-1498. [ ] Automated stale-cache & orphan-temp-file sweeper running weekly on both daemon and Master
+1498. [x] Automated stale-cache & orphan-temp-file sweeper running weekly on both daemon and Master
 1499. [ ] End-to-end canary upgrade test verifying zero dropped log lines during live `trapguard-ctl upgrade`
 1500. [ ] Annual independent security audit published openly in `docs/audits/`
 

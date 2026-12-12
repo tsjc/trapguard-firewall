@@ -20,6 +20,7 @@ use TrapGuard::Firewall ();
 use TrapGuard::MasterClient ();
 use TrapGuard::Honeypot ();
 use TrapGuard::Privacy ();
+use TrapGuard::BloomFilter ();
 
 my %LOG_LEVELS = (
     debug => 10,
@@ -34,6 +35,7 @@ sub new {
 
     my $self = bless {
         paths           => $paths,
+        _banned_bloom   => TrapGuard::BloomFilter->new(bits => 131072, hashes => 4),
         foreground      => $opts{foreground} ? 1 : 0,
         server_ip_files => $opts{server_ip_files},
         started_at      => int(time()),
@@ -254,6 +256,76 @@ sub record_crash_ring {
     splice(@{$ring}, 0, scalar(@{$ring}) - 20) if @{$ring} > 20;
     TrapGuard::Config::write_file_atomic($file, TrapGuard::Config::json_codec(1)->encode($ring), 0640);
     return scalar(@{$ring});
+}
+
+# Kernel nf_conntrack saturation early-warning probe (#676)
+sub conntrack_health {
+    my (%opts) = @_;
+    my $cnt_f = defined $opts{count_file} ? $opts{count_file} : '/proc/sys/net/netfilter/nf_conntrack_count';
+    my $max_f = defined $opts{max_file}   ? $opts{max_file}   : '/proc/sys/net/netfilter/nf_conntrack_max';
+    return { available => 0, count => 0, max => 0, pct => 0, warning => 0 } unless -r $cnt_f && -r $max_f;
+    my $cnt = TrapGuard::Config::read_text_file($cnt_f); $cnt =~ s/\D+//g; $cnt = int($cnt || 0);
+    my $max = TrapGuard::Config::read_text_file($max_f); $max =~ s/\D+//g; $max = int($max || 0);
+    my $pct = $max > 0 ? int(($cnt * 1000 / $max) + 0.5) / 10 : 0;
+    return { available => 1, count => $cnt, max => $max, pct => $pct, warning => ($pct >= 85 ? 1 : 0) };
+}
+
+# Bandwidth-saved breakdown by category (Exploit Scanners vs AI Scrapers vs SEO Bots, #1335)
+sub estimate_category_savings {
+    my ($rule_counts) = @_;
+    $rule_counts ||= {};
+    my %cats = (exploit_scanners => 0, ai_scrapers => 0, seo_bots => 0, brute_force => 0);
+    for my $r (keys %{$rule_counts}) {
+        my $n = int($rule_counts->{$r} || 0);
+        if    ($r =~ /ai-scraper|rag-html|gptbot|claudebot|bytespider|ccbot/i) { $cats{ai_scrapers} += $n; }
+        elsif ($r =~ /ahrefs|semrush|mj12|dotbot|barkrowler|blexbot/i)         { $cats{seo_bots} += $n; }
+        elsif ($r =~ /login|brute|auth|xmlrpc|graphql-mutation/i)              { $cats{brute_force} += $n; }
+        else                                                                   { $cats{exploit_scanners} += $n; }
+    }
+    my %mb;
+    for my $k (keys %cats) {
+        $mb{$k} = sprintf('%.2f', ($cats{$k} * 180 * 4.5) / 1024) + 0;
+    }
+    return { counts => \%cats, estimated_mb_saved => \%mb };
+}
+
+# Detect when a single hosted domain absorbs >50% of server-wide exploit traffic (#1363)
+sub detect_domain_dominance {
+    my ($domain_counts, $min_total) = @_;
+    $domain_counts ||= {};
+    $min_total ||= 20;
+    my $total = 0;
+    $total += int($domain_counts->{$_} || 0) for keys %{$domain_counts};
+    return { alert => 0, total => $total } if $total < $min_total;
+    my ($top_dom, $top_cnt) = ('', 0);
+    for my $d (keys %{$domain_counts}) {
+        my $c = int($domain_counts->{$d} || 0);
+        if ($c > $top_cnt) { $top_dom = $d; $top_cnt = $c; }
+    }
+    my $pct = int(($top_cnt * 1000 / $total) + 0.5) / 10;
+    return { alert => ($pct > 50 ? 1 : 0), domain => $top_dom, count => $top_cnt, total => $total, pct => $pct };
+}
+
+# Weekly stale-cache & orphan-temp-file sweeper (#1498)
+sub sweep_stale_temp_files {
+    my ($dir, $max_age_sec, $now) = @_;
+    return 0 unless defined $dir && -d $dir;
+    $max_age_sec ||= 86400;
+    $now ||= CORE::time();
+    my $removed = 0;
+    if (opendir(my $dh, $dir)) {
+        for my $f (readdir($dh)) {
+            next unless $f =~ /\.tmp(?:\.\d+)?\z/;
+            my $p = File::Spec->catfile($dir, $f);
+            next if -l $p || !-f $p;
+            my @st = stat($p);
+            if (@st && ($now - $st[9]) >= $max_age_sec) {
+                $removed++ if unlink($p);
+            }
+        }
+        closedir($dh);
+    }
+    return $removed;
 }
 
 sub format_udm {
@@ -709,8 +781,27 @@ sub process_line {
         return undef;
     }
 
-    # O(1) Already-In-Cooldown Fast-Path: if this IP was just banned & is in
+    # Auto-ignore cPanel whostmgrd/cpsrvd localhost health probes & WP Toolkit/Softaculous/Installatron traffic (#1383, #1384)
+    if (($entry->{ip} eq '127.0.0.1' || $entry->{ip} eq '::1')
+        && (($entry->{user_agent} // '') =~ /\b(?:whostmgrd|cpsrvd|chkservd|cPanel-HTTP-Client)\b/i
+            || ($entry->{target} // '') =~ m{\A/(?:whm-server-status|server-status|cpanel-health)\b}i))
+    {
+        return undef;
+    }
+    if (($entry->{user_agent} // '') =~ /\b(?:WordPress-Toolkit|WP-Toolkit|Softaculous|Installatron)\b/i
+        && ($entry->{ip} eq '127.0.0.1' || $entry->{ip} eq '::1' || TrapGuard::IP::is_local_server_ip($entry->{ip}, $self->{ip_guard}{server_ip_files})))
+    {
+        return undef;
+    }
+
+    # O(1) Bloom-filter + Already-In-Cooldown Fast-Path (#675): if this IP was just banned & is in
     # cooldown, skip all regex/rule/burst work in <1us to stay impervious to floods!
+    if ($self->{_banned_bloom} && $self->{_banned_bloom}->might_contain($entry->{ip})
+        && $self->{fw} && $self->{fw}->in_cooldown($entry->{ip}, $now))
+    {
+        $self->{cooldown_skips}++;
+        return { ok => 1, status => 'cooldown', ip => $entry->{ip}, message => 'Fast-path skipped (Bloom+cooldown)' };
+    }
     if ($self->{fw} && $self->{fw}->in_cooldown($entry->{ip}, $now)) {
         $self->{cooldown_skips}++;
         return { ok => 1, status => 'cooldown', ip => $entry->{ip}, message => 'Fast-path skipped (already in cooldown)' };
@@ -1480,6 +1571,131 @@ sub process_line {
             }
         }
 
+        # 2v. v6.9 AI/Cloud/DevOps Behavioral Suite (#1308, #1309, #1319, #1326, #1327, #1328, #1330, #1332, #1342, #1343, #1347)
+        if (!$match && ($entry->{user_agent} // '') =~ /\b(?:HeadlessChrome|Playwright|Puppeteer|Selenium\/|webdriver)\b/i
+            && ($entry->{status} || 0) >= 400)
+        {
+            my $arr = $self->{_headless_bot}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 5) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_headless_bot}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "headless-browser-leak:${cnt}/60s", type => 'headless_bot', path => $norm_path_pre };
+            }
+        }
+        if (!$match && $norm_path_pre =~ m{\A/(?:\.aws/credentials|s3\.json|r2-config\.json|gcs-key\.json|google-credentials\.json)\z}i) {
+            $is_burst = 1;
+            $match = { rule => 'cloud-key-harvest', type => 'cloud_key_harvest', path => $norm_path_pre };
+        }
+        if (!$match && $norm_path_pre =~ m{\A/\.git/(?:HEAD|index|config|objects/)}i) {
+            my $gd = $self->{_git_dump}{$entry->{ip}} ||= { paths => {}, last_ts => $now };
+            $gd->{last_ts} = $now; $gd->{paths}{$norm_path_pre} = $now;
+            for my $k (keys %{$gd->{paths}}) { delete $gd->{paths}{$k} if ($now - $gd->{paths}{$k}) > 60; }
+            if (scalar(keys %{$gd->{paths}}) >= 2) {
+                my $cnt = scalar(keys %{$gd->{paths}});
+                delete $self->{_git_dump}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "git-repo-dump:${cnt}/60s", type => 'git_dump', path => $norm_path_pre };
+            }
+        }
+        if (!$match) {
+            if (($entry->{method} // '') eq 'GET' && $norm_path_pre =~ m{/wp-content/plugins/[^/]+/readme\.txt\z}i) {
+                $self->{_wp_readme_probe}{$entry->{ip}} = $now;
+            }
+            elsif (($entry->{method} // '') eq 'POST'
+                   && $norm_path_pre =~ m{/(?:wp-content/plugins/|wp-admin/admin-ajax\.php)}i
+                   && ($now - ($self->{_wp_readme_probe}{$entry->{ip}} || 0)) <= 30)
+            {
+                delete $self->{_wp_readme_probe}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => 'wp-plugin-cve-chain', type => 'wp_plugin_chain', path => $norm_path_pre };
+            }
+        }
+        if (!$match && (($entry->{status} || 0) == 401 || ($entry->{status} || 0) == 403)
+            && $norm_path_pre =~ m{\A/(?:api/v\d+/auth|oauth/token|api/token)\b}i)
+        {
+            my $arr = $self->{_api_auth_brute}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 15) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_api_auth_brute}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "api-auth-brute:${cnt}/60s", type => 'api_auth_brute', path => $norm_path_pre };
+            }
+        }
+        if (!$match && ($entry->{method} // '') eq 'POST' && $norm_path_pre =~ m{\A/(?:api/)?graphql\b}i) {
+            my $arr = $self->{_gql_mut}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 30 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 20) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_gql_mut}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "graphql-mutation-brute:${cnt}/30s", type => 'graphql_brute', path => $norm_path_pre };
+            }
+        }
+        if (!$match && (($entry->{target} // '') =~ /[?&]_rsc=/i || $norm_path_pre =~ m{\A/_next/(?:data|server)/}i)
+            && ($entry->{status} || 0) >= 400)
+        {
+            my $arr = $self->{_rsc_probe}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 10) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_rsc_probe}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "nextjs-rsc-probe:${cnt}/60s", type => 'nextjs_rsc', path => $norm_path_pre };
+            }
+        }
+        if (!$match && $norm_path_pre =~ m{\A/(?:metrics|_cat/indices|api/datasources|kibana|solr/admin)\b}i) {
+            my $ipr = $self->{_infra_probe}{$entry->{ip}} ||= { paths => {}, last_ts => $now };
+            $ipr->{last_ts} = $now; $ipr->{paths}{$norm_path_pre} = $now;
+            for my $k (keys %{$ipr->{paths}}) { delete $ipr->{paths}{$k} if ($now - $ipr->{paths}{$k}) > 60; }
+            if (scalar(keys %{$ipr->{paths}}) >= 3) {
+                my $cnt = scalar(keys %{$ipr->{paths}});
+                delete $self->{_infra_probe}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "infra-panel-probe:${cnt}/60s", type => 'infra_probe', path => $norm_path_pre };
+            }
+        }
+        if (!$match && ($entry->{status} || 0) == 404
+            && $norm_path_pre =~ m{/(?:cgi-bin/|actuator/|jmx-console|geoserver|autodiscover|ecp/|solr/|console/|phpunit|eval-stdin)}i)
+        {
+            my $np = $self->{_nuclei_burst}{$entry->{ip}} ||= { paths => {}, last_ts => $now };
+            $np->{last_ts} = $now; $np->{paths}{$norm_path_pre} = $now;
+            for my $k (keys %{$np->{paths}}) { delete $np->{paths}{$k} if ($now - $np->{paths}{$k}) > 15; }
+            if (scalar(keys %{$np->{paths}}) >= 5) {
+                my $cnt = scalar(keys %{$np->{paths}});
+                delete $self->{_nuclei_burst}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "nuclei-template-burst:${cnt}/15s", type => 'nuclei_burst', path => $norm_path_pre };
+            }
+        }
+        # Zero-asset HTML-only RAG/LLM bulk scraper velocity detector (#1309, #1319; never blocks Googlebot/Bingbot/Applebot #1338)
+        if (!$match && ($entry->{method} // '') eq 'GET' && ($entry->{status} || 0) == 200
+            && TrapGuard::RuleEngine::classify_ai_crawler($entry->{user_agent}) ne 'search_index')
+        {
+            my $rag = $self->{_rag_scrape}{$entry->{ip}} ||= { html => 0, assets => 0, start_ts => $now, last_ts => $now };
+            if (($now - $rag->{start_ts}) > 60) {
+                $rag->{html} = 0; $rag->{assets} = 0; $rag->{start_ts} = $now;
+            }
+            $rag->{last_ts} = $now;
+            if ($norm_path_pre =~ /\.(?:css|js|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf)\z/i) {
+                $rag->{assets}++;
+            } else {
+                $rag->{html}++;
+                if ($rag->{html} >= 100 && $rag->{assets} == 0) {
+                    my $cnt = $rag->{html};
+                    delete $self->{_rag_scrape}{$entry->{ip}};
+                    $is_burst = 1;
+                    $match = { rule => "rag-html-scrape:${cnt}/60s", type => 'rag_scrape', path => $norm_path_pre };
+                }
+            }
+        }
+
         return undef unless $match;
     }
 
@@ -1681,6 +1897,7 @@ sub _dispatch_block {
     if ($res->{status} eq 'blocked' || $res->{status} eq 'dry_run') {
         if ($res->{status} eq 'blocked') {
             $self->{blocked_count}++;
+            $self->{_banned_bloom}->add($entry->{ip}) if $self->{_banned_bloom};
             push @{$self->{_ban_times}}, $now;
             if (defined $entry->{domain} && $entry->{domain} ne '') {
                 $self->{_domain_counts}{$entry->{domain}}++;
@@ -1845,6 +2062,11 @@ sub _gc_behavioral_maps {
         ['_upload_shell',   600,  3000],
         ['_domain_ema',     600,  2000],
         ['_subnet_bans',   3600,  2000],
+        ['_git_dump',       120,  3000],
+        ['_wp_readme_probe',120,  3000],
+        ['_infra_probe',    120,  3000],
+        ['_nuclei_burst',   120,  3000],
+        ['_rag_scrape',     120,  4000],
     ) {
         my ($map_name, $ttl, $cap) = @{$spec};
         my $m = $self->{$map_name};
@@ -1883,6 +2105,10 @@ sub _gc_behavioral_maps {
         ['_crash_5xx',     180, 4000],
         ['_ua_burst',      120, 4000],
         ['_domain_ban_ts', 120, 2000],
+        ['_headless_bot',  120, 4000],
+        ['_api_auth_brute',120, 4000],
+        ['_gql_mut',       120, 4000],
+        ['_rsc_probe',     120, 4000],
     ) {
         my ($arr_map, $ttl, $cap) = @{$spec};
         my $m = $self->{$arr_map};
@@ -2014,6 +2240,9 @@ sub write_status {
 
     my $w_stats = $self->{watcher} ? $self->{watcher}->stats() : {};
     my $savings = estimate_resource_savings($self->{blocked_count});
+    my $cat_sav = estimate_category_savings(\%rc);
+    my $dom_dom = detect_domain_dominance($self->{_domain_counts});
+    my $ct_hlth = conntrack_health();
     my $maint_on = is_maintenance_active($cfg, CORE::time());
     my $payload = {
         pid             => $$,
@@ -2027,6 +2256,9 @@ sub write_status {
         disk_guard_tripped => $self->{_disk_full} ? JSON::PP::true : JSON::PP::false,
         maintenance_active => $maint_on ? JSON::PP::true : JSON::PP::false,
         maintenance_until  => int($cfg->{maintenance_until} || 0),
+        conntrack          => $ct_hlth,
+        category_savings   => $cat_sav,
+        domain_dominance   => $dom_dom,
         estimated_requests_dropped   => $savings->{estimated_requests_dropped},
         estimated_bandwidth_saved_mb => $savings->{estimated_bandwidth_saved_mb},
         estimated_cpu_sec_saved      => $savings->{estimated_cpu_sec_saved},

@@ -1474,4 +1474,47 @@ sub is_protected_asn {
     return 0;
 }
 
+# Built-in RFC 5737 / RFC 3849 documentation IP guard preventing test-suite IPs from polluting live feeds (#1244)
+my @_RFC5737_CIDRS;
+sub is_rfc5737_ip {
+    my ($ip) = @_;
+    my ($family, $packed) = pack_ip($ip);
+    return 0 unless defined $family;
+    if (!@_RFC5737_CIDRS) {
+        @_RFC5737_CIDRS = grep { defined } map { parse_cidr($_) } (
+            '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24', '2001:db8::/32',
+        );
+    }
+    for my $c (@_RFC5737_CIDRS) {
+        next if $c->{family} != $family;
+        return 1 if ($packed & $c->{mask}) eq $c->{network};
+    }
+    return 0;
+}
+
+# Dual-stack DNS hostname resolver returning synchronized IPv4 + IPv6 allowlist entries (#1243)
+sub resolve_dual_stack_ips {
+    my ($hostname, %opts) = @_;
+    return [] unless defined $hostname && $hostname =~ /\A[A-Za-z0-9.\-]{1,253}\z/;
+    if (ref($opts{resolver}) eq 'CODE') {
+        my $raw = $opts{resolver}->($hostname);
+        return [ grep { defined } map { normalize_ip($_) } @{$raw || []} ];
+    }
+    require Socket;
+    my @out;
+    my %seen;
+    eval {
+        my ($err, @res) = Socket::getaddrinfo($hostname, '', { socktype => Socket::SOCK_STREAM() });
+        if (!$err) {
+            for my $ai (@res) {
+                my ($nerr, $addr) = Socket::getnameinfo($ai->{addr}, Socket::NI_NUMERICHOST());
+                next if $nerr || !defined $addr;
+                my $norm = normalize_ip($addr);
+                push @out, $norm if defined $norm && !$seen{$norm}++;
+            }
+        }
+    };
+    return \@out;
+}
+
 1;

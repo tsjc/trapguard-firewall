@@ -1484,4 +1484,27 @@ sub audit_exclusions_conflicts {
     return \@conflicts;
 }
 
+# Differentiated AI Crawler Policy Classifier (#1305, #1336, #1338)
+# Guarantees Googlebot, Bingbot, and Applebot are NEVER classified as ai_scrapers.
+sub classify_ai_crawler {
+    my ($ua) = @_;
+    return 'human_or_unknown' unless defined $ua && $ua ne '';
+    return 'search_index' if $ua =~ /\b(?:Googlebot|Bingbot|Applebot|DuckDuckBot|YandexBot)\b/i;
+    return 'ai_search_citation' if $ua =~ /\b(?:OAI-SearchBot|ChatGPT-User|PerplexityBot|Perplexity-User|Claude-Web|Claude-SearchBot|YouBot)\b/i;
+    return 'ai_training_harvester' if $ua =~ /\b(?:GPTBot|CCBot|Bytespider|ClaudeBot|anthropic-ai|Amazonbot|Meta-ExternalAgent|Diffbot|Omgilibot|FacebookBot|DataForSeoBot|cohere-ai)\b/i;
+    return 'ai_offensive_agent' if $ua =~ /\b(?:AutoGPT-Sec|CAI-Agent|Reaper-AI|Villain-C2|PentestGPT|HexStrike|BurpGPT)\b/i;
+    return 'human_or_unknown';
+}
+
+sub should_block_ai_crawler {
+    my ($ua, $policy) = @_;
+    $policy = lc($policy // 'allow_search_block_training');
+    my $cls = classify_ai_crawler($ua);
+    return 0 if $cls eq 'search_index' || $cls eq 'human_or_unknown';
+    return 1 if $cls eq 'ai_offensive_agent';
+    return 0 if $policy eq 'allow_all';
+    return 1 if $policy eq 'block_all_ai';
+    return $cls eq 'ai_training_harvester' ? 1 : 0;
+}
+
 1;

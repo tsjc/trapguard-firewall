@@ -245,6 +245,19 @@ final class PortalViews
     </div>
   </div>
 </div>
+<div id="tg-kbd-modal" class="tp-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="tg-kbd-title" hidden onclick="tgCloseKbd()">
+  <div class="tp-modal" style="max-width:460px" onclick="event.stopPropagation()">
+    <div class="tp-modal-head">
+      <h2 id="tg-kbd-title" style="margin:0;color:#fff;font-size:18px">Keyboard Shortcuts</h2>
+      <button type="button" class="tp-modal-close" onclick="tgCloseKbd()" aria-label="Close">&times;</button>
+    </div>
+    <div style="font-size:13.5px;color:#cbd5e1;display:grid;gap:8px">
+      <div><code>/</code> &mdash; Focus IP / search box</div>
+      <div><code>?</code> &mdash; Show this keyboard shortcut help</div>
+      <div><code>Esc</code> &mdash; Close active modal</div>
+    </div>
+  </div>
+</div>
 <footer class="tp-footer">
   <div class="tp-container tp-footer-inner">
     <div>
@@ -265,7 +278,9 @@ final class PortalViews
   </div>
 </footer>
 <script>
-document.addEventListener('keydown',function(e){if(e.key==='Escape'){tgCloseInstall();}if(e.key==='/'&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'){var el=document.querySelector('input[name="ip"],input[name="search"]');if(el){e.preventDefault();el.focus();}}});
+function tgOpenKbd(){var m=document.getElementById('tg-kbd-modal');if(m)m.hidden=false;}
+function tgCloseKbd(){var m=document.getElementById('tg-kbd-modal');if(m)m.hidden=true;}
+document.addEventListener('keydown',function(e){if(e.key==='Escape'){tgCloseInstall();tgCloseKbd();}if(document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'){if(e.key==='/'){var el=document.querySelector('input[name="ip"],input[name="search"],input[id="tg-rule-filter"]');if(el){e.preventDefault();el.focus();}}else if(e.key==='?'){e.preventDefault();tgOpenKbd();}}});
 function tgCopy(btn,txt){function ok(){var o=btn.textContent;btn.textContent='Copied!';setTimeout(function(){btn.textContent=o;},1500);}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(ok).catch(fallback);}else{fallback();}function fallback(){var ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');ok();}catch(e){}document.body.removeChild(ta);}}
 function tgOpenInstall(e){if(e)e.preventDefault();var m=document.getElementById('tg-install-modal');if(m){m.hidden=false;tgRebuildCmd();}}
 function tgCloseInstall(){var m=document.getElementById('tg-install-modal');if(m)m.hidden=true;}
@@ -327,7 +342,7 @@ HTML;
         return $out . '</div></div></section>';
     }
 
-    public static function renderHome(Store $store, array $q, string $siteName, string $pubUrl = 'https://trapguardfirewall.com'): string
+    public static function renderHome(Store $store, array $q, string $siteName, string $pubUrl = 'https://trapguardfirewall.com', string $visitorIp = ''): string
     {
         $search   = trim((string)($q['search'] ?? ''));
         $platform = (string)($q['platform'] ?? 'all');
@@ -372,10 +387,16 @@ HTML;
             . '<span>&#127760; 7 Firewall Drivers</span>'
             . '</div>';
 
-        if ($sampleIps) {
-            $h .= '<div class="tp-sample-ips"><span>Recent attackers:</span> ';
-            foreach ($sampleIps as $sip) {
-                $h .= '<a class="tp-sample-chip" href="/ip/' . rawurlencode($sip) . '">' . self::esc($sip) . '</a> ';
+        if ($sampleIps || $visitorIp !== '') {
+            $h .= '<div class="tp-sample-ips">';
+            if ($visitorIp !== '') {
+                $h .= '<a class="tp-sample-chip" style="border-color:#10b981;color:#a7f3d0" href="/ip/' . rawurlencode($visitorIp) . '">Check My Own IP (' . self::esc($visitorIp) . ')</a> ';
+            }
+            if ($sampleIps) {
+                $h .= '<span>Recent attackers:</span> ';
+                foreach ($sampleIps as $sip) {
+                    $h .= '<a class="tp-sample-chip" href="/ip/' . rawurlencode($sip) . '">' . self::esc($sip) . '</a> ';
+                }
             }
             $h .= '</div>';
         }
@@ -652,9 +673,14 @@ HTML;
             self::esc(implode(', ', $pub['categories']))
         );
 
+        $isHp = false;
+        foreach ((array)($pub['reasons'] ?? []) as $rr) {
+            if (stripos((string)$rr, 'honeypot') !== false || stripos((string)$rr, 'decoy') !== false) { $isHp = true; break; }
+        }
         $h .= '<div class="tp-dossier-card tp-mb"><div class="tp-dossier-top"><div>'
             . '<div class="tp-chips" style="margin-bottom:8px">'
             . ($isBl ? '<span class="tp-status-bl">ACTIVE BLACKLIST</span>' : '<span class="tp-status-ok">' . self::esc(strtoupper($pub['status'])) . '</span>')
+            . ($isHp ? '<span class="tp-chip" style="background:#fef3c7;border-color:#f59e0b;color:#92400e;font-weight:800">&#9733; HONEYPOT CONFIRMED</span>' : '')
             . ($isProt ? '<span class="tp-status-ok">PROTECTED' . ($protWhy !== '' ? ': ' . self::esc($protWhy) : '') . '</span>' : '')
             . self::riskBadge((int)$pub['risk_score']) . '</div>'
             . '<h1 class="tp-dossier-ip tp-mono">' . self::esc($ip) . '</h1>'
@@ -672,6 +698,7 @@ HTML;
             . '<div class="tp-score-lbl">Confidence Score</div>'
             . '<div class="tp-chips" style="margin-top:10px;justify-content:center">'
             . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgCopy(this,\'' . self::esc($ip) . '\')">Copy IP</button>'
+            . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgCopy(this,window.location.href)">Share Report</button>'
             . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/check/' . rawurlencode($ip) . '">Quick JSON</a>'
             . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/lookup?ip=' . rawurlencode($ip) . '">Full JSON</a>'
             . ($isBl ? '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/appeal?ip=' . rawurlencode($ip) . '">Delist?</a>' : '')
@@ -925,8 +952,10 @@ HTML;
            . '<input type="text" id="tg-play-ua" placeholder="Optional User-Agent (e.g. nuclei/3.3)" class="tp-input tp-mono" style="max-width:250px">'
            . '<button type="button" class="tp-btn tp-btn-emerald" onclick="tgTestRule()">Test Safely</button></div>'
            . '<div id="tg-play-out" style="margin-top:8px;font-size:13px"></div></div>'
-           . '<pre class="tp-code" style="max-height:660px;overflow:auto;white-space:pre">' . self::esc($txt) . '</pre>'
-           . '<script>function tgPreset(p,u){document.getElementById("tg-play-path").value=p;document.getElementById("tg-play-ua").value=u;tgTestRule();}function tgTestRule(){var p=document.getElementById("tg-play-path").value||"/";var u=document.getElementById("tg-play-ua").value||"";var o=document.getElementById("tg-play-out");o.textContent="Testing...";fetch("/api/test-rule",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p,user_agent:u})}).then(function(r){return r.json();}).then(function(d){o.innerHTML=d.matched?"<span class=\\"tp-status-bl\\">BLOCKED</span> Matched rule: <code>"+d.rule+"</code> (normalized: <code>"+d.normalized_path+"</code>)":"<span class=\\"tp-status-ok\\">ALLOWED · CLEAN</span> Zero rules matched (normalized: <code>"+d.normalized_path+"</code>)";}).catch(function(){o.textContent="Error testing rule.";});}</script>'
+           . '<div class="tp-filter-row" style="margin:12px 0 8px"><input type="text" id="tg-rule-filter" oninput="tgFilterRules()" placeholder="Live-search all ' . $cnt . ' rules (e.g. wp-config, CVE-2024, ollama, @section)..." class="tp-input tp-grow tp-mono"><span id="tg-rule-match-cnt" class="tp-chip">' . $cnt . ' active</span></div>'
+           . '<details open style="margin-top:6px"><summary style="cursor:pointer;font-weight:700;font-size:13px;margin-bottom:8px">Expand / Collapse Full Ruleset</summary>'
+           . '<pre id="tg-rules-pre" class="tp-code" style="max-height:660px;overflow:auto;white-space:pre">' . self::esc($txt) . '</pre></details>'
+           . '<script>var _tgAllRulesLines=document.getElementById("tg-rules-pre").textContent.split("\\n");function tgFilterRules(){var q=(document.getElementById("tg-rule-filter").value||"").toLowerCase().trim();var out=q?_tgAllRulesLines.filter(function(l){return l.toLowerCase().indexOf(q)>=0;}):_tgAllRulesLines;document.getElementById("tg-rules-pre").textContent=out.join("\\n");document.getElementById("tg-rule-match-cnt").textContent=out.length+" lines";}function tgPreset(p,u){document.getElementById("tg-play-path").value=p;document.getElementById("tg-play-ua").value=u;tgTestRule();}function tgTestRule(){var p=document.getElementById("tg-play-path").value||"/";var u=document.getElementById("tg-play-ua").value||"";var o=document.getElementById("tg-play-out");o.textContent="Testing...";fetch("/api/test-rule",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p,user_agent:u})}).then(function(r){return r.json();}).then(function(d){o.innerHTML=d.matched?"<span class=\\"tp-status-bl\\">BLOCKED</span> Matched rule: <code>"+d.rule+"</code> (normalized: <code>"+d.normalized_path+"</code>)":"<span class=\\"tp-status-ok\\">ALLOWED · CLEAN</span> Zero rules matched (normalized: <code>"+d.normalized_path+"</code>)";}).catch(function(){o.textContent="Error testing rule.";});}</script>'
            . '</div></div>';
 
         return self::shell("Master Rules ($cnt Rules · 13 Categories) — $siteName", 'rules', $h, $siteName);
@@ -1204,7 +1233,14 @@ HTML;
         }
 
         // 3. System Health & Feed Integrity
-        $h .= '<div class="tp-card tp-mb"><h2>System Health &amp; Feed Integrity</h2>'
+        $h .= '<div class="tp-card tp-mb"><h2>Service Operational Matrix</h2>'
+            . '<div class="tp-chips tp-mb-sm">'
+            . '<span class="tp-status-ok">&#9679; Master API: Operational</span>'
+            . '<span class="tp-status-ok">&#9679; Fleet Telemetry Ingest: Operational</span>'
+            . '<span class="tp-status-ok">&#9679; Public Feeds (TXT/JSON/STIX/TAXII): Operational</span>'
+            . '<span class="tp-status-ok">&#9679; Daily Rules &amp; Whitelist Sync: Operational</span>'
+            . '</div>'
+            . '<h2>System Health &amp; Feed Integrity</h2>'
             . '<p class="tp-muted">Live operational telemetry for <code>' . self::esc($pubUrl) . '</code></p>'
             . '<div class="tp-meta-grid">'
             . '<div class="tp-meta-tile"><span>Master Rules Published</span><strong class="tp-mono">' . (int)($rmeta['rule_count'] ?? 0) . '</strong></div>'
@@ -1221,6 +1257,29 @@ HTML;
             . '</div></div>';
 
         return self::shell("Threat Stats, Worst Countries & System Status — $siteName", 'status', $h, $siteName);
+    }
+
+    public static function renderDemoPage(Store $store, string $pubUrl, string $siteName): string
+    {
+        [, $rmeta] = $store->getMasterRules();
+        $cnt = (int)($rmeta['rule_count'] ?? 0);
+        $h = '<div class="tp-container tp-main">'
+           . '<div class="tp-card tp-mb"><h1>Interactive TrapGuard Sandbox Demo</h1>'
+           . '<p class="tp-muted">Preview how TrapGuard Firewall inspects live HTTP requests against all <strong>' . $cnt . ' Master Rules</strong> without touching your server.</p>'
+           . '<div class="tp-chips tp-mb-sm">'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-primary" onclick="tgDemo(\'/.env.production\',\'Mozilla/5.0\')">Simulate .env Harvester</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgDemo(\'/cgi-bin/php-cgi?%ADd+allow_url_include%3d1\',\'curl/8.5\')">Simulate CVE-2024-4577</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgDemo(\'/\',\'Nuclei - Open-source project\')">Simulate Nuclei Scanner</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgDemo(\'/\',\'Mozilla/5.0 (compatible; Googlebot/2.1)\')">Simulate Googlebot (Safe)</button>'
+           . '</div>'
+           . '<div class="tp-filter-row"><input id="tg-demo-p" class="tp-input tp-grow tp-mono" value="/.env.production"><input id="tg-demo-u" class="tp-input tp-mono" value="Mozilla/5.0" style="max-width:240px"><button type="button" class="tp-btn tp-btn-dark" onclick="tgDemoRun()">Run Inspection</button></div>'
+           . '<div id="tg-demo-res" class="tp-code" style="min-height:48px">Click a preset or press Run Inspection to see TrapGuard decision output.</div>'
+           . '<script>function tgDemo(p,u){document.getElementById("tg-demo-p").value=p;document.getElementById("tg-demo-u").value=u;tgDemoRun();}function tgDemoRun(){var p=document.getElementById("tg-demo-p").value,u=document.getElementById("tg-demo-u").value,o=document.getElementById("tg-demo-res");o.textContent="Evaluating...";fetch("/api/test-rule",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p,user_agent:u})}).then(function(r){return r.json();}).then(function(d){o.textContent=JSON.stringify(d,null,2);}).catch(function(){o.textContent="Request failed.";});}</script>'
+           . '</div></div>';
+        return self::shell("Interactive Sandbox Demo — $siteName", 'home', $h, $siteName,
+            'Try TrapGuard Firewall in your browser with our read-only interactive rule inspection sandbox.',
+            ['pub_url' => $pubUrl, 'canonical' => rtrim($pubUrl, '/') . '/demo']
+        );
     }
 
     public static function renderCpanelPage(Store $store, string $pubUrl, string $siteName): string

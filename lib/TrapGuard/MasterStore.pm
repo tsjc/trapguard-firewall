@@ -1512,7 +1512,8 @@ sub verify_event_evidence {
     if ($rule =~ /\Aprotocol-smuggling:/i) {
         return (1, '');
     }
-    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-flood|http10-bot|cache-bust|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-abuse|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log):/i) {
+    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-flood|http10-bot|cache-bust|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-abuse|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape):/i
+        || $rule eq 'cloud-key-harvest' || $rule eq 'wp-plugin-cve-chain') {
         return (1, '');
     }
     if (lc($rule) eq 'session-fixation-query') {

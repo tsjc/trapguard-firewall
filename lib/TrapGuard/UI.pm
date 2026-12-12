@@ -1229,6 +1229,9 @@ sub render_body {
         : '<span class="tg-pill tg-pill-info">Firewall: ' . html_escape($drv_up) . '</span>';
 
     my $logs_pill = '<span class="tg-pill tg-pill-slate">' . int($watched) . ' Watched Log' . ($watched == 1 ? '' : 's') . '</span>';
+    my $shield_pct = safety_shield_score($cfg, $st->{cf_realip});
+    my $shield_cls = $shield_pct >= 85 ? 'tg-pill-ok' : ($shield_pct >= 60 ? 'tg-pill-warn' : 'tg-pill-danger');
+    my $shield_pill = '<span class="tg-pill ' . $shield_cls . '">Safety Shield: ' . int($shield_pct) . '%</span>';
 
     my $custom_brand = (ref($cfg) eq 'HASH' && defined $cfg->{brand_name} && $cfg->{brand_name} ne '' && $cfg->{brand_name} ne 'TrapGuard Firewall')
         ? $cfg->{brand_name} : '';
@@ -1263,7 +1266,7 @@ sub render_body {
            . '<span class="tg-edition">' . $edition_lbl . '</span></div>';
     $html .= '<p class="tg-subtitle">' . $sub_text . '</p>';
     $html .= '</div></div>';
-    $html .= '<div class="tg-status-strip">' . $daemon_pill . $mode_pill . $fw_pill . $logs_pill . '</div>';
+    $html .= '<div class="tg-status-strip">' . $daemon_pill . $mode_pill . $fw_pill . $logs_pill . $shield_pill . '</div>';
     $html .= '</div>';
 
     $html .= '<div class="tg-hero-actions">';

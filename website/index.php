@@ -1330,7 +1330,12 @@ if ($method !== 'GET' && $method !== 'HEAD') {
 header('Content-Type: text/html; charset=utf-8');
 
 if ($path === '/' || $path === '/index.php' || $path === '/index.html') {
-    echo PortalViews::renderHome($store, $_GET, $siteName, $pubUrl);
+    echo PortalViews::renderHome($store, $_GET, $siteName, $pubUrl, $peerIp);
+    exit;
+}
+
+if ($path === '/demo') {
+    echo PortalViews::renderDemoPage($store, $pubUrl, $siteName);
     exit;
 }
 

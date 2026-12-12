@@ -757,4 +757,53 @@ sub detect_cloudflared_tunnel {
     return { detected => 0, config_path => '', note => 'No local cloudflared tunnel configuration detected' };
 }
 
+# Multi-CDN Real-IP auto-configurator snippet generator for Fastly, Akamai, CloudFront, BunnyCDN, Sucuri & Cloudflare (#518, #1236)
+my %CDN_REALIP_PROFILES = (
+    cloudflare => {
+        header => 'CF-Connecting-IP',
+        cidrs  => ['173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22', '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32'],
+    },
+    fastly => {
+        header => 'Fastly-Client-IP',
+        cidrs  => ['23.235.32.0/20', '43.249.72.0/22', '103.244.50.0/24', '104.156.80.0/20', '151.101.0.0/16', '157.52.64.0/18', '167.82.0.0/17', '199.232.0.0/16', '2a04:4e40::/32', '2a04:4e42::/32'],
+    },
+    cloudfront => {
+        header => 'X-Forwarded-For',
+        cidrs  => ['13.32.0.0/15', '13.224.0.0/14', '52.84.0.0/15', '54.182.0.0/16', '54.230.0.0/16', '99.84.0.0/16', '130.176.0.0/16', '143.204.0.0/16', '205.251.192.0/19', '2600:9000::/28'],
+    },
+    bunnycdn => {
+        header => 'X-Forwarded-For',
+        cidrs  => ['89.187.160.0/19', '185.93.0.0/22', '185.152.64.0/22', '194.169.175.0/24', '2a02:6ea0::/32'],
+    },
+    sucuri => {
+        header => 'X-Sucuri-ClientIP',
+        cidrs  => ['192.88.134.0/23', '185.93.228.0/22', '66.248.200.0/22', '208.109.0.0/22', '2a02:fe80::/29'],
+    },
+    akamai => {
+        header => 'True-Client-IP',
+        cidrs  => ['23.0.0.0/12', '23.32.0.0/11', '23.64.0.0/14', '104.64.0.0/10', '184.24.0.0/13'],
+    },
+);
+
+sub render_cdn_realip_snippet {
+    my ($provider, $server_type) = @_;
+    my $p = $CDN_REALIP_PROFILES{lc($provider // '')} or return undef;
+    $server_type = lc($server_type || 'nginx');
+    if ($server_type eq 'apache') {
+        my @lines = (
+            "# TrapGuard Multi-CDN Real-IP ($provider — Apache mod_remoteip)",
+            "RemoteIPHeader $p->{header}",
+            (map { "RemoteIPTrustedProxy $_" } @{$p->{cidrs}}),
+        );
+        return join("\n", @lines) . "\n";
+    }
+    my @lines = (
+        "# TrapGuard Multi-CDN Real-IP ($provider — NGINX ngx_http_realip_module)",
+        (map { "set_real_ip_from $_;" } @{$p->{cidrs}}),
+        "real_ip_header $p->{header};",
+        "real_ip_recursive on;",
+    );
+    return join("\n", @lines) . "\n";
+}
+
 1;

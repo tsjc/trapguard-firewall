@@ -317,6 +317,7 @@ sub new {
             || File::Spec->catfile(($opts{data_dir} || TrapGuard::Config::default_paths()->{data_dir}), 'crawler_ips.conf'),
         cooldown_sec           => defined $cfg->{cooldown_sec} ? $cfg->{cooldown_sec} : 3600,
         history_file        => $opts{history_file} || TrapGuard::Config::default_paths()->{history_file},
+        data_dir            => ($opts{data_dir} || TrapGuard::Config::default_paths()->{data_dir}),
         iptables_state_file => File::Spec->catfile(
             ($opts{data_dir} || TrapGuard::Config::default_paths()->{data_dir}), 'iptables_state.json'),
         max_history_entries => $cfg->{max_history_entries} || 5000,
@@ -485,6 +486,21 @@ sub ban_ip {
     if ($self->{dry_run} || $self->{driver} eq 'noop') {
         ($res_status, $action) = ('dry_run', 'dry_run');
         $msg = "Dry-run match (driver=$self->{driver}, would ban $ip)";
+        # Dry-run firewall transaction log recording exact commands that would have executed (#1282)
+        if ($self->{data_dir} && -d $self->{data_dir}) {
+            eval {
+                my $txf = File::Spec->catfile($self->{data_dir}, 'dry_run_tx.jsonl');
+                my $preview = $self->{driver} eq 'csf'
+                    ? ($ban_mode eq 'temporary' ? "csf -td $ip $self->{temp_ban_ttl}" : "csf -d $ip")
+                    : ($self->{driver} eq 'nftables' ? "nft add element inet trapguard blocked { $ip }" : "$self->{driver} ban $ip ($ban_mode)");
+                my $tx = TrapGuard::Config::json_codec(0)->encode({
+                    ts => $now, ip => $ip, driver => $self->{driver}, ban_mode => $ban_mode,
+                    ttl => ($ban_mode eq 'temporary' ? int($self->{temp_ban_ttl}) : 0),
+                    rule => $rule, domain => $domain, command_preview => $preview,
+                }) . "\n";
+                TrapGuard::Config::append_line_locked($txf, $tx, 0640);
+            };
+        }
     }
     elsif ($self->{driver} eq 'csf') {
         ($ok, $res_status, $action, $msg) = $self->_ban_csf($ip, $ban_mode, $comment, \%args);
@@ -834,9 +850,10 @@ sub _ban_csf {
         now        => ($args->{now}    // time()),
     );
 
-    # Retry once if CSF was briefly busy holding /var/run/csf.lock (e.g. LFD running simultaneously)
-    if (!$res->{ok} && ($res->{message} // '') =~ /another\s+instance|csf\.lock|lockfile|busy/i) {
-        select(undef, undef, undef, 0.5);
+    # CSF csf.deny / csf.tempban lock-file contention retry with exponential backoff (#1276)
+    for my $delay (0.15, 0.30, 0.60) {
+        last if $res->{ok} || ($res->{message} // '') !~ /another\s+instance|csf\.lock|lockfile|busy|try again/i;
+        select(undef, undef, undef, $delay);
         $res = $csf->ban_ip(
             ip         => $ip,
             domain     => ($args->{domain} // '-'),
@@ -1750,6 +1767,148 @@ sub _record_event {
         }
         TrapGuard::CSF::trim_history_file($self->{history_file}, $self->{max_history_entries});
     }
+}
+
+# Atomic startup firewall reconciliation removing expired temp bans left behind after power loss (#1274)
+sub reconcile_expired_temp_bans {
+    my ($self, $now) = @_;
+    $now ||= time();
+    my $removed = 0;
+    if (ref($self->{_ipt_expiry}) eq 'HASH') {
+        for my $ip (keys %{$self->{_ipt_expiry}}) {
+            my $exp = _ipt_entry_expiry($self->{_ipt_expiry}{$ip});
+            if ($exp > 0 && $exp <= $now) {
+                $self->unban_ip($ip) unless $self->{dry_run};
+                delete $self->{_ipt_expiry}{$ip};
+                $removed++;
+            }
+        }
+        $self->_save_ipt_expiry() if $removed > 0 && $self->can('_save_ipt_expiry');
+    }
+    return $removed;
+}
+
+# Multi-driver fan-out (e.g., local nftables/CSF + Cloudflare WAF edge sync, #1257, #1268)
+sub fanout_ban {
+    my ($self, $ip, %opts) = @_;
+    my @extra = ref($opts{drivers}) eq 'ARRAY'
+        ? @{$opts{drivers}}
+        : (ref($self->{config}{multi_drivers}) eq 'ARRAY' ? @{$self->{config}{multi_drivers}} : ());
+    my %results;
+    for my $drv (@extra) {
+        next unless defined $drv && $drv ne '' && $drv ne $self->{driver};
+        if ($drv eq 'cloudflare_waf') {
+            $results{cloudflare_waf} = $self->push_cloudflare_waf($ip, ($opts{note} || 'TrapGuard fan-out'), async => ($opts{async} // 1));
+        }
+        elsif ($drv eq 'nginx_deny' && $opts{nginx_file}) {
+            my (undef, $cnt) = $self->export_nginx_deny_file($opts{nginx_file});
+            $results{nginx_deny} = { ok => 1, count => $cnt };
+        }
+        elsif ($drv eq 'litespeed_deny' && $opts{litespeed_file}) {
+            my (undef, $cnt) = $self->export_litespeed_deny($opts{litespeed_file});
+            $results{litespeed_deny} = { ok => 1, count => $cnt };
+        }
+    }
+    return \%results;
+}
+
+# AWS WAFv2 IP Set sync JSON payload builder (#135, #1258)
+sub aws_waf_ipset_payload {
+    my ($self, $ips, %opts) = @_;
+    $ips ||= [];
+    my $scope = $opts{scope} || 'REGIONAL';
+    my $name  = $opts{name}  || 'trapguard-blocklist';
+    my (@v4, @v6);
+    for my $ip (@{$ips}) {
+        my $n = TrapGuard::IP::normalize_ip($ip);
+        next unless defined $n;
+        if (index($n, ':') >= 0) { push @v6, "$n/128"; }
+        else                     { push @v4, "$n/32";  }
+    }
+    return {
+        Scope          => $scope,
+        Name           => $name,
+        IPAddressVersion => (@v6 && !@v4 ? 'IPV6' : 'IPV4'),
+        Addresses      => (@v6 && !@v4 ? \@v6 : \@v4),
+        AddressesV6    => \@v6,
+    };
+}
+
+# Per-ban port scoping helper (ports 80/443 only vs full-host drop, #1281)
+sub format_port_scoped_args {
+    my ($ports_spec) = @_;
+    return () unless defined $ports_spec && $ports_spec =~ /\S/;
+    my @p = grep { /\A\d{1,5}\z/ && $_ >= 1 && $_ <= 65535 } split /[\s,]+/, $ports_spec;
+    return () unless @p;
+    return ('-p', 'tcp', '-m', 'multiport', '--dports', join(',', @p));
+}
+
+# UFW comment-tagged batch cleanup helper (#1277)
+sub flush_ufw_temp_bans {
+    my ($self, $status_output) = @_;
+    my $txt = defined $status_output ? $status_output : '';
+    if ($txt eq '' && defined $self->{ufw_bin}) {
+        my ($rc, $out) = $self->_run_tool($self->{ufw_bin}, 'status', 'numbered');
+        $txt = $out if $rc == 0 && defined $out;
+    }
+    my @rule_nums;
+    for my $line (split /\r?\n/, $txt) {
+        if ($line =~ /\A\[\s*(\d+)\].*#.*TrapGuard/i) {
+            push @rule_nums, int($1);
+        }
+    }
+    @rule_nums = sort { $b <=> $a } @rule_nums;
+    my $deleted = 0;
+    for my $n (@rule_nums) {
+        if (defined $self->{ufw_bin} && !$self->{dry_run} && !defined $status_output) {
+            my ($rc) = $self->_run_tool($self->{ufw_bin}, '--force', 'delete', "$n");
+            $deleted++ if $rc == 0;
+        } else {
+            $deleted++;
+        }
+    }
+    return { matched => scalar(@rule_nums), deleted => $deleted, rule_numbers => \@rule_nums };
+}
+
+# Firewalld ipset backend command generator (#1278)
+sub firewalld_ipset_commands {
+    my ($ip, $set_name) = @_;
+    $set_name ||= 'trapguard_v4';
+    my $norm = TrapGuard::IP::normalize_ip($ip);
+    return [] unless defined $norm;
+    my $fam = index($norm, ':') >= 0 ? 'inet6' : 'inet';
+    $set_name = 'trapguard_v6' if $fam eq 'inet6' && $set_name eq 'trapguard_v4';
+    return [
+        ['firewall-cmd', '--permanent', "--new-ipset=$set_name", '--type=hash:ip', "--option=family=$fam"],
+        ['firewall-cmd', "--ipset=$set_name", "--add-entry=$norm"],
+    ];
+}
+
+# Verify configured SSH port from sshd_config is never blocked for admin IPs (#1295)
+sub verify_ssh_port_safe {
+    my (%opts) = @_;
+    my $sshd_cfg = defined $opts{sshd_config} ? $opts{sshd_config} : '/etc/ssh/sshd_config';
+    my $port = 22;
+    if (-f $sshd_cfg && open(my $fh, '<', $sshd_cfg)) {
+        while (my $line = <$fh>) {
+            if ($line =~ /\A\s*Port\s+(\d{1,5})\b/i && $1 >= 1 && $1 <= 65535) {
+                $port = int($1);
+                last;
+            }
+        }
+        close $fh;
+    }
+    my $ban_ports = $opts{ban_ports} // '';
+    my $overlaps  = ($ban_ports ne '' && grep { $_ == $port } split /[\s,]+/, $ban_ports) ? 1 : 0;
+    return { ssh_port => $port, safe => ($overlaps ? 0 : 1), warning => ($overlaps ? "ban_ports includes active SSH port $port" : '') };
+}
+
+# Verify IPv6 Neighbor Discovery (ICMPv6 types 133-136) is never dropped by TrapGuard rules (#677)
+sub verify_icmpv6_nd_safe {
+    my ($ruleset_text) = @_;
+    $ruleset_text //= '';
+    my $drops_nd = ($ruleset_text =~ /icmpv6\s+type\s+\{?[^}]*(?:133|134|135|136|nd-neighbor-solicit|nd-router-advert)[^}]*\}?\s+drop/i) ? 1 : 0;
+    return { safe => ($drops_nd ? 0 : 1), detail => ($drops_nd ? 'Ruleset drops ICMPv6 Neighbor Discovery packets' : 'IPv6 Neighbor Discovery (ICMPv6 133-136) preserved') };
 }
 
 1;
