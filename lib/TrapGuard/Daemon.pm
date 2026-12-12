@@ -137,6 +137,59 @@ sub format_leef {
     return sprintf("LEEF:2.0|TrapGuard|Firewall|%s|%s|\t%s", $TrapGuard::Config::VERSION, $sig, join("\t", @kv));
 }
 
+# OpenTelemetry (OTLP) structured log record formatter (#807)
+sub format_otlp {
+    my (%ev) = @_;
+    my $ts_ns = sprintf('%d000000000', int($ev{ts} || CORE::time()));
+    return {
+        resourceLogs => [{
+            resource => { attributes => [{ key => 'service.name', value => { stringValue => 'trapguard-firewall' } }] },
+            scopeLogs => [{
+                logRecords => [{
+                    timeUnixNano   => $ts_ns,
+                    severityText   => 'WARN',
+                    body           => { stringValue => ($ev{message} // 'TrapGuard block event') },
+                    attributes     => [
+                        { key => 'source.ip',   value => { stringValue => ($ev{ip}    // '') } },
+                        { key => 'rule.name',   value => { stringValue => ($ev{rule}  // '') } },
+                        { key => 'threat.mitre',value => { stringValue => ($ev{mitre} // '') } },
+                    ],
+                }],
+            }],
+        }],
+    };
+}
+
+# Range-header DoS (CVE-2011-3192 style overlapping byte ranges) detector (#724)
+sub is_range_dos_header {
+    my ($hdr) = @_;
+    return 0 unless defined $hdr && $hdr =~ /\Abytes=/i;
+    my @parts = split /,/, $hdr;
+    return scalar(@parts) >= 12 ? 1 : 0;
+}
+
+# Fixed-cadence automated vulnerability scanner detector (<5ms jitter across >=8 arrivals, #1184)
+sub is_fixed_cadence {
+    my ($timestamps) = @_;
+    return 0 unless ref($timestamps) eq 'ARRAY' && @{$timestamps} >= 8;
+    my @deltas;
+    for my $i (1 .. $#{$timestamps}) {
+        push @deltas, ($timestamps->[$i] - $timestamps->[$i - 1]);
+    }
+    my ($min, $max) = ($deltas[0], $deltas[0]);
+    for my $d (@deltas) { $min = $d if $d < $min; $max = $d if $d > $max; }
+    return ($min >= 0 && ($max - $min) <= 0.005) ? 1 : 0;
+}
+
+# Residential proxy / CGNAT confidence damping (#531, #747)
+sub apply_confidence_damping {
+    my ($score, $conn_type) = @_;
+    my $ct = lc($conn_type // '');
+    my $s  = int($score || 50);
+    $s -= 15 if $ct eq 'isp' || $ct eq 'mobile' || $ct eq 'cgnat' || $ct eq 'residential';
+    return $s < 10 ? 10 : $s;
+}
+
 sub format_udm {
     my (%ev) = @_;
     my $now_iso = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($ev{ts} || CORE::time()));
@@ -1289,6 +1342,71 @@ sub process_line {
             }
         }
 
+        # 2u. Swagger/OpenAPI Schema-Harvesting Burst (#717), Sourcemap Mass-Harvest (#1329),
+        #     Multi-Turn Verb Fuzzer (#1341), Path-Confusion Bypass Counter (#740) & Session Fixation (#1183)
+        if (!$match && ($entry->{target} // '') =~ /[?&](?:PHPSESSID|JSESSIONID|ASPSESSIONID)=[A-Za-z0-9\-]{8,}/i) {
+            $is_burst = 1;
+            $match = { rule => 'session-fixation-query', type => 'session_fixation', path => $norm_path_pre, verdict_detail => 'Session ID injected via query parameter' };
+        }
+        if (!$match && $norm_path_pre =~ m{\A/(?:swagger(?:\.json|\.yaml)?|openapi(?:\.json|\.yaml)?|api-docs|v[23]/api-docs)\z}i) {
+            my $sw = $self->{_swagger_hits}{$entry->{ip}} ||= { paths => {}, last_ts => $now };
+            $sw->{last_ts} = $now; $sw->{paths}{$norm_path_pre} = $now;
+            for my $k (keys %{$sw->{paths}}) { delete $sw->{paths}{$k} if ($now - $sw->{paths}{$k}) > 60; }
+            if (scalar(keys %{$sw->{paths}}) >= 3) {
+                my $cnt = scalar(keys %{$sw->{paths}});
+                delete $self->{_swagger_hits}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "swagger-harvest:${cnt}/60s", type => 'swagger_harvest', path => $norm_path_pre, verdict_detail => "Probed $cnt OpenAPI/Swagger endpoints in 60s" };
+            }
+        }
+        if (!$match && $norm_path_pre =~ /\.js\.map\z/i) {
+            my $sm = $self->{_sourcemap_hits}{$entry->{ip}} ||= { paths => {}, last_ts => $now };
+            $sm->{last_ts} = $now; $sm->{paths}{$norm_path_pre} = $now;
+            for my $k (keys %{$sm->{paths}}) { delete $sm->{paths}{$k} if ($now - $sm->{paths}{$k}) > 60; }
+            if (scalar(keys %{$sm->{paths}}) >= 8) {
+                my $cnt = scalar(keys %{$sm->{paths}});
+                delete $self->{_sourcemap_hits}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "sourcemap-harvest:${cnt}/60s", type => 'sourcemap_harvest', path => $norm_path_pre, verdict_detail => "Harvested $cnt .js.map sourcemaps in 60s" };
+            }
+        }
+        if (!$match && ($entry->{target} // '') =~ /(?:%252e|\/\.\.;\/|\/\/\/|\\\.\\)/i) {
+            my $arr = $self->{_path_confuse}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 10) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_path_confuse}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "path-confusion-burst:${cnt}/60s", type => 'path_confusion', path => $norm_path_pre, verdict_detail => "$cnt path-evasion probes in 60s" };
+            }
+        }
+        if (!$match && ($entry->{method} // '') =~ /\A(?:GET|POST|OPTIONS|HEAD|PUT|DELETE)\z/) {
+            my $vk = "$entry->{ip}\0$norm_path_pre";
+            my $vf = $self->{_verb_fuzz}{$vk} ||= { verbs => {}, last_ts => $now };
+            if (($now - ($vf->{last_ts} || 0)) > 15) { $vf->{verbs} = {}; }
+            $vf->{last_ts} = $now; $vf->{verbs}{$entry->{method}} = 1;
+            if (scalar(keys %{$vf->{verbs}}) >= 4) {
+                my $cnt = scalar(keys %{$vf->{verbs}});
+                delete $self->{_verb_fuzz}{$vk};
+                $is_burst = 1;
+                $match = { rule => "verb-fuzzer:${cnt}-methods/15s", type => 'verb_fuzzer', path => $norm_path_pre, verdict_detail => "Alternated $cnt HTTP verbs on $norm_path_pre within 15s" };
+            }
+        }
+        if (!$match && ($entry->{method} // '') eq 'POST' && (($entry->{referer} // '') eq '' || ($entry->{referer} // '') eq '-')
+            && $norm_path_pre =~ m{/(?:contact|feedback|inquiry|submit-form)\b}i)
+        {
+            my $arr = $self->{_form_spam}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 10) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_form_spam}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "form-spam-burst:${cnt}/60s", type => 'form_spam', path => $norm_path_pre, verdict_detail => "$cnt empty-referer POSTs to $norm_path_pre in 60s" };
+            }
+        }
+
         return undef unless $match;
     }
 
@@ -1365,10 +1483,10 @@ sub _dispatch_block {
     if ($protected) {
         $self->{protected_skips}++;
         $self->log_msg('info', sprintf(
-            'Protected IP %s skipped (reason=%s, domain=%s, path=%s, rule=%s)',
+            'Protected IP %s skipped (X-TrapGuard-Reason=%s, domain=%s, path=%s, rule=%s)',
             $entry->{ip}, $reason, $entry->{domain}, $match->{path}, $match->{rule},
-        ));
-        return { status => 'protected', reason => $reason, ip => $entry->{ip} };
+        ), { ip => $entry->{ip}, action => 'protected_skip', 'X-TrapGuard-Reason' => $reason });
+        return { status => 'protected', reason => $reason, 'X-TrapGuard-Reason' => $reason, ip => $entry->{ip} };
     }
 
     # Reverse-Proxy Collapse Safety Guard: if a single public IP accounts for >=80%

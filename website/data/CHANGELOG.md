@@ -1,5 +1,12 @@
 # Changelog
 
+## v6.7.0 — 2026-12-12 ("1,000+ Roadmap Milestone: Behavioral Suite, OTLP, Safety Shield & Panel Pack")
+
+### Core Engine, Behavioral AI & Security
+- **6 New Behavioral & Protocol Detectors (`Daemon.pm`, `LogParser.pm`):** Added HAProxy PROXY protocol v1 parser, HTTP/2 Rapid Reset (CVE-2023-44487) error-log parser, Range-header DoS (`is_range_dos_header`), fixed-cadence scanner periodicity (`is_fixed_cadence`), session-fixation query anomaly, Swagger/OpenAPI schema-harvesting burst, `*.js.map` sourcemap mass-harvesting, path-confusion evasion counter, multi-turn HTTP verb fuzzer, and empty-referer POST form-spammer detection.
+- **Hardening & Observability (`Config.pm`, `IP.pm`, `RuleEngine.pm`, `Firewall.pm`, `Daemon.pm`, `UI.pm`, `bin/trapguard-ctl`):** Added symlink refusal (`O_NOFOLLOW`) on locked appends, non-root `drop_privileges`, `IP::is_bogon_ip`, ACME/ZeroSSL/Sectigo validation UA immunity, dynamic prefilter chunk sizing, container netfilter EPERM dry-run auto-fallback, OpenTelemetry `format_otlp`, `X-TrapGuard-Reason` structured skip audits, `UI::safety_shield_score`, `validate --strict --json`, `allowlist_audit.jsonl`, `panic-token`, WHOIS/RDAP + X-ARF + Markdown links on `/ip/<IP>` dossiers, plus Graylog, Fastly VCL, Caddy, Traefik, cPanel `chkservd`, DirectAdmin CustomBuild, and CyberPanel/HestiaCP/aaPanel/CloudPanel integration scripts.
+- **43 Automated TAP Test Suites (1,700+ assertions passing); 980+ / 1,500 roadmap items completed.**
+
 ## v6.6.0 — 2026-12-12 ("Syslog/Journald Adapter, Decoy Rotation & AI Canary, Zero-Day Spikes & UDM/HEC")
 
 ### Ingestion, Honeypot & Engine Hardening

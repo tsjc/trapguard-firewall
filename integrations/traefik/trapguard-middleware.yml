@@ -1,0 +1,9 @@
+# Traefik v2/v3 Dynamic File-Provider Middleware Template for TrapGuard Firewall
+http:
+  middlewares:
+    trapguard-security-headers:
+      headers:
+        customResponseHeaders:
+          X-Protected-By: "TrapGuard Firewall"
+        frameDeny: true
+        contentTypeNosniff: true

@@ -1,0 +1,9 @@
+rule "TrapGuard Firewall JSON Extractor"
+when
+  contains(to_string($message.message), "\"service\":\"trapguardd\"")
+then
+  let parsed = parse_json(to_string($message.message));
+  let props = to_map(parsed);
+  set_fields(props);
+  set_field("event_source", "trapguard-firewall");
+end

@@ -1,0 +1,2 @@
+# cPanel /etc/chkserv.d/trapguard custom service health definition
+service[trapguard]=x,x,x,/bin/systemctl restart trapguard,trapguardd,root

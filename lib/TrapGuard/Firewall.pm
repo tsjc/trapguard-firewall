@@ -549,6 +549,16 @@ sub ban_ip {
         }
     }
 
+    # Self-healing dry-run fallback if kernel netfilter modules are unavailable inside unprivileged containers (#1063)
+    if (!$ok && !$self->{dry_run} && $self->{driver} ne 'noop'
+        && ($msg =~ /Operation not permitted|can't initialize (?:iptables|ip6tables) table|Permission denied.*netfilter|NF_TABLES/i))
+    {
+        $self->{dry_run} = 1;
+        ($ok, $res_status, $action) = (1, 'dry_run', 'dry_run');
+        $msg = "Container netfilter restricted; fell back cleanly to dry-run ($msg)";
+        $self->{logger}->('warn', "[$self->{driver}] $msg");
+    }
+
     if ($ok && $res_status ne 'csf_allowed') {
         $self->{_cooldown}{$ip} = $now;
         # Optional: sever active keep-alive attacker sockets via conntrack when enabled
@@ -1009,22 +1019,27 @@ sub _ban_iptables {
         return (1, 'already_blocked', $ban_mode, 'rule already present');
     }
 
-    my @insert_rc;
+    my (@insert_rc, @insert_err);
     if ($v4 && defined $self->{iptables_bin}) {
         my ($rc, $out) = $self->_run_tool($self->{iptables_bin},
             '-I', 'INPUT', '1', '-s', $ip, '-j', $target, '-w', '5',
             '-m', 'comment', '--comment', $comment);
         push @insert_rc, $rc;
+        $out =~ s/\s+\z// if defined $out;
+        push @insert_err, $out if $rc != 0 && defined $out && $out ne '';
     }
     if ($v6 && defined $self->{ip6tables_bin}) {
         my ($rc, $out) = $self->_run_tool($self->{ip6tables_bin},
             '-I', 'INPUT', '1', '-s', $ip, '-j', $target, '-w', '5',
             '-m', 'comment', '--comment', $comment);
         push @insert_rc, $rc;
+        $out =~ s/\s+\z// if defined $out;
+        push @insert_err, $out if $rc != 0 && defined $out && $out ne '';
     }
 
     if (grep { $_ != 0 } @insert_rc) {
-        return (0, 'csf_error', 'error', 'iptables insert failed');
+        my $detail = @insert_err ? join(' | ', @insert_err) : 'iptables insert failed';
+        return (0, 'csf_error', 'error', $detail);
     }
 
     $self->_note_ipt_expiry($ip, $ban_mode, $now, $comment);

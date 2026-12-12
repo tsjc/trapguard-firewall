@@ -203,12 +203,15 @@ sub parse_line {
         return undef;
     }
 
-    # Extract User-Agent and optional JA3/JA4 TLS fingerprints from combined log tail
+    # Extract response byte length, User-Agent, Referer & optional JA3/JA4 from combined log tail
+    my $bytes = 0;
+    my $referer = '';
     my $user_agent = '';
     my ($ja3, $ja4) = ('', '');
     if (defined $tail && $tail ne '') {
-        if (index($tail, '"') >= 0 && $tail =~ $RE_UA) {
-            $user_agent = $1;
+        $bytes = int($1) if $tail =~ /\A\s+(\d+)\b/;
+        if (index($tail, '"') >= 0 && $tail =~ /"((?:\\.|[^"\\])*)"\s+"((?:\\.|[^"\\])*)"/) {
+            ($referer, $user_agent) = ($1, $2);
             $user_agent =~ s/\\"/"/g if index($user_agent, '\\"') >= 0;
         }
         if ($tail =~ /\bja3=([0-9a-fA-F]{32})\b/i) {
@@ -242,6 +245,8 @@ sub parse_line {
         target     => $target,
         protocol   => $protocol,
         status     => ($status ne '-' && length($status) == 3) ? int($status) : 0,
+        bytes      => $bytes,
+        referer    => $referer,
         user_agent => $user_agent,
         ($ja3 ne '' ? (ja3 => $ja3) : ()),
         ($ja4 ne '' ? (ja4 => $ja4) : ()),
@@ -385,6 +390,27 @@ sub parse_auth_line {
         proto  => $proto,
         source => ($source_path // ''),
     };
+}
+
+# HAProxy PROXY protocol v1 header parser (#535)
+sub parse_proxy_protocol_v1 {
+    my ($line) = @_;
+    return undef unless defined $line && $line =~ /\APROXY\s+(TCP4|TCP6)\s+(\S+)\s+(\S+)\s+(\d{1,5})\s+(\d{1,5})\r?\n?\z/;
+    my ($proto, $src_raw, $dst_raw, $sp, $dp) = ($1, $2, $3, int($4), int($5));
+    my $src = TrapGuard::IP::normalize_ip($src_raw);
+    my $dst = TrapGuard::IP::normalize_ip($dst_raw);
+    return undef unless defined $src && defined $dst && $sp <= 65535 && $dp <= 65535;
+    return { proto => $proto, src_ip => $src, dst_ip => $dst, src_port => $sp, dst_port => $dp };
+}
+
+# HTTP/2 Rapid Reset (CVE-2023-44487) NGINX/Apache error-log parser (#741)
+sub parse_http2_reset_line {
+    my ($line) = @_;
+    return undef unless defined $line && $line =~ /(?:client prematurely closed|HTTP\/2.*RST_STREAM|too many.*reset|h2_stream.*reset)/i;
+    my $raw_ip;
+    $raw_ip = $1 if $line =~ /\bclient:\s*([0-9A-Fa-f:.]+)/i || $line =~ /\[client\s+([0-9A-Fa-f:.]+)(?::\d+)?\]/i;
+    my $ip = TrapGuard::IP::normalize_ip($raw_ip);
+    return defined $ip ? { ip => $ip, event => 'http2_rapid_reset' } : undef;
 }
 
 1;

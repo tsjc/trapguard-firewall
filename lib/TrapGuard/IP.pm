@@ -776,6 +776,17 @@ sub is_local_server_ip {
 
 sub builtin_cdn_webhook_cidrs { return [@CDN_WEBHOOK_CIDRS]; }
 
+# Built-in Bogon/Martian IP filter preventing polluted X-Forwarded-For headers from poisoning logs (#1240)
+sub is_bogon_ip {
+    my ($ip) = @_;
+    my $n = normalize_ip($ip);
+    return 1 unless defined $n;
+    for my $c (@ALWAYS_PROTECTED_CIDRS, @PRIVATE_CIDRS, '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24', '198.18.0.0/15', '2001:db8::/32') {
+        return 1 if ip_in_cidr($n, $c);
+    }
+    return 0;
+}
+
 sub is_documentation_ip {
     my ($ip) = @_;
     for my $c (@DOCUMENTATION_CIDRS) {

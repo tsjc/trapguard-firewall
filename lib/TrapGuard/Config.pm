@@ -9,7 +9,7 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '6.6.0';
+our $VERSION = '6.7.0';
 
 # Strict JSON decode guard enforcing max payload size, control-char hygiene & max nesting depth (#873, #888)
 sub decode_json_safe {
@@ -604,6 +604,8 @@ sub append_line_locked {
     my $dir = dirname($path);
     make_path($dir, { mode => 0755 }) unless -d $dir;
 
+    # Refuse writing through a symlink (O_NOFOLLOW safety, #895)
+    die "Refusing to append to symlink $path\n" if -l $path;
     open my $fh, '>>', $path or die "Cannot append to $path: $!\n";
     flock($fh, LOCK_EX) or die "Cannot lock $path: $!\n";
     print {$fh} $line;
@@ -612,6 +614,20 @@ sub append_line_locked {
     close $fh;
     chmod($mode, $path);
     return 1;
+}
+
+# Optional non-root privilege drop helper for portal/master daemons (#349)
+sub drop_privileges {
+    my ($user) = @_;
+    return (1, 'already non-root') if $> != 0;
+    return (0, 'Username required') unless defined $user && $user =~ /\A[a-z_][a-z0-9._\-]{0,31}\z/;
+    my ($name, undef, $uid, $gid) = getpwnam($user);
+    return (0, "User '$user' not found") unless defined $uid;
+    $) = "$gid $gid";
+    $( = $gid;
+    $> = $uid;
+    $< = $uid;
+    return ($> == $uid && $< == $uid) ? (1, "Dropped privileges to $name ($uid:$gid)") : (0, "Failed dropping privileges to $user");
 }
 
 sub normalize_domain_pattern {

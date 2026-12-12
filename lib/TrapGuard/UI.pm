@@ -1183,6 +1183,20 @@ sub _shield_svg {
          . qq{</svg>};
 }
 
+# Visual Safety Shield Score (0-100%) confirming Cloudflare, crawlers, private IPs, and backup protections (#1249)
+sub safety_shield_score {
+    my ($cfg, $cf_realip) = @_;
+    return 0 unless ref($cfg) eq 'HASH';
+    my $score = 0;
+    $score += 20 if TrapGuard::Config::to_bool($cfg->{ignore_private_ips});
+    $score += 20 if TrapGuard::Config::to_bool($cfg->{protect_cloudflare_ips});
+    $score += 20 if !defined $cfg->{protect_search_crawlers} || TrapGuard::Config::to_bool($cfg->{protect_search_crawlers});
+    $score += 15 if !defined $cfg->{protect_cdn_webhooks} || TrapGuard::Config::to_bool($cfg->{protect_cdn_webhooks});
+    $score += 15 if TrapGuard::Config::to_bool($cfg->{proxy_collapse_guard});
+    $score += 10 if !ref($cf_realip) || !$cf_realip->{any_missing};
+    return $score > 100 ? 100 : $score;
+}
+
 sub render_body {
     my ($st) = @_;
     my $cfg      = $st->{config};

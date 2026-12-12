@@ -608,11 +608,12 @@ sub _unwrap_re_str {
 
 sub _build_prefilters {
     my ($rules, $chunk_size, $ci) = @_;
-    $chunk_size ||= 64;
+    my $n = scalar(@{$rules || []});
+    return [] unless $n;
+    # Dynamic regex chunk auto-tuning based on compiled rule count (#1042)
+    $chunk_size ||= ($n > 400 ? 96 : ($n > 150 ? 64 : 32));
     $ci = 1 unless defined $ci;
     my @chunks;
-    my $n = scalar(@{$rules || []});
-    return \@chunks unless $n;
 
     for (my $i = 0; $i < $n; $i += $chunk_size) {
         my $end = $i + $chunk_size - 1;
@@ -1035,8 +1036,10 @@ sub explain {
     my $cmp_path  = $ci ? lc($eval_path) : $eval_path;
     my $cmp_base  = $ci ? lc($basename)  : $basename;
 
-    # Built-in zero-touch ACME / AutoSSL / Sectigo / ZeroSSL challenge-path immunity
-    if ($cmp_path =~ m{\A/\.well-known/(?:acme-challenge|pki-validation)/}) {
+    # Built-in zero-touch ACME / AutoSSL / Sectigo / ZeroSSL challenge-path & validation-UA immunity (#537, #1079)
+    if ($cmp_path =~ m{\A/\.well-known/(?:acme-challenge|pki-validation)/}
+        || ($eval_ua ne '' && $eval_ua =~ /\b(?:Let's Encrypt validation server|ZeroSSL|Sectigo DCV|COMODO DCV|cPanel-HTTP-Client)\b/i))
+    {
         return {
             matched         => 0,
             excluded        => 1,

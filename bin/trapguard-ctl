@@ -430,9 +430,13 @@ if ($cmd eq 'doctor') {
 }
 
 if ($cmd eq 'validate') {
+    my ($strict, $as_json) = (0, 0);
+    GetOptionsFromArray(\@ARGV, 'strict' => \$strict, 'json' => \$as_json);
     my $cfg = eval { TrapGuard::Config::load_config($paths->{config_file}) };
     if ($@) {
-        print STDERR "CONFIG ERROR: $@";
+        my $err = "$@";
+        if ($as_json) { print TrapGuard::Config::json_codec(1)->encode({ ok => JSON::PP::false, errors => [$err] }); exit 1; }
+        print STDERR "CONFIG ERROR: $err";
         exit 1;
     }
 
@@ -440,8 +444,18 @@ if ($cmd eq 'validate') {
     my ($rok, $rerr, $rcnt) = TrapGuard::RuleEngine::validate_rules_text(TrapGuard::Config::read_text_file($paths->{rules_file}), $ci);
     my ($eok, $eerr, $ecnt) = TrapGuard::RuleEngine::validate_exclusions_text(TrapGuard::Config::read_text_file($paths->{exclusions_file}), $ci);
     my ($aok, $aerr, $acnt) = TrapGuard::IP::validate_allowlist_text(TrapGuard::Config::read_text_file($paths->{allowlist_file}));
+    my $cwarns = TrapGuard::Config::config_warnings($cfg);
 
     my @all_errs = (@{$rerr}, @{$eerr}, @{$aerr});
+    push @all_errs, @{$cwarns} if $strict && @{$cwarns};
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode({
+            ok => (@all_errs ? JSON::PP::false : JSON::PP::true),
+            rules => $rcnt, exclusions => $ecnt, allowlist => $acnt,
+            warnings => $cwarns, errors => \@all_errs,
+        });
+        exit(@all_errs ? 1 : 0);
+    }
     if (@all_errs) {
         print STDERR "VALIDATION FAILED:\n" . join("\n", map { "  - $_" } @all_errs) . "\n";
         exit 1;
@@ -565,6 +579,16 @@ if ($cmd eq 'allow') {
     $current .= "\n" if $current ne '' && substr($current, -1) ne "\n";
     my $line = $comment ne '' ? "$entry  # $comment\n" : "$entry\n";
     TrapGuard::Config::write_file_atomic($paths->{allowlist_file}, $current . $line, 0640);
+    # Allowlist audit trail (#547)
+    eval {
+        my $al_audit = File::Spec->catfile($paths->{data_dir}, 'allowlist_audit.jsonl');
+        my $rec = TrapGuard::Config::json_codec(0)->encode({
+            ts => time(), iso_time => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
+            actor => ($ENV{SUDO_USER} || $ENV{USER} || 'root'),
+            entry => $entry, comment => $comment,
+        }) . "\n";
+        TrapGuard::Config::append_line_locked($al_audit, $rec, 0640);
+    };
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "Added $entry to $paths->{allowlist_file}. $rmsg\n";
     exit 0;
@@ -2218,6 +2242,20 @@ if ($cmd eq 'exclude-domain') {
     }
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "Disabled & excluded domain $dom ($entry). $rmsg\n";
+    exit 0;
+}
+
+if ($cmd eq 'panic-token') {
+    require Digest::SHA;
+    my $tok = '';
+    if (open my $ur, '<', '/dev/urandom') { binmode($ur); my $b; read($ur, $b, 24); close $ur; $tok = unpack('H*', $b); }
+    $tok = Digest::SHA::sha256_hex($$ . time() . rand()) if length($tok) < 32;
+    my $f = File::Spec->catfile($paths->{data_dir}, 'panic_unban_token.json');
+    my $exp = time() + 3600;
+    TrapGuard::Config::write_file_atomic($f, TrapGuard::Config::json_codec(1)->encode({
+        token_sha256 => Digest::SHA::sha256_hex($tok), expires_at => $exp,
+    }), 0600);
+    print "Emergency single-use panic-unban token (valid 1h): $tok\n";
     exit 0;
 }
 

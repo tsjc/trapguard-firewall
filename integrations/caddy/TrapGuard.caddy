@@ -1,0 +1,5 @@
+# Caddy v2 TrapGuard Dynamic IP Blocker snippet
+# Refresh with: curl -fsSL https://trapguardfirewall.com/feeds/caddy.txt -o /etc/caddy/trapguard.caddy && caddy reload
+(trapguard_shield) {
+    import /etc/caddy/trapguard.caddy
+}
