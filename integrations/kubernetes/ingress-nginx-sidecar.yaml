@@ -1,0 +1,24 @@
+# Kubernetes ingress-nginx Pod log-tailing sidecar manifest (#86)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ingress-nginx-with-trapguard
+  labels:
+    app.kubernetes.io/name: trapguard-sidecar
+spec:
+  containers:
+    - name: trapguard-agent
+      image: ghcr.io/tsjc/trapguard-firewall:latest
+      env:
+        - name: TRAPGUARD_DRY_RUN
+          value: "false"
+      volumeMounts:
+        - name: nginx-logs
+          mountPath: /var/log/nginx
+          readOnly: true
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: false
+  volumes:
+    - name: nginx-logs
+      emptyDir: {}

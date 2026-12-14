@@ -1507,4 +1507,89 @@ sub should_block_ai_crawler {
     return $cls eq 'ai_training_harvester' ? 1 : 0;
 }
 
+# Record empirical rule hit frequency for hot-rule observability & ordering (#1034)
+sub record_rule_hit {
+    my ($self, $rule) = @_;
+    return unless defined $rule && $rule ne '';
+    $self->{_rule_hit_freq} ||= {};
+    $self->{_rule_hit_freq}{$rule}++;
+    if (scalar(keys %{$self->{_rule_hit_freq}}) > 2000) {
+        # Keep top 500 hottest rules bounded
+        my @top = (sort { $self->{_rule_hit_freq}{$b} <=> $self->{_rule_hit_freq}{$a} } keys %{$self->{_rule_hit_freq}})[0 .. 499];
+        $self->{_rule_hit_freq} = { map { $_ => $self->{_rule_hit_freq}{$_} } grep { defined } @top };
+    }
+}
+
+sub top_hot_rules {
+    my ($self, $limit) = @_;
+    $limit ||= 20;
+    my $h = $self->{_rule_hit_freq} || {};
+    my @keys = sort { $h->{$b} <=> $h->{$a} || $a cmp $b } keys %{$h};
+    splice(@keys, $limit) if @keys > $limit;
+    return [ map { { rule => $_, hits => $h->{$_} } } @keys ];
+}
+
+# Visual Rule Coverage Matrix mapping active rules to OWASP Top 10 & MITRE ATT&CK Initial Access (#1150)
+sub coverage_matrix {
+    my ($self) = @_;
+    my %owasp = (
+        'A01:Broken Access Control'      => 0,
+        'A02:Cryptographic/Secret Leaks' => 0,
+        'A03:Injection (SQLi/RCE/XSS)'   => 0,
+        'A05:Security Misconfiguration'  => 0,
+        'A06:Vulnerable Components/CVEs' => 0,
+        'A07:Auth & Credential Attacks'  => 0,
+        'A10:SSRF & Cloud Metadata'      => 0,
+    );
+    my %mitre = (
+        'T1190:Exploit Public-Facing App' => 0,
+        'T1552:Unsecured Credentials'     => 0,
+        'T1595:Active Scanning'           => 0,
+        'T1505:Web Shell Persistence'     => 0,
+        'T1110:Brute Force'               => 0,
+    );
+    my @all = (
+        @{$self->{_rules} || []},
+        @{$self->{_query_rules} || []},
+        @{$self->{_ua_rules} || []},
+        @{$self->{_scoped_rules} || []},
+        values(%{$self->{_basename_map} || {}}),
+        values(%{$self->{_exact_map} || {}}),
+    );
+    for my $r (@all) {
+        next unless ref($r) eq 'HASH';
+        my $cat = lc($r->{category} // '');
+        my $raw = lc($r->{raw} // '');
+        if ($cat =~ /secret|env|backup|git|config|cloud/ || $raw =~ /\.env|\.git|\.sql|\.bak|aws/) {
+            $owasp{'A02:Cryptographic/Secret Leaks'}++;
+            $mitre{'T1552:Unsecured Credentials'}++;
+        }
+        elsif ($cat =~ /sqli|xss|rce|inject|traversal|lfi|xxe/ || $raw =~ /union|select|eval|php:\/\/|etc\/passwd/) {
+            $owasp{'A03:Injection (SQLi/RCE/XSS)'}++;
+            $mitre{'T1190:Exploit Public-Facing App'}++;
+        }
+        elsif ($cat =~ /webshell|backdoor|shell/) {
+            $owasp{'A01:Broken Access Control'}++;
+            $mitre{'T1505:Web Shell Persistence'}++;
+        }
+        elsif ($cat =~ /cve|wp|wordpress|cms|framework|router|iot|ai_infra/) {
+            $owasp{'A06:Vulnerable Components/CVEs'}++;
+            $mitre{'T1190:Exploit Public-Facing App'}++;
+        }
+        elsif ($cat =~ /auth|login|admin|panel/) {
+            $owasp{'A07:Auth & Credential Attacks'}++;
+            $mitre{'T1110:Brute Force'}++;
+        }
+        elsif ($cat =~ /ssrf|metadata|proxy/) {
+            $owasp{'A10:SSRF & Cloud Metadata'}++;
+            $mitre{'T1190:Exploit Public-Facing App'}++;
+        }
+        else {
+            $owasp{'A05:Security Misconfiguration'}++;
+            $mitre{'T1595:Active Scanning'}++;
+        }
+    }
+    return { owasp => \%owasp, mitre => \%mitre, total_rules => scalar(@all) };
+}
+
 1;

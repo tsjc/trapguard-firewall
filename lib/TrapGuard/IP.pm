@@ -1517,4 +1517,104 @@ sub resolve_dual_stack_ips {
     return \@out;
 }
 
+# Built-in cloud internal load-balancer & health-probe protection (#1216)
+my @CLOUD_LB_PROBE_CIDRS = (
+    '169.254.169.254/32',   # AWS/GCP/DO/Azure instance metadata
+    '130.211.0.0/22',       # Google Cloud LB health checkers
+    '35.191.0.0/16',        # Google Cloud LB health checkers
+    '168.63.129.16/32',     # Azure Wireserver / LB health probe
+    '100.64.0.0/10',        # RFC 6598 CGNAT / DigitalOcean, Linode, Hetzner, Vultr internal LB fabric
+);
+my @_COMPILED_CLOUD_LB;
+sub is_cloud_lb_probe_ip {
+    my ($ip) = @_;
+    my ($family, $packed) = pack_ip($ip);
+    return 0 unless defined $family;
+    if (!@_COMPILED_CLOUD_LB) {
+        @_COMPILED_CLOUD_LB = grep { defined } map { parse_cidr($_) } @CLOUD_LB_PROBE_CIDRS;
+    }
+    for my $c (@_COMPILED_CLOUD_LB) {
+        next if $c->{family} != $family;
+        return 1 if ($packed & $c->{mask}) eq $c->{network};
+    }
+    return 0;
+}
+
+# WireGuard peer-endpoint auto-exclusion discovery (#690)
+sub discover_wireguard_peers {
+    my (%opts) = @_;
+    my @conf_files = ref($opts{config_files}) eq 'ARRAY'
+        ? @{$opts{config_files}}
+        : glob('/etc/wireguard/*.conf');
+    my (@ips, %seen);
+    for my $f (@conf_files) {
+        next unless defined $f && -f $f;
+        if (open my $fh, '<', $f) {
+            while (my $ln = <$fh>) {
+                next unless $ln =~ /\A\s*Endpoint\s*=\s*(?:\[([0-9A-Fa-f:]+)\]|([0-9.]+))(?::\d+)?\s*\z/i;
+                my $cand = normalize_ip($1 // $2);
+                push @ips, $cand if defined $cand && !$seen{$cand}++;
+            }
+            close $fh;
+        }
+    }
+    return \@ips;
+}
+
+# JetBackup / Acronis / R1Soft / Borg remote backup server IP discovery (#1230)
+sub load_backup_allowlist_ips {
+    my (%opts) = @_;
+    my @files = ref($opts{files}) eq 'ARRAY'
+        ? @{$opts{files}}
+        : (
+            '/usr/local/jetapps/etc/jetbackup5/destinations.conf',
+            '/etc/r1soft/server.allow',
+            '/etc/trapguard/backup_allowlist.conf',
+        );
+    my (@ips, %seen);
+    for my $f (@files) {
+        next unless defined $f && -f $f;
+        if (open my $fh, '<', $f) {
+            while (my $ln = <$fh>) {
+                $ln =~ s/#.*\z//;
+                while ($ln =~ /\b((?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?)\b/g) {
+                    my $c = $1;
+                    next unless parse_cidr($c);
+                    push @ips, $c unless $seen{$c}++;
+                }
+            }
+            close $fh;
+        }
+    }
+    return \@ips;
+}
+
+# Automatic Imunify360 / BitNinja / CrowdSec whitelist importer (#1223)
+sub import_third_party_whitelists {
+    my (%opts) = @_;
+    my @files = ref($opts{files}) eq 'ARRAY'
+        ? @{$opts{files}}
+        : (
+            '/etc/imunify360/whitelist.txt',
+            '/etc/bitninja/allowlist.txt',
+            '/etc/crowdsec/parsers/s02-enrich/whitelists.yaml',
+        );
+    my (@entries, %seen);
+    for my $f (@files) {
+        next unless defined $f && -f $f;
+        if (open my $fh, '<', $f) {
+            while (my $ln = <$fh>) {
+                $ln =~ s/#.*\z//;
+                while ($ln =~ /\b((?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?)\b/g) {
+                    my $c = $1;
+                    next unless parse_cidr($c);
+                    push @entries, $c unless $seen{$c}++;
+                }
+            }
+            close $fh;
+        }
+    }
+    return \@entries;
+}
+
 1;

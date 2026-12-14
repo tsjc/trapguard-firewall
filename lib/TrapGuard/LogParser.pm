@@ -413,4 +413,19 @@ sub parse_http2_reset_line {
     return defined $ip ? { ip => $ip, event => 'http2_rapid_reset' } : undef;
 }
 
+# DNS amplification / recursion abuse correlation parser for BIND/PowerDNS logs (#745)
+sub parse_dns_abuse_line {
+    my ($line) = @_;
+    return undef unless defined $line && $line ne '';
+    if ($line =~ /\bclient(?:\s+\@0x[0-9a-f]+)?\s+([0-9A-Fa-f:.]+)#\d+.*\b(?:ANY|RRSIG|DNSKEY|query\s*\(cache\)\s*'[^']*'\s*denied|REFUSED)\b/i) {
+        my $ip = TrapGuard::IP::normalize_ip($1);
+        return defined $ip ? { ip => $ip, event => 'dns_amplification_probe', proto => 'dns' } : undef;
+    }
+    if ($line =~ /\bpdns_server\[\d+\]:.*\bRemote\s+([0-9A-Fa-f:.]+)\b.*(?:ANY|recursion\s+denied|dropped)/i) {
+        my $ip = TrapGuard::IP::normalize_ip($1);
+        return defined $ip ? { ip => $ip, event => 'dns_amplification_probe', proto => 'dns' } : undef;
+    }
+    return undef;
+}
+
 1;

@@ -273,6 +273,25 @@ sub handle_request {
                 my ($rok, $rmsg) = reload_daemon($paths);
                 push @alerts, { type => 'success', text => "Protection resumed immediately. $rmsg" };
             }
+            elsif ($action eq 'undo_last_ban') {
+                my $rec = TrapGuard::CSF::read_recent_blocks($paths->{history_file}, 1);
+                if (@{$rec} && $rec->[0]{ip}) {
+                    my $ip = $rec->[0]{ip};
+                    my $fw = TrapGuard::Firewall->new(config => $cfg, data_dir => $paths->{data_dir}, history_file => $paths->{history_file});
+                    $fw->unban_ip($ip);
+                    my $cur = TrapGuard::Config::read_text_file($paths->{allowlist_file});
+                    if ($cur !~ /^\Q$ip\E(?:\s|#|$)/m) {
+                        $cur .= "\n" if $cur ne '' && substr($cur, -1) ne "\n";
+                        $cur .= "$ip  # Undo-last-ban + permanent allowlist\n";
+                        TrapGuard::Config::write_file_atomic($paths->{allowlist_file}, $cur, 0640);
+                    }
+                    my ($rok, $rmsg) = reload_daemon($paths);
+                    push @alerts, { type => 'success', text => "Undid last ban and whitelisted $ip. $rmsg" };
+                }
+                else {
+                    push @alerts, { type => 'warning', text => 'No recent ban found to undo.' };
+                }
+            }
             elsif ($action eq 'whitelist_my_ip') {
                 my $my_ip = TrapGuard::IP::normalize_ip($ENV{REMOTE_ADDR} // '');
                 if (!defined $my_ip) {
@@ -1183,6 +1202,25 @@ sub _shield_svg {
          . qq{</svg>};
 }
 
+# Exportable HTML compliance report for hosting clients (#387)
+sub render_compliance_html {
+    my ($st) = @_;
+    my $cfg   = $st->{config} || {};
+    my $stats = $st->{stats}  || {};
+    my $score = safety_shield_score($cfg, $st->{cf_realip});
+    my $brand = html_escape($cfg->{brand_name} || 'TrapGuard Firewall');
+    my $now   = POSIX::strftime('%Y-%m-%d %H:%M:%S UTC', gmtime());
+    return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>$brand Security Compliance Report</title></head>"
+         . "<body style=\"font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:20px;color:#0f172a\">"
+         . "<h1>$brand — Security Compliance Report</h1>"
+         . "<p>Generated: $now | Version: v" . html_escape($TrapGuard::Config::VERSION) . " | Safety Shield Score: <strong>${score}%</strong></p>"
+         . "<ul><li>Total Blocked Attacks: <strong>" . int($stats->{total_blocks} || 0) . "</strong></li>"
+         . "<li>Unique Attacker IPs: <strong>" . int($stats->{unique_ips} || 0) . "</strong></li>"
+         . "<li>Blocks Last 24h: <strong>" . int($stats->{last_24h} || 0) . "</strong></li>"
+         . "<li>Firewall Driver: <strong>" . html_escape($st->{eff_driver} || $cfg->{driver} || 'auto') . "</strong></li></ul>"
+         . "</body></html>";
+}
+
 # Visual Safety Shield Score (0-100%) confirming Cloudflare, crawlers, private IPs, and backup protections (#1249)
 sub safety_shield_score {
     my ($cfg, $cf_realip) = @_;
@@ -1347,10 +1385,10 @@ sub render_body {
     $html .= '</div>';
     $html .= '</div>';
 
-    # Alerts
+    # Alerts (WCAG ARIA live regions #388)
     for my $al (@{$st->{alerts}}) {
         my $cls = 'tg-alert-' . html_escape($al->{type} || 'info');
-        $html .= '<div class="tg-alert ' . $cls . '">' . html_escape($al->{text}) . '</div>';
+        $html .= '<div class="tg-alert ' . $cls . '" role="status" aria-live="polite">' . html_escape($al->{text}) . '</div>';
     }
 
     if (@{$st->{rule_errors} || []}) {

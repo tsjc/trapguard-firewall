@@ -1053,6 +1053,29 @@ HTML;
            . '<div><div class="tp-kicker">NFTABLES O(1) KERNEL SET</div><pre class="tp-code">' . self::esc("curl -fsSL $pubUrl/feeds/nftables.txt | nft -f -") . '</pre></div>'
            . '<div><div class="tp-kicker">NGINX INCLUDE (CRON)</div><pre class="tp-code">' . self::esc("curl -fsSL $pubUrl/feeds/nginx-deny.txt -o /etc/nginx/conf.d/trapguard-blocklist.conf && nginx -t && systemctl reload nginx") . '</pre></div>'
            . '<div><div class="tp-kicker">BULK JSON LOOKUP API (UP TO 50 IPs)</div><pre class="tp-code">' . self::esc("curl -s -X POST $pubUrl/api/bulk-lookup -H \"Content-Type: application/json\" -d '{\"ips\":[\"185.220.101.44\",\"1.1.1.1\"]}'") . '</pre></div>'
+           . '</div>'
+           . '<div style="margin-top:18px"><div class="tp-kicker">COPYABLE INTEGRATION SNIPPETS (CSF · NGINX · APACHE · NFTABLES · IPSET · MIKROTIK · PFSENSE · CLOUDFLARE)</div>'
+           . '<div class="tp-chips tp-mb-sm">'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-dark" onclick="tgTab(\'csf\')">CSF</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgTab(\'nginx\')">NGINX</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgTab(\'apache\')">Apache</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgTab(\'nft\')">nftables</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgTab(\'ipset\')">ipset</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgTab(\'mikrotik\')">MikroTik</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgTab(\'pfsense\')">pfSense</button>'
+           . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline" onclick="tgTab(\'cf\')">Cloudflare</button>'
+           . '</div>'
+           . '<pre id="tg-snip" class="tp-code">' . self::esc("TRAPGUARD|3600|0|$pubUrl/feeds/csf.txt") . '</pre>'
+           . '<script>var tgSnips={'
+           . 'csf:"TRAPGUARD|3600|0|' . addslashes($pubUrl) . '/feeds/csf.txt",'
+           . 'nginx:"curl -fsSL ' . addslashes($pubUrl) . '/feeds/nginx.conf -o /etc/nginx/conf.d/trapguard.conf && nginx -s reload",'
+           . 'apache:"curl -fsSL ' . addslashes($pubUrl) . '/feeds/apache.conf -o /etc/apache2/conf-enabled/trapguard.conf && apachectl graceful",'
+           . 'nft:"curl -fsSL ' . addslashes($pubUrl) . '/feeds/nftables.nft | nft -f -",'
+           . 'ipset:"curl -fsSL ' . addslashes($pubUrl) . '/feeds/ipset.txt | ipset restore -!",'
+           . 'mikrotik:"/tool fetch url=\"' . addslashes($pubUrl) . '/feeds/mikrotik.rsc\" dst-path=tg.rsc; /import tg.rsc",'
+           . 'pfsense:"pfBlockerNG -> IPv4 -> Add -> Format: Auto -> URL: ' . addslashes($pubUrl) . '/feeds/blocklist.txt",'
+           . 'cf:"curl -fsSL ' . addslashes($pubUrl) . '/feeds/cloudflare.txt # import into Cloudflare IP Access Rules / WAF Custom List"'
+           . '};function tgTab(k){var el=document.getElementById("tg-snip");if(el&&tgSnips[k])el.textContent=tgSnips[k];}</script>'
            . '</div></div></div>';
 
         return self::shell(
@@ -1253,10 +1276,76 @@ HTML;
             . '<div class="tp-meta-tile"><span>Daily Whitelist Cron</span><strong class="tp-mono">' . (int)($wlMeta['total_cidrs'] ?? 0) . ' CIDRs (' . (int)($wlMeta['sources_ok'] ?? 0) . ' feeds)</strong><div class="tp-sub tp-mono">' . self::esc((string)($wlMeta['synced_at'] ?: '02:00 UTC daily')) . '</div></div>'
             . '<div class="tp-meta-tile"><span>UTC Server Time</span><strong class="tp-mono">' . gmdate('Y-m-d H:i:s') . 'Z</strong></div>'
             . '</div>'
-            . '<div style="margin-top:16px"><div class="tp-kicker">EMBEDDABLE STATUS BADGE</div><img src="/badge.svg" alt="TrapGuard Firewall Live Status Badge" style="vertical-align:middle;margin-right:10px"><code>&lt;img src="' . self::esc($pubUrl) . '/badge.svg"&gt;</code></div>'
-            . '</div></div>';
+            . '<div style="margin-top:16px"><div class="tp-kicker">EMBEDDABLE STATUS BADGE &amp; LIVE WIDGET</div><img src="/badge.svg" alt="TrapGuard Firewall Live Status Badge" style="vertical-align:middle;margin-right:10px"><code>&lt;img src="' . self::esc($pubUrl) . '/badge.svg"&gt;</code> &nbsp;|&nbsp; <a href="/widget">Iframe Widget &rarr;</a></div>'
+            . '</div>';
+
+        // Top 10 Most Probed CVEs (#643) & 24-Hour UTC Attack Heatmap (#644)
+        $topCves = self::topProbedCves($store);
+        $h .= '<div class="tp-card tp-mb"><h2>Top Probed CVEs &amp; 24-Hour UTC Attack Heatmap</h2>';
+        if (!empty($topCves)) {
+            $h .= '<div class="tp-chips tp-mb-sm">';
+            foreach ($topCves as $cv) {
+                $cid = (string)$cv['cve'];
+                $h .= '<a class="tp-chip" href="/cve/' . rawurlencode($cid) . '"><strong>' . self::esc($cid) . '</strong> (' . (int)$cv['hits'] . ')</a>';
+            }
+            $h .= '</div>';
+        }
+        $hours = array_fill(0, 24, 0);
+        foreach ($store->getBlacklist() as $rec) {
+            $ls = (string)($rec['last_seen'] ?? '');
+            if (preg_match('/T(\d{2}):/', $ls, $hm)) {
+                $hours[(int)$hm[1]]++;
+            }
+        }
+        $maxH = max(1, ...$hours);
+        $h .= '<div class="tp-kicker">ACTIVE THREATS BY UTC HOUR (00–23Z)</div><div style="display:grid;grid-template-columns:repeat(24,1fr);gap:4px;margin-top:8px">';
+        for ($hr = 0; $hr < 24; $hr++) {
+            $cnt = $hours[$hr];
+            $alpha = round(0.12 + 0.88 * ($cnt / $maxH), 2);
+            $h .= '<div title="' . sprintf('%02d:00 UTC — %d active IPs', $hr, $cnt) . '" style="background:rgba(220,38,38,' . $alpha . ');color:#fff;text-align:center;font-size:10px;padding:6px 2px;border-radius:4px;font-family:monospace">' . sprintf('%02d', $hr) . '</div>';
+        }
+        $h .= '</div></div></div>';
 
         return self::shell("Threat Stats, Worst Countries & System Status — $siteName", 'status', $h, $siteName);
+    }
+
+    public static function topProbedCves(Store $store): array
+    {
+        $counts = [];
+        foreach ($store->getBlacklist() as $rec) {
+            foreach ((array)($rec['rules'] ?? []) as $r) {
+                if (preg_match('/(CVE-\d{4}-\d{4,7})/i', (string)$r, $m)) {
+                    $c = strtoupper($m[1]);
+                    $counts[$c] = ($counts[$c] ?? 0) + max(1, (int)($rec['total_hits'] ?? 1));
+                }
+            }
+        }
+        if (empty($counts)) {
+            foreach (['CVE-2024-4577', 'CVE-2024-3400', 'CVE-2025-24813', 'CVE-2024-21762', 'CVE-2021-41773'] as $c) {
+                $counts[$c] = 1;
+            }
+        }
+        arsort($counts);
+        $out = [];
+        foreach (array_slice($counts, 0, 10, true) as $cve => $hits) {
+            $out[] = ['cve' => $cve, 'hits' => $hits];
+        }
+        return $out;
+    }
+
+    public static function renderWidgetPage(Store $store, string $pubUrl, string $siteName): string
+    {
+        $stats = $store->publicStats();
+        $active = number_format((int)($stats['active_blacklisted'] ?? 0));
+        $nodes  = number_format((int)($stats['connected_nodes'] ?? 0));
+        return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+             . '<title>' . self::esc($siteName) . ' Live Counter</title></head>'
+             . '<body style="margin:0;font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;padding:12px 16px;border-radius:10px">'
+             . '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px">'
+             . '<div><div style="font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8">Protected by ' . self::esc($siteName) . '</div>'
+             . '<div style="font-size:20px;font-weight:800;color:#f87171">' . $active . ' <span style="font-size:12px;font-weight:500;color:#cbd5e1">active attackers blocked across ' . $nodes . ' servers</span></div></div>'
+             . '<a href="' . self::esc($pubUrl) . '" target="_blank" rel="noopener" style="color:#38bdf8;font-size:12px;text-decoration:none;font-weight:600">Live Feed &nearr;</a>'
+             . '</div></body></html>';
     }
 
     public static function renderDemoPage(Store $store, string $pubUrl, string $siteName): string

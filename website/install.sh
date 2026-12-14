@@ -66,6 +66,7 @@ MASTER_URL=""
 ENROLLMENT_KEY=""
 NO_MASTER_REG=0
 DRY_RUN_DEFAULT=0
+DRY_RUN_INSTALL=0
 SKIP_SERVICE=0
 REPLACE_MODE=0
 RESET_CONFIG=0
@@ -94,6 +95,7 @@ Options:
   --enrollment-key KEY           (optional Trusted-tier fleet enrollment key)
   --no-master-register           (skip unique-token Master registration)
   --dry-run-default              (start in log-only dry-run mode)
+  --dry-run-install              (print full install plan without modifying the system)
   --skip-service                 (install files only)
   -h, --help                     Show this help
 USAGE
@@ -116,11 +118,26 @@ while [[ $# -gt 0 ]]; do
         --enrollment-key)            ENROLLMENT_KEY="$2"; shift 2 ;;
         --no-master-register)        NO_MASTER_REG=1; shift ;;
         --dry-run-default)           DRY_RUN_DEFAULT=1; shift ;;
+        --dry-run-install)           DRY_RUN_INSTALL=1; shift ;;
         --skip-service)              SKIP_SERVICE=1; shift ;;
         -h|--help)                   usage_short; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage_short; exit 1 ;;
     esac
 done
+
+if [[ "$DRY_RUN_INSTALL" -eq 1 ]]; then
+    echo "[DRY-RUN INSTALL] TrapGuard Firewall — Plan Preview (zero changes made)"
+    echo "  OS:            $(uname -s) $(uname -r) ($(uname -m))"
+    echo "  Edition:       $EDITION"
+    echo "  Driver:        ${FORCE_DRIVER:-auto}"
+    echo "  Install Root:  /usr/local/trapguard"
+    echo "  Config Dir:    /etc/trapguard (preserved on upgrade)"
+    echo "  Data Dir:      /var/lib/trapguard"
+    echo "  Log Dir:       /var/log/trapguard"
+    echo "  Master URL:    ${MASTER_URL:-https://trapguardfirewall.com}"
+    echo "  Dry-Run Mode:  $DRY_RUN_DEFAULT"
+    exit 0
+fi
 
 [[ "$(id -u)" -eq 0 ]] || { echo "ERROR: install.sh must be run as root." >&2; exit 1; }
 case "$EDITION" in auto|cpanel|directadmin|standalone) ;; *) echo "ERROR: bad --edition '$EDITION'" >&2; exit 1 ;; esac

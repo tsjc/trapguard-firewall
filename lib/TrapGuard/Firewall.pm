@@ -1911,4 +1911,95 @@ sub verify_icmpv6_nd_safe {
     return { safe => ($drops_nd ? 0 : 1), detail => ($drops_nd ? 'Ruleset drops ICMPv6 Neighbor Discovery packets' : 'IPv6 Neighbor Discovery (ICMPv6 133-136) preserved') };
 }
 
+# Kernel nftables concat set supporting per-port + per-IP blocking (#660)
+sub nftables_concat_commands {
+    my ($ip, $port, $ttl_sec) = @_;
+    my $norm = TrapGuard::IP::normalize_ip($ip);
+    return [] unless defined $norm && defined $port && $port =~ /\A\d{1,5}\z/ && $port >= 1 && $port <= 65535;
+    my $is_v6 = index($norm, ':') >= 0 ? 1 : 0;
+    my $type  = $is_v6 ? 'ipv6_addr . inet_service' : 'ipv4_addr . inet_service';
+    my $set   = $is_v6 ? 'blocked_v6_port' : 'blocked_v4_port';
+    my $elem  = $ttl_sec && $ttl_sec > 0 ? "{ $norm . $port timeout ${ttl_sec}s }" : "{ $norm . $port }";
+    return [
+        ['nft', 'add', 'set', 'inet', 'trapguard', $set, "{ type $type; flags timeout; }"],
+        ['nft', 'add', 'element', 'inet', 'trapguard', $set, $elem],
+    ];
+}
+
+# Optional nftables rate-limit / tarpit set for borderline scraper categories (#1273)
+sub nftables_tarpit_commands {
+    my ($ip, $rate) = @_;
+    my $norm = TrapGuard::IP::normalize_ip($ip);
+    return [] unless defined $norm;
+    $rate ||= '1/minute';
+    my $is_v6 = index($norm, ':') >= 0 ? 1 : 0;
+    my $set   = $is_v6 ? 'tarpit_v6' : 'tarpit_v4';
+    my $addr  = $is_v6 ? 'ip6' : 'ip';
+    return [
+        ['nft', 'add', 'set', 'inet', 'trapguard', $set, "{ type ${addr}_addr; flags timeout; }"],
+        ['nft', 'add', 'element', 'inet', 'trapguard', $set, "{ $norm timeout 3600s }"],
+        ['nft', 'add', 'rule', 'inet', 'trapguard', 'input', $addr, 'saddr', "\@$set", 'limit', 'rate', 'over', $rate, 'drop'],
+    ];
+}
+
+# Automatic firewall table checksum verification detecting external tampering (#683)
+sub verify_firewall_table_checksum {
+    my ($ruleset_text, $expected_sha256) = @_;
+    require Digest::SHA;
+    my $actual = Digest::SHA::sha256_hex($ruleset_text // '');
+    my $match  = (defined $expected_sha256 && $expected_sha256 ne '') ? (lc($actual) eq lc($expected_sha256) ? 1 : 0) : 1;
+    return { sha256 => $actual, intact => $match };
+}
+
+# Auto-detect Virtuozzo / OpenVZ / LXC unprivileged containers and select non-netfilter fallback (#1293)
+sub auto_detect_container_fallback {
+    my (%opts) = @_;
+    my $env_file = defined $opts{cgroup_file} ? $opts{cgroup_file} : '/proc/1/cgroup';
+    my $vz_file  = defined $opts{vz_file}     ? $opts{vz_file}     : '/proc/user_beancounters';
+    my $is_container = (-f $vz_file) ? 1 : 0;
+    if (!$is_container && -r $env_file) {
+        my $txt = TrapGuard::Config::read_text_file($env_file);
+        $is_container = 1 if $txt =~ /(?:lxc|docker|kubepods|openvz|containerd)/i;
+    }
+    my $has_netfilter = defined $opts{has_netfilter} ? ($opts{has_netfilter} ? 1 : 0) : (-w '/proc/sys/net/ipv4/ip_forward' ? 1 : 0);
+    my $recommended = ($is_container && !$has_netfilter) ? 'nginx_deny' : 'auto';
+    return { is_container => $is_container, has_netfilter => $has_netfilter, recommended_driver => $recommended };
+}
+
+# Dual-stack IPv4 & IPv6 parity verification helper for trapguard-ctl doctor (#1271)
+sub verify_dual_stack_parity {
+    my ($v4_rules, $v6_rules) = @_;
+    my $has_v4 = (defined $v4_rules && $v4_rules =~ /trapguard/i) ? 1 : 0;
+    my $has_v6 = (defined $v6_rules && $v6_rules =~ /trapguard/i) ? 1 : 0;
+    return {
+        ipv4_active => $has_v4,
+        ipv6_active => $has_v6,
+        parity_ok   => ($has_v4 == $has_v6) ? 1 : 0,
+        advice      => ($has_v4 && !$has_v6) ? 'IPv4 TrapGuard rules active without IPv6 parity; verify ip6tables/nftables inet table' : 'Dual-stack parity OK',
+    };
+}
+
+# Kernel sysctl network hardening advisor for trapguard-ctl doctor (#691)
+sub sysctl_hardening_advice {
+    my (%opts) = @_;
+    my $proc_root = defined $opts{proc_root} ? $opts{proc_root} : '/proc/sys';
+    my @checks = (
+        ['net/ipv4/tcp_syncookies',       '1', 'Enable SYN cookies to resist SYN flood exhaustion'],
+        ['net/ipv4/conf/all/rp_filter',   '1', 'Enable reverse-path filtering to drop spoofed source IPs'],
+        ['net/ipv4/conf/all/accept_redirects', '0', 'Disable ICMP redirects to prevent route hijacking'],
+    );
+    my @findings;
+    for my $c (@checks) {
+        my ($rel, $want, $msg) = @{$c};
+        my $p = File::Spec->catfile($proc_root, split m{/}, $rel);
+        next unless -r $p;
+        my $val = TrapGuard::Config::read_text_file($p);
+        $val =~ s/\A\s+|\s+\z//g;
+        if ($val ne $want) {
+            push @findings, { key => ($rel =~ s{/}{.}gr), current => $val, recommended => $want, advice => $msg };
+        }
+    }
+    return \@findings;
+}
+
 1;

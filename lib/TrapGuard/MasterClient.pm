@@ -661,4 +661,23 @@ sub backoff_delay_sec {
     return int($exp + ($exp * $j));
 }
 
+# Build hardened HTTP::Tiny client with strict TLS verification & optional certificate SHA-256 pinning (#861, #862)
+sub build_http_client {
+    my ($self, %opts) = @_;
+    my $verify = defined $self->{config}{master_verify_tls}
+        ? TrapGuard::Config::to_bool($self->{config}{master_verify_tls})
+        : 1;
+    my $pin = $self->{config}{master_tls_pin_sha256} // '';
+    $pin =~ s/\A\s+|\s+\z//g;
+    my %ssl_opts;
+    if ($pin =~ /\A[0-9a-fA-F]{64}\z/) {
+        $ssl_opts{SSL_fingerprint} = 'sha256$' . lc($pin);
+    }
+    return HTTP::Tiny->new(
+        timeout    => ($opts{timeout} || $self->{timeout_sec} || 6),
+        verify_SSL => $verify ? 1 : 0,
+        (%ssl_opts ? (SSL_options => \%ssl_opts) : ()),
+    );
+}
+
 1;

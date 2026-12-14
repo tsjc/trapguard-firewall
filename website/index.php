@@ -1339,6 +1339,20 @@ if ($path === '/demo') {
     exit;
 }
 
+if ($path === '/widget') {
+    header('X-Frame-Options: ALLOWALL');
+    header('Cache-Control: public, max-age=60');
+    echo PortalViews::renderWidgetPage($store, $pubUrl, $siteName);
+    exit;
+}
+
+if ($path === '/api/top-cves') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: public, max-age=300');
+    echo json_encode(['ok' => true, 'top_cves' => PortalViews::topProbedCves($store)], JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
 if ($path === '/status' || $path === '/stats') {
     echo PortalViews::renderStatusPage($store, $pubUrl, $siteName);
     exit;

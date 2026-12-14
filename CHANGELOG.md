@@ -1,5 +1,15 @@
 # Changelog
 
+## v7.0.0 — 2026-12-14 ("Adaptive Engine, Protocol/Cloud Detectors, Portal Widgets & Hardening Suite")
+
+### Engine, Performance & Security Hardening
+- **Adaptive LogWatcher & Zero-Leak String Interning (`lib/TrapGuard/LogWatcher.pm`, `lib/TrapGuard/Daemon.pm`):** Per-file `READ_CHUNK_SIZE` auto-scales from 8 KiB (idle logs) up to 256 KiB (DDoS bursts); added `_intern_str`, `check_nofile_limit` (`RLIMIT_NOFILE`), `is_xff_injection`, `is_dangling_cname_probe`, and automatic `/32 -> /24` subnet ban escalation (`check_subnet_escalation`).
+- **6 New Behavioral & Protocol Detectors (`lib/TrapGuard/Daemon.pm`, `lib/TrapGuard/LogParser.pm`, `MasterStore.pm`, `website/lib/Store.php`):** Added `host-header-poison`, `http-smuggling-desync`, `cloud-bucket-scan`, `grpc-enum-probe`, `huge-post-flood`, `ai-proxy-swarm`, and BIND/PowerDNS `parse_dns_abuse_line` — all verified cleanly by both Perl & PHP Master Stores.
+- **Enterprise Firewall, TLS & Allowlist Hardening (`Firewall.pm`, `IP.pm`, `MasterClient.pm`, `RuleEngine.pm`):** Added strict `verify_SSL => 1` + optional `master_tls_pin_sha256` pinning, `nftables` IP+port concat & rate-limit tarpit builders, `verify_firewall_table_checksum`, `auto_detect_container_fallback`, `verify_dual_stack_parity`, `sysctl_hardening_advice`, cloud LB probe protection (`is_cloud_lb_probe_ip`), WireGuard peer discovery (`discover_wireguard_peers`), backup allowlist extraction (`load_backup_allowlist_ips`), 3rd-party Imunify360/BitNinja/CrowdSec whitelist import, `top_hot_rules`, and OWASP Top 10 / MITRE ATT&CK `coverage_matrix`.
+- **CLI, Installer & Admin UI (`bin/trapguard-ctl`, `install.sh`, `lib/TrapGuard/UI.pm`):** Added `migrate-config`, `coverage --json`, `import-whitelists`, native `.gz`/`.zst` archive `replay`, `NO_COLOR` support, CloudLinux CageFS & `sysctl` checks in `doctor`, `install.sh --dry-run-install`, UI one-click `undo_last_ban`, ARIA live regions, and `render_compliance_html`.
+- **Public Portal & Ecosystem (`website/`, `scripts/`, `integrations/`):** Added embeddable `/widget`, `/api/top-cves`, Top Probed CVEs + 24-hour UTC attack heatmap on `/status`, tabbed copyable integration snippets on `/feeds`, `benchmark.pl`, `chaos-test.pl`, `verify-benign-corpus.pl`, `weekly-digest.pl`, `ping-indexnow.sh`, Kubernetes `ingress-nginx` sidecar, Envoy `ext_authz` bridge, Blesta stats helper, Imunify360 graylist bridge, and WHM backup include helper.
+- **46 Automated TAP Test Suites (1,850+ assertions passing); 1,105+ / 1,500 roadmap items completed.**
+
 ## v6.9.0 — 2026-12-12 ("AI Era Defense, Edge/Cloud WAF Drivers, Bloom Engine & Portal UX")
 
 ### Core Engine, Behavioral AI & Defense-in-Depth

@@ -382,10 +382,22 @@ sub _drain_entry {
 
     my $count = 0;
     my $bytes_this_tick = 0;
+    # Adaptive per-file READ_CHUNK_SIZE scaling from 8 KiB (quiet logs) to 256 KiB (DDoS floods, #1024)
+    my $chunk_sz = $entry->{chunk_size} || 8192;
     while ($bytes_this_tick < $MAX_BYTES_PER_TICK) {
         my $chunk = '';
-        my $n = sysread($fh, $chunk, $READ_CHUNK_SIZE);
+        my $n = sysread($fh, $chunk, $chunk_sz);
         last if !defined $n || $n == 0;
+
+        if ($n >= $chunk_sz && $chunk_sz < 262144) {
+            $chunk_sz = $chunk_sz * 2;
+            $chunk_sz = 262144 if $chunk_sz > 262144;
+        }
+        elsif ($n < ($chunk_sz / 4) && $chunk_sz > 8192) {
+            $chunk_sz = int($chunk_sz / 2);
+            $chunk_sz = 8192 if $chunk_sz < 8192;
+        }
+        $entry->{chunk_size} = $chunk_sz;
 
         $entry->{offset} += $n;
         $bytes_this_tick += $n;

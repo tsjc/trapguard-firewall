@@ -1770,8 +1770,8 @@ final class Store
         if (preg_match('/^protocol-smuggling:/i', $rule)) {
             return [true, ''];
         }
-        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-flood|http10-bot|cache-bust|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-abuse|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape):/i', $rule)
-            || $rule === 'cloud-key-harvest' || $rule === 'wp-plugin-cve-chain') {
+        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-flood|http10-bot|cache-bust|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-abuse|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24):/i', $rule)
+            || $rule === 'cloud-key-harvest' || $rule === 'wp-plugin-cve-chain' || $rule === 'host-header-poison' || $rule === 'http-smuggling-desync') {
             return [true, ''];
         }
         if (strcasecmp($rule, 'session-fixation-query') === 0) {

@@ -328,6 +328,70 @@ sub sweep_stale_temp_files {
     return $removed;
 }
 
+# Bounded string interning helper for repeated domain/rule labels (#1022)
+sub _intern_str {
+    my ($self, $s) = @_;
+    return '' unless defined $s;
+    my $tbl = $self->{_intern_tbl} ||= {};
+    return $tbl->{$s} if exists $tbl->{$s};
+    $self->{_intern_tbl} = {} if scalar(keys %{$tbl}) >= 2000;
+    $self->{_intern_tbl}{$s} = $s;
+    return $s;
+}
+
+# Automatic RLIMIT_NOFILE check & advisory for 10,000+ vhost servers (#698)
+sub check_nofile_limit {
+    my ($wanted) = @_;
+    $wanted ||= 16384;
+    my $soft = 0;
+    if (-r '/proc/self/limits') {
+        my $txt = TrapGuard::Config::read_text_file('/proc/self/limits');
+        if ($txt =~ /Max open files\s+(\d+|unlimited)/i) {
+            $soft = ($1 eq 'unlimited') ? 1048576 : int($1);
+        }
+    }
+    return {
+        soft_limit => $soft,
+        wanted     => $wanted,
+        adequate   => ($soft == 0 || $soft >= $wanted) ? 1 : 0,
+    };
+}
+
+# X-Forwarded-For spoofing / SQLi-header injection detector (#1181)
+sub is_xff_injection {
+    my ($xff) = @_;
+    return 0 unless defined $xff && $xff ne '';
+    return 1 if $xff =~ /(?:'\s*(?:or|and)\b|union\s+select|\$\{jndi:|<\s*script|;\s*(?:cat|curl|wget|sh)\b|\r|\n)/i;
+    return 0;
+}
+
+# Dangling CNAME / subdomain-takeover scanner probe detector (#1331)
+sub is_dangling_cname_probe {
+    my ($host, $ua) = @_;
+    return 1 if defined $ua && $ua =~ /\b(?:subzy|subjack|can-i-take-over-xyz|nuclei-takeover|tko-subs)\b/i;
+    return 0;
+}
+
+# Automatic repeat-offender escalation from /32 to temporary /24 when >=N distinct IPs in same /24 are banned (#1199)
+sub check_subnet_escalation {
+    my ($self, $ip, $now) = @_;
+    $now ||= CORE::time();
+    return undef unless defined $ip && $ip =~ /\A(\d+\.\d+\.\d+)\.\d+\z/;
+    my $net24 = "$1.0/24";
+    my $thresh = int($self->{config}{subnet_escalation_threshold} || 8);
+    return undef if $thresh < 3;
+    my $rec = $self->{_subnet_esc}{$net24} ||= { ips => {}, last_ts => $now };
+    $rec->{last_ts} = $now;
+    $rec->{ips}{$ip} = $now;
+    for my $k (keys %{$rec->{ips}}) { delete $rec->{ips}{$k} if ($now - $rec->{ips}{$k}) > 900; }
+    if (scalar(keys %{$rec->{ips}}) >= $thresh) {
+        my $cnt = scalar(keys %{$rec->{ips}});
+        delete $self->{_subnet_esc}{$net24};
+        return { cidr => $net24, distinct_ips => $cnt, rule => "subnet-escalation-24:${cnt}/15m" };
+    }
+    return undef;
+}
+
 sub format_udm {
     my (%ev) = @_;
     my $now_iso = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($ev{ts} || CORE::time()));
@@ -1696,6 +1760,73 @@ sub process_line {
             }
         }
 
+        # 2w. v7.0 Behavioral Detectors: Host-header poisoning (#723), HTTP smuggling (#722),
+        #     Cloud-bucket/S3 scanner (#718), gRPC reflection enum (#1196),
+        #     AI-bot residential-proxy swarm (#1318), and Huge-POST body flood (#1194)
+        if (!$match && defined $entry->{domain} && $entry->{domain} =~ /(?:\s|\@|\r|\n|%0[ad]|\\|;)/i) {
+            $is_burst = 1;
+            $match = { rule => 'host-header-poison', type => 'host_poison', path => $norm_path_pre };
+        }
+        if (!$match && (($entry->{protocol} // '') =~ /\AHTTP\/0\.9\z/i
+            || ($entry->{target} // '') =~ /(?:Transfer-Encoding:|Content-Length:)/i))
+        {
+            $is_burst = 1;
+            $match = { rule => 'http-smuggling-desync', type => 'http_smuggling', path => $norm_path_pre };
+        }
+        if (!$match && (($norm_path_pre =~ m{\A/(?:\.s3cfg|\.aws/config|s3/|minio/|storage/buckets)}i)
+            || (($entry->{target} // '') =~ /[?&]list-type=2\b/i)))
+        {
+            my $cb = $self->{_cloud_bucket}{$entry->{ip}} ||= { paths => {}, last_ts => $now };
+            $cb->{last_ts} = $now; $cb->{paths}{$entry->{target} // $norm_path_pre} = $now;
+            for my $k (keys %{$cb->{paths}}) { delete $cb->{paths}{$k} if ($now - $cb->{paths}{$k}) > 60; }
+            if (scalar(keys %{$cb->{paths}}) >= 3) {
+                my $cnt = scalar(keys %{$cb->{paths}});
+                delete $self->{_cloud_bucket}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "cloud-bucket-scan:${cnt}/60s", type => 'cloud_bucket_scan', path => $norm_path_pre };
+            }
+        }
+        if (!$match && $norm_path_pre =~ m{\A/grpc\.(?:reflection|health)\.}i) {
+            my $arr = $self->{_grpc_enum}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 5) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_grpc_enum}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "grpc-enum-probe:${cnt}/60s", type => 'grpc_enum', path => $norm_path_pre };
+            }
+        }
+        if (!$match && ($entry->{method} // '') eq 'POST' && defined $entry->{bytes} && $entry->{bytes} >= 5242880
+            && $norm_path_pre !~ m{/(?:upload|media|files|backup|import|chunk)}i)
+        {
+            my $arr = $self->{_huge_post}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 5) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_huge_post}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "huge-post-flood:${cnt}/60s", type => 'huge_post_flood', path => $norm_path_pre };
+            }
+        }
+        if (!$match && $norm_path_pre ne '/' && length($norm_path_pre) > 6
+            && $norm_path_pre !~ /\.(?:css|js|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|xml|txt)\z/i
+            && $entry->{ip} =~ /\A(\d+\.\d+\.\d+)\.\d+\z/)
+        {
+            my $sub24 = $1;
+            my $sw = $self->{_ai_swarm}{$norm_path_pre} ||= { subs => {}, last_ts => $now };
+            if (($now - $sw->{last_ts}) > 30) { $sw->{subs} = {}; }
+            $sw->{last_ts} = $now;
+            $sw->{subs}{$sub24} = $now;
+            if (scalar(keys %{$sw->{subs}}) >= 10) {
+                my $cnt = scalar(keys %{$sw->{subs}});
+                delete $self->{_ai_swarm}{$norm_path_pre};
+                $is_burst = 1;
+                $match = { rule => "ai-proxy-swarm:${cnt}-subnets/30s", type => 'ai_proxy_swarm', path => $norm_path_pre };
+            }
+        }
+
         return undef unless $match;
     }
 
@@ -2067,6 +2198,9 @@ sub _gc_behavioral_maps {
         ['_infra_probe',    120,  3000],
         ['_nuclei_burst',   120,  3000],
         ['_rag_scrape',     120,  4000],
+        ['_cloud_bucket',   120,  3000],
+        ['_ai_swarm',        60,  3000],
+        ['_subnet_esc',     900,  2000],
     ) {
         my ($map_name, $ttl, $cap) = @{$spec};
         my $m = $self->{$map_name};
@@ -2091,6 +2225,8 @@ sub _gc_behavioral_maps {
         ['_nginx_499',     120, 4000],
         ['_wp_flood',      120, 4000],
         ['_auth_log_hits', 180, 4000],
+        ['_grpc_enum',     120, 3000],
+        ['_huge_post',     120, 3000],
         ['_http10_bot',    120, 4000],
         ['_http400',       120, 4000],
         ['_checkout_abuse',120, 4000],

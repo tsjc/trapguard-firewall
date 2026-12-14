@@ -21,6 +21,7 @@ use TrapGuard::UI ();
 use TrapGuard::Privacy ();
 
 my $paths = TrapGuard::Config::default_paths();
+my $NO_COLOR = (defined $ENV{NO_COLOR} && $ENV{NO_COLOR} ne '') || (defined $ENV{CLICOLOR} && $ENV{CLICOLOR} eq '0') || !-t STDOUT;
 my $cmd   = shift @ARGV || 'help';
 
 if ($cmd eq 'status') {
@@ -285,6 +286,18 @@ if ($cmd eq 'doctor') {
             }
         }
     }
+    # 4d. CloudLinux CageFS compatibility check (#585) & sysctl network hardening advisor (#691)
+    if (-d '/usr/share/cagefs' || -x '/usr/sbin/cagefsctl') {
+        $say->('OK', 'CloudLinux CageFS', 'CageFS detected — daemon runs as root reading host-level logs outside user cages');
+    }
+    my $sys_adv = TrapGuard::Firewall::sysctl_hardening_advice();
+    if (@{$sys_adv}) {
+        $say->('WARN', 'Sysctl Hardening', join(' | ', @{$sys_adv}));
+    }
+    elsif ($^O eq 'linux') {
+        $say->('OK', 'Sysctl Hardening', 'SYN cookies & rp_filter kernel settings verified');
+    }
+
     # 4c. Zero listening network ports check for trapguardd (zero attack surface)
     if ($st->{running} && $st->{pid} && -x '/usr/sbin/ss') {
         my $ss_out = `/usr/sbin/ss -tulpn 2>/dev/null`;
@@ -1087,7 +1100,21 @@ if ($cmd eq 'replay') {
         allowlist_file          => $paths->{allowlist_file},
     );
 
-    open my $fh, '<', $file or die "Cannot open $file: $!\n";
+    my $fh;
+    if ($file =~ /\.gz\z/i) {
+        if (eval { require IO::Uncompress::Gunzip; 1 }) {
+            $fh = IO::Uncompress::Gunzip->new($file) or die "Cannot gunzip $file\n";
+        }
+        else {
+            open $fh, '-|', 'gzip', '-dc', $file or die "Cannot gunzip $file: $!\n";
+        }
+    }
+    elsif ($file =~ /\.zst\z/i) {
+        open $fh, '-|', 'zstd', '-dc', $file or die "Cannot zstd -dc $file: $!\n";
+    }
+    else {
+        open $fh, '<', $file or die "Cannot open $file: $!\n";
+    }
     my ($t0, $total, $parsed, $matches, $prot_skips) = (Time::HiRes::time(), 0, 0, 0, 0);
     my (%would_ban, %by_rule, %by_cat);
     while (my $line = <$fh>) {
@@ -2270,6 +2297,80 @@ if ($cmd eq 'maintenance') {
     TrapGuard::UI::reload_daemon($paths);
     printf "Maintenance window enabled for %d minute(s) (dry-run until %s).\n",
         $arg, strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($until));
+    exit 0;
+}
+
+if ($cmd eq 'migrate-config') {
+    my $dry = 0;
+    GetOptionsFromArray(\@ARGV, 'dry-run' => \$dry);
+    my $defaults = TrapGuard::Config::defaults();
+    my $cfg      = TrapGuard::Config::load_config($paths->{config_file});
+    my @added;
+    for my $k (sort keys %{$defaults}) {
+        if (!exists $cfg->{$k}) {
+            $cfg->{$k} = $defaults->{$k};
+            push @added, $k;
+        }
+    }
+    $cfg->{schema_version} = $TrapGuard::Config::VERSION;
+    if (!$dry) {
+        TrapGuard::Config::save_config($cfg, $paths->{config_file});
+    }
+    printf "%s config migration to v%s (%d new keys backfilled%s)\n",
+        ($dry ? '[DRY-RUN]' : 'OK:'), $TrapGuard::Config::VERSION, scalar(@added),
+        (@added ? ': ' . join(', ', @added) : '');
+    exit 0;
+}
+
+if ($cmd eq 'coverage') {
+    my $as_json = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $eng = TrapGuard::RuleEngine->new(
+        case_insensitive  => TrapGuard::Config::to_bool($cfg->{case_insensitive}),
+        rules_file        => $paths->{rules_file},
+        master_rules_file => TrapGuard::Config::to_bool($cfg->{master_rules_sync}) ? $paths->{master_rules_file} : undef,
+        exclusions_file   => $paths->{exclusions_file},
+    );
+    my $cov = $eng->coverage_matrix();
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($cov);
+        exit 0;
+    }
+    printf "TrapGuard Rule Coverage Matrix (%d active rules)\n", $cov->{total_rules};
+    for my $k (sort keys %{$cov->{owasp}}) {
+        printf "  OWASP %-28s : %d rules\n", $k, $cov->{owasp}{$k};
+    }
+    for my $k (sort keys %{$cov->{mitre}}) {
+        printf "  MITRE %-28s : %d rules\n", $k, $cov->{mitre}{$k};
+    }
+    exit 0;
+}
+
+if ($cmd eq 'import-whitelists') {
+    my $apply = 0;
+    GetOptionsFromArray(\@ARGV, 'apply' => \$apply);
+    my $tp = TrapGuard::IP::import_third_party_whitelists();
+    my $bk = TrapGuard::IP::load_backup_allowlist_ips();
+    my $wg = TrapGuard::IP::discover_wireguard_peers();
+    my %seen;
+    my @found = grep { !$seen{$_}++ } (@{$tp}, @{$bk}, @{$wg});
+    if ($apply && @found) {
+        my $cur = TrapGuard::Config::read_text_file($paths->{allowlist_file});
+        $cur .= "\n" if $cur ne '' && substr($cur, -1) ne "\n";
+        my $added = 0;
+        for my $ip (@found) {
+            next if $cur =~ /^\Q$ip\E(?:\s|#|$)/m;
+            $cur .= "$ip  # Auto-imported via import-whitelists\n";
+            $added++;
+        }
+        TrapGuard::Config::write_file_atomic($paths->{allowlist_file}, $cur, 0640) if $added > 0;
+        printf "Imported %d new allowlist entries (%d total discovered from 3rd-party/backup/WireGuard)\n", $added, scalar(@found);
+    }
+    else {
+        printf "Discovered %d allowlist entries (3rd-party=%d, backup=%d, wireguard=%d). Pass --apply to merge.\n",
+            scalar(@found), scalar(@{$tp}), scalar(@{$bk}), scalar(@{$wg});
+    }
     exit 0;
 }
 
