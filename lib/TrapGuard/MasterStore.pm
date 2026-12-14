@@ -51,8 +51,19 @@ my @_COMPILED_MASTER_PROTECTED;
 
 my %BENIGN_PATHS = map { $_ => 1 } (
     '/', '/index.html', '/index.htm', '/index.php', '/robots.txt',
-    '/favicon.ico', '/sitemap.xml', '/ads.txt', '/humans.txt',
+    '/favicon.ico', '/favicon.png', '/favicon.svg', '/sitemap.xml',
+    '/sitemap_index.xml', '/sitemap-index.xml', '/wp-sitemap.xml',
+    '/ads.txt', '/app-ads.txt', '/sellers.json', '/humans.txt',
+    '/security.txt', '/.well-known/security.txt',
+    '/llms.txt', '/llms-full.txt', '/ai.txt', '/.well-known/ai-plugin.json',
+    '/browserconfig.xml', '/manifest.json', '/site.webmanifest',
+    '/feed', '/rss', '/rss.xml', '/atom.xml', '/index.xml',
 );
+
+sub is_benign_discovery_path {
+    my ($path) = @_;
+    return TrapGuard::RuleEngine::is_search_discovery_path($path);
+}
 
 my %VALID_HTTP_METHODS = map { $_ => 1 } qw(
     GET POST HEAD PUT DELETE OPTIONS PATCH PROPFIND CONNECT TRACE
@@ -1937,6 +1948,14 @@ sub ingest_events {
             my $status = (defined $ev->{status} && $ev->{status} =~ /\A\d{1,3}\z/) ? int($ev->{status}) : 0;
             my $driver = lc(_clean_str($ev->{driver} // 'unknown', 24)) || 'unknown';
             my $ua     = _clean_str($ev->{user_agent} // '', 200);
+
+            # Never blacklist IPs solely for accessing standard search-engine / AI discovery files
+            # (/robots.txt, /sitemap*.xml, /llms.txt, /ads.txt, /favicon.ico, etc.), with zero abuse penalty.
+            if ($is_remote && is_benign_discovery_path($path) && $rule !~ /\Aquery:/i) {
+                $rejected++;
+                $reject_reasons{benign_discovery_path_skipped}++;
+                next;
+            }
 
             # Gate 4: Genuine LogWatcher Proof + Rule Evidence Cross-Check
             if ($is_remote) {

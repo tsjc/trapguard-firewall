@@ -148,8 +148,41 @@ final class Store
 
     private const BENIGN_PATHS = [
         '/', '/index.html', '/index.htm', '/index.php', '/robots.txt',
-        '/favicon.ico', '/sitemap.xml', '/ads.txt', '/humans.txt',
+        '/favicon.ico', '/favicon.png', '/favicon.svg', '/sitemap.xml',
+        '/sitemap_index.xml', '/sitemap-index.xml', '/wp-sitemap.xml',
+        '/ads.txt', '/app-ads.txt', '/sellers.json', '/humans.txt',
+        '/security.txt', '/.well-known/security.txt',
+        '/llms.txt', '/llms-full.txt', '/ai.txt', '/.well-known/ai-plugin.json',
+        '/browserconfig.xml', '/manifest.json', '/site.webmanifest',
+        '/feed', '/rss', '/rss.xml', '/atom.xml', '/index.xml',
     ];
+
+    /**
+     * Returns true when a request path is a standard search-engine or AI crawler
+     * discovery file (/robots.txt, /sitemap*.xml, /llms.txt, /ads.txt, /favicon.ico, etc.)
+     * that must never result in a global blacklist ban.
+     */
+    public static function isBenignDiscoveryPath(string $path): bool
+    {
+        $p = strtolower(trim($path));
+        if ($p === '') return false;
+        $qpos = strpos($p, '?');
+        if ($qpos !== false) $p = substr($p, 0, $qpos);
+        $p = preg_replace('#/+#', '/', $p) ?? $p;
+        if (strlen($p) > 1) $p = rtrim($p, '/');
+        if (in_array($p, [
+            '/robots.txt', '/ads.txt', '/app-ads.txt', '/sellers.json',
+            '/humans.txt', '/security.txt', '/.well-known/security.txt',
+            '/llms.txt', '/llms-full.txt', '/ai.txt', '/.well-known/ai-plugin.json',
+            '/favicon.ico', '/favicon.png', '/favicon.svg',
+            '/browserconfig.xml', '/manifest.json', '/site.webmanifest',
+            '/feed', '/rss', '/rss.xml', '/atom.xml', '/index.xml',
+        ], true)) {
+            return true;
+        }
+        return (bool)preg_match('#^/(?:[a-z0-9._\-]*-)?(?:wp-)?sitemap[a-z0-9._\-]*\.xml(?:\.gz)?$#', $p)
+            || (bool)preg_match('#^/apple-touch-icon[a-z0-9._\-]*\.png$#', $p);
+    }
 
     private const VALID_HTTP_METHODS = [
         'GET', 'POST', 'HEAD', 'PUT', 'DELETE', 'OPTIONS', 'PATCH', 'PROPFIND', 'CONNECT', 'TRACE',
@@ -2166,6 +2199,14 @@ final class Store
                 $driver = strtolower($this->cleanStr((string)($ev['driver'] ?? 'unknown'), 24)) ?: 'unknown';
                 $ua     = $this->cleanStr((string)($ev['user_agent'] ?? ''), 200);
 
+                // Never blacklist IPs solely for accessing standard search-engine / AI discovery files
+                // (/robots.txt, /sitemap*.xml, /llms.txt, /ads.txt, /favicon.ico, etc.), even from older fleet agents.
+                if ($isRemote && self::isBenignDiscoveryPath($path) && !preg_match('/^query:/i', $rule)) {
+                    $rejected++;
+                    $rejectReasons['benign_discovery_path_skipped'] = ($rejectReasons['benign_discovery_path_skipped'] ?? 0) + 1;
+                    continue;
+                }
+
                 if ($isRemote) {
                     [$evOk, $evErr] = $this->verifyEventEvidence(array_merge($ev, [
                         'ip' => $ip, 'rule' => $rule, 'path' => $path, 'method' => $method,
@@ -3339,6 +3380,9 @@ final class Store
             });
         }
 
+        // 4b. Auto-purge any active entry whose recorded paths are exclusively benign search/AI discovery files
+        $purged += $this->purgeBenignDiscoveryPaths();
+
         return [
             'synced_at'             => $iso,
             'sources_ok'            => $sourcesOk,
@@ -3347,6 +3391,48 @@ final class Store
             'purged_from_blacklist' => $purged,
             'elapsed_sec'           => round(microtime(true) - $t0, 2),
         ];
+    }
+
+    /**
+     * Unlists any currently blocked/pending IP whose recorded paths are exclusively
+     * standard search-engine / AI crawler discovery files (/robots.txt, /sitemap*.xml, /llms.txt, /favicon.ico, etc.).
+     */
+    public function purgeBenignDiscoveryPaths(): int
+    {
+        $purged = 0;
+        $iso = gmdate('Y-m-d\TH:i:s\Z');
+        $this->withLock(function () use (&$purged, $iso): void {
+            $bl = $this->readJsonHash($this->blacklistFile);
+            $dirty = false;
+            foreach ($bl as $ip => $r) {
+                $st = (string)($r['status'] ?? '');
+                if ($st !== 'blocked' && $st !== 'pending') continue;
+                $paths = [];
+                if (is_array($r['paths'] ?? null)) {
+                    $paths = array_is_list($r['paths']) ? array_values($r['paths']) : array_keys($r['paths']);
+                }
+                if (empty($paths) && !empty($r['last_path'])) {
+                    $paths = [(string)$r['last_path']];
+                }
+                if (empty($paths)) continue;
+                $allBenign = true;
+                foreach ($paths as $p) {
+                    if (!self::isBenignDiscoveryPath((string)$p)) {
+                        $allBenign = false;
+                        break;
+                    }
+                }
+                if ($allBenign) {
+                    $bl[$ip]['status'] = 'unbanned';
+                    $bl[$ip]['unbanned_at'] = $iso;
+                    $bl[$ip]['unban_reason'] = 'Auto-delisted: benign search/AI discovery path only (' . implode(', ', array_slice($paths, 0, 3)) . ')';
+                    $purged++;
+                    $dirty = true;
+                }
+            }
+            if ($dirty) $this->writeJsonHash($this->blacklistFile, $bl);
+        });
+        return $purged;
     }
 
     public function whitelistSyncMeta(): array

@@ -1021,6 +1021,41 @@ sub _hit_result {
     };
 }
 
+# Canonical predicate for standard search-engine & AI discovery files that should never trigger blocks
+sub is_search_discovery_path {
+    my ($path) = @_;
+    return 0 unless defined $path && $path ne '';
+    my $p = lc($path);
+    $p =~ s/\?.*\z//;
+    $p =~ s{/+}{/}g;
+    $p =~ s{/\z}{} if length($p) > 1;
+    return 1 if $p eq '/robots.txt'
+        || $p eq '/ads.txt'
+        || $p eq '/app-ads.txt'
+        || $p eq '/sellers.json'
+        || $p eq '/humans.txt'
+        || $p eq '/security.txt'
+        || $p eq '/.well-known/security.txt'
+        || $p eq '/llms.txt'
+        || $p eq '/llms-full.txt'
+        || $p eq '/ai.txt'
+        || $p eq '/.well-known/ai-plugin.json'
+        || $p eq '/favicon.ico'
+        || $p eq '/favicon.png'
+        || $p eq '/favicon.svg'
+        || $p eq '/browserconfig.xml'
+        || $p eq '/manifest.json'
+        || $p eq '/site.webmanifest'
+        || $p eq '/feed'
+        || $p eq '/rss'
+        || $p eq '/rss.xml'
+        || $p eq '/atom.xml'
+        || $p eq '/index.xml'
+        || $p =~ m{\A/(?:[a-z0-9._\-]*-)?(?:wp-)?sitemap[a-z0-9._\-]*\.xml(?:\.gz)?\z}
+        || $p =~ m{\A/apple-touch-icon[a-z0-9._\-]*\.png\z};
+    return 0;
+}
+
 sub explain {
     my ($self, $raw_target, $domain, $user_agent, $pre_norm_path, $pre_basename, $method, $status, $ja3, $ja4) = @_;
     my ($norm_path, $basename) = defined $pre_norm_path
@@ -1063,6 +1098,23 @@ sub explain {
             matched         => 0,
             excluded        => 1,
             excluded_by     => 'builtin:wp-management-immunity',
+            matched_rule    => undef,
+            rule_type       => undef,
+            category        => undef,
+            normalized_path => $norm_path,
+            basename        => $basename,
+            query           => $query_str,
+        };
+    }
+
+    # Built-in standard search-engine & AI crawler discovery file immunity (robots.txt, sitemaps, llms.txt, ads.txt, favicon)
+    if (is_search_discovery_path($cmp_path)
+        && ($eval_query eq '' || $eval_query !~ /(?:union\s+select|<script|\.\.\/|etc\/passwd|\$\{jndi:|(?:^|&)(?:cmd|exec)=)/i))
+    {
+        return {
+            matched         => 0,
+            excluded        => 1,
+            excluded_by     => 'builtin:search-ai-discovery-immunity',
             matched_rule    => undef,
             rule_type       => undef,
             category        => undef,

@@ -98,6 +98,47 @@ $assert(($ingRes['reject_reasons']['protected_range_skipped'] ?? 0) === 1, 'sync
 $authPost = $store->authenticateAgent($tok, '198.51.100.10', '', false);
 $assert((int)($authPost['fraud_strikes'] ?? 0) === 0, 'synced_official_whitelist adds zero fraud strikes');
 
+// 6. Standard search-engine & AI discovery path immunity + auto-purge (0 abuse penalty)
+$assert(Store::isBenignDiscoveryPath('/robots.txt') === true, 'isBenignDiscoveryPath matches /robots.txt');
+$assert(Store::isBenignDiscoveryPath('/sitemap_index.xml') === true, 'isBenignDiscoveryPath matches /sitemap_index.xml');
+$assert(Store::isBenignDiscoveryPath('/post-sitemap.xml') === true, 'isBenignDiscoveryPath matches /post-sitemap.xml');
+$assert(Store::isBenignDiscoveryPath('/llms.txt') === true, 'isBenignDiscoveryPath matches /llms.txt');
+$assert(Store::isBenignDiscoveryPath('/ads.txt') === true, 'isBenignDiscoveryPath matches /ads.txt');
+$assert(Store::isBenignDiscoveryPath('/.well-known/ai-plugin.json') === true, 'isBenignDiscoveryPath matches /.well-known/ai-plugin.json');
+$assert(Store::isBenignDiscoveryPath('/.env') === false, 'isBenignDiscoveryPath does not match /.env');
+
+$ingRob = $store->ingestEvents([[
+    'ip' => '136.22.10.21',
+    'rule' => 'fake-crawler-spoof:Googlebot',
+    'path' => '/robots.txt',
+    'method' => 'GET',
+    'status' => 200,
+    'user_agent' => 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+    'source' => 'logwatcher',
+    'log_excerpt' => '136.22.10.21 - - [14/Dec/2026:10:00:00 +0000] "GET /robots.txt HTTP/1.1" 200 24 "-" "Googlebot/2.1"',
+    'log_hash' => hash('sha256', 'r'),
+]], 'smoke-node', '45.9.20.200', $auth);
+$assert(($ingRob['rejected'] ?? 0) === 1 && ($ingRob['reject_reasons']['benign_discovery_path_skipped'] ?? 0) === 1,
+    'Master skips /robots.txt remote submission as benign_discovery_path_skipped');
+$authAfterRob = $store->authenticateAgent($tok, '198.51.100.10', '', false);
+$assert((int)($authAfterRob['abuse_points'] ?? 0) === 0, 'Skipping /robots.txt adds 0 abuse points');
+
+// Test purgeBenignDiscoveryPaths on seeded blacklist entries (both list format & legacy map format)
+$blPath = $tmp . '/master_blacklist.json';
+$blSeed = [
+    '136.22.10.22' => ['ip' => '136.22.10.22', 'status' => 'blocked', 'paths' => ['/robots.txt'], 'last_path' => '/robots.txt'],
+    '136.22.10.23' => ['ip' => '136.22.10.23', 'status' => 'blocked', 'paths' => ['/llms.txt', '/sitemap.xml'], 'last_path' => '/sitemap.xml'],
+    '45.9.20.99'   => ['ip' => '45.9.20.99',   'status' => 'blocked', 'paths' => ['/.env'], 'last_path' => '/.env'],
+];
+file_put_contents($blPath, json_encode($blSeed));
+$purgedBenign = $store->purgeBenignDiscoveryPaths();
+$assert($purgedBenign === 2, 'purgeBenignDiscoveryPaths unlists robots.txt & llms/sitemap IPs while preserving /.env attacker');
+$blAfter = json_decode((string)file_get_contents($blPath), true);
+$assert(($blAfter['136.22.10.22']['status'] ?? '') === 'unbanned'
+    && ($blAfter['136.22.10.23']['status'] ?? '') === 'unbanned'
+    && ($blAfter['45.9.20.99']['status'] ?? '') === 'blocked',
+    'purgeBenignDiscoveryPaths sets benign-only IPs to unbanned and keeps /.env IP blocked');
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }

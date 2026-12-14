@@ -921,10 +921,15 @@ sub process_line {
         );
     }
 
+    # Standard search-engine & AI crawler discovery files (/robots.txt, /sitemap*.xml, /llms.txt, /ads.txt, /favicon.ico, etc.)
+    # must never trigger fake-crawler or behavioral scan blocks.
+    my $is_discovery_path = TrapGuard::RuleEngine::is_search_discovery_path($norm_path_pre);
+
     # 0b. Fake-Googlebot / Fake-Bingbot / Fake-YandexBot Spoofing Detector:
     #     If a client claims Googlebot, bingbot, or YandexBot in its User-Agent, verify its IP
     #     against our official Googlebot (59), Bingbot (29), and YandexBot (16) CIDRs. Impostors get banned!
-    if (TrapGuard::Config::to_bool($self->{config}{detect_fake_crawler_spoofing})
+    if (!$is_discovery_path
+        && TrapGuard::Config::to_bool($self->{config}{detect_fake_crawler_spoofing})
         && defined $entry->{user_agent} && $entry->{user_agent} ne '')
     {
         my $claimed = '';
@@ -1015,7 +1020,7 @@ sub process_line {
     my $is_burst = 0;
     if (!$match) {
         # Track 4xx-to-2xx error ratio anomaly (flags IPs with >=90% 4xx across >=25 unique non-asset paths in 120s)
-        if (TrapGuard::Config::to_bool($self->{config}{error_ratio_enabled}) && $entry->{status}) {
+        if (!$is_discovery_path && TrapGuard::Config::to_bool($self->{config}{error_ratio_enabled}) && $entry->{status}) {
             my $is_static_asset = ($norm_path_pre =~ /\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm)\z/i) ? 1 : 0;
             my $er = $self->{_error_ratio}{$entry->{ip}} ||= { err => {}, ok => 0, last_ts => $now };
             if (($now - ($er->{last_ts} || 0)) > 120) {
@@ -1220,7 +1225,7 @@ sub process_line {
         }
 
         # 2c. Per-IP 404/403 Burst Scan + Cross-Domain Scanner + Distributed /24 Subnet Burst
-        if (!$match && TrapGuard::Config::to_bool($self->{config}{burst_scan_enabled})
+        if (!$match && !$is_discovery_path && TrapGuard::Config::to_bool($self->{config}{burst_scan_enabled})
             && $entry->{status}
             && $self->{_burst_status}{$entry->{status}})
         {
@@ -1556,7 +1561,7 @@ sub process_line {
             $ar->{steps}{$step} = $now;
             my $cut = $now - 15;
             for my $s (keys %{$ar->{steps}}) { delete $ar->{steps}{$s} if $ar->{steps}{$s} < $cut; }
-            if (scalar(keys %{$ar->{steps}}) >= 4) {
+            if (!$is_discovery_path && scalar(keys %{$ar->{steps}}) >= 4) {
                 my $cnt = scalar(keys %{$ar->{steps}});
                 delete $self->{_ai_recon}{$entry->{ip}};
                 $is_burst = 1;
@@ -1603,7 +1608,7 @@ sub process_line {
                 $match = { rule => "path-confusion-burst:${cnt}/60s", type => 'path_confusion', path => $norm_path_pre, verdict_detail => "$cnt path-evasion probes in 60s" };
             }
         }
-        if (!$match && ($entry->{method} // '') =~ /\A(?:GET|POST|OPTIONS|HEAD|PUT|DELETE)\z/
+        if (!$match && !$is_discovery_path && ($entry->{method} // '') =~ /\A(?:GET|POST|OPTIONS|HEAD|PUT|DELETE)\z/
             && $norm_path_pre !~ /\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm|pdf)\z/i)
         {
             my $vk = "$entry->{ip}\0$norm_path_pre";
@@ -1739,7 +1744,7 @@ sub process_line {
             }
         }
         # Zero-asset HTML-only RAG/LLM bulk scraper velocity detector (#1309, #1319; never blocks Googlebot/Bingbot/Applebot #1338)
-        if (!$match && ($entry->{method} // '') eq 'GET' && ($entry->{status} || 0) == 200
+        if (!$match && !$is_discovery_path && ($entry->{method} // '') eq 'GET' && ($entry->{status} || 0) == 200
             && TrapGuard::RuleEngine::classify_ai_crawler($entry->{user_agent}) ne 'search_index')
         {
             my $rag = $self->{_rag_scrape}{$entry->{ip}} ||= { html => 0, assets => 0, start_ts => $now, last_ts => $now };
