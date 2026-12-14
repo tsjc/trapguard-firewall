@@ -1291,7 +1291,7 @@ HTML;
             $h .= '</div>';
         }
         $hours = array_fill(0, 24, 0);
-        foreach ($store->getBlacklist() as $rec) {
+        foreach ($store->queryBlacklist(['status' => 'blocked', 'limit' => 5000]) as $rec) {
             $ls = (string)($rec['last_seen'] ?? '');
             if (preg_match('/T(\d{2}):/', $ls, $hm)) {
                 $hours[(int)$hm[1]]++;
@@ -1312,11 +1312,13 @@ HTML;
     public static function topProbedCves(Store $store): array
     {
         $counts = [];
-        foreach ($store->getBlacklist() as $rec) {
-            foreach ((array)($rec['rules'] ?? []) as $r) {
+        foreach ($store->queryBlacklist(['status' => 'blocked', 'limit' => 5000]) as $rec) {
+            $rules = array_merge((array)($rec['reasons'] ?? []), (array)($rec['rules'] ?? []));
+            if (!empty($rec['last_reason'])) $rules[] = $rec['last_reason'];
+            foreach ($rules as $r) {
                 if (preg_match('/(CVE-\d{4}-\d{4,7})/i', (string)$r, $m)) {
                     $c = strtoupper($m[1]);
-                    $counts[$c] = ($counts[$c] ?? 0) + max(1, (int)($rec['total_hits'] ?? 1));
+                    $counts[$c] = ($counts[$c] ?? 0) + max(1, (int)($rec['hit_count'] ?? $rec['total_hits'] ?? 1));
                 }
             }
         }
@@ -1335,7 +1337,7 @@ HTML;
 
     public static function renderWidgetPage(Store $store, string $pubUrl, string $siteName): string
     {
-        $stats = $store->publicStats();
+        $stats = $store->computeStats();
         $active = number_format((int)($stats['active_blacklisted'] ?? 0));
         $nodes  = number_format((int)($stats['connected_nodes'] ?? 0));
         return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'

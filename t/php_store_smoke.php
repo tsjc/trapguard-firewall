@@ -6,8 +6,10 @@ declare(strict_types=1);
  * Runs standalone via `php t/php_store_smoke.php`.
  */
 require_once __DIR__ . '/../website/lib/Store.php';
+require_once __DIR__ . '/../website/lib/PortalViews.php';
 
 use TrapGuard\Store;
+use TrapGuard\PortalViews;
 
 $tmp = sys_get_temp_dir() . '/tg-php-smoke-' . getmypid();
 @mkdir($tmp, 0700, true);
@@ -31,11 +33,19 @@ $assert(!empty($auth['ok']), 'authenticateAgent verified token (' . ($auth['erro
 $settings = $store->getSecuritySettings();
 
 $cases = [
-    ['error-ratio:95pct-30/60s', 'GET',  '/probe',           404],
-    ['verb-fuzzer:4-methods/15s','POST', '/probe',           404],
-    ['cloud-key-harvest',        'GET',  '/.aws/credentials',404],
-    ['git-repo-dump:2/60s',      'GET',  '/.git/HEAD',       404],
-    ['rag-html-scrape:100/60s',  'GET',  '/docs/page-1',     200],
+    ['error-ratio:100pct-over-25-paths', 'GET',  '/css.php',          404],
+    ['error-ratio:95pct-30/60s',         'GET',  '/probe',            404],
+    ['nginx-499-burst:10/60s',           'GET',  '/slow',             499],
+    ['api-429-abuse:5/60s',              'GET',  '/api/v1/users',     429],
+    ['crash-fuzz-burst:5-paths/60s',     'GET',  '/crash1',           500],
+    ['wp-comment-flood:10/60s',          'POST', '/wp-comments-post.php', 200],
+    ['ws-flood:10/60s',                  'GET',  '/ws',               101],
+    ['upload-webshell-probe',            'GET',  '/uploads/shell.php',404],
+    ['direct-ip-raw-scan',               'GET',  '/admin',            404],
+    ['verb-fuzzer:4-methods/15s',        'POST', '/probe',            404],
+    ['cloud-key-harvest',                'GET',  '/.aws/credentials', 404],
+    ['git-repo-dump:2/60s',              'GET',  '/.git/HEAD',        404],
+    ['rag-html-scrape:100/60s',          'GET',  '/docs/page-1',      200],
 ];
 foreach ($cases as [$rule, $meth, $path, $st]) {
     $ex = sprintf('45.9.20.44 - - [12/Dec/2026:12:00:00 +0000] "%s %s HTTP/1.1" %d 100 "-" "Bot"', $meth, $path, $st);
@@ -44,8 +54,16 @@ foreach ($cases as [$rule, $meth, $path, $st]) {
         'status' => $st, 'user_agent' => 'Bot', 'source' => 'logwatcher',
         'log_excerpt' => $ex, 'log_source_hash' => hash('sha256', 'access_log'),
     ], $auth, $settings);
-    $assert($ok, "verifyEventEvidence accepts v6.9 behavioral rule $rule ($err)");
+    $assert($ok, "verifyEventEvidence accepts behavioral rule $rule ($err)");
 }
+
+// PortalViews smoke tests (catches undefined Store method calls!)
+$statusHtml = PortalViews::renderStatusPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall');
+$assert(str_contains($statusHtml, 'ACTIVE THREATS BY UTC HOUR'), 'PortalViews::renderStatusPage renders without fatal error');
+$widgetHtml = PortalViews::renderWidgetPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall');
+$assert(str_contains($widgetHtml, 'active attackers blocked'), 'PortalViews::renderWidgetPage renders without fatal error');
+$cves = PortalViews::topProbedCves($store);
+$assert(is_array($cves) && count($cves) >= 1, 'PortalViews::topProbedCves returns non-empty array');
 
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);

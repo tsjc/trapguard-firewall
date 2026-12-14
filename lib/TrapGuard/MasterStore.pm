@@ -1409,7 +1409,18 @@ sub verify_event_evidence {
         $parsed_target = $parsed->{target} // $parsed->{path} // '';
         my ($lp_norm) = TrapGuard::RuleEngine::normalize_url_path(_redact_decoy_marker($parsed_target));
         my ($sp_norm) = TrapGuard::RuleEngine::normalize_url_path(_redact_decoy_marker($path));
-        return (0, 'log_path_mismatch') unless lc($lp_norm) eq lc($sp_norm);
+        my $lp_trim = lc($lp_norm); $lp_trim =~ s{/+\z}{} if length($lp_trim) > 1;
+        my $sp_trim = lc($sp_norm); $sp_trim =~ s{/+\z}{} if length($sp_trim) > 1;
+        if ($lp_trim ne $sp_trim) {
+            my $pm_ok = 0;
+            if (index($sp_trim, '[redacted]') >= 0 || index($lp_trim, '[redacted]') >= 0
+                || $sp_trim =~ /\.\.\.\z/ || $lp_trim =~ /\.\.\.\z/) {
+                (my $p1 = $lp_trim) =~ s/(?:\[redacted\].*|\.\.\.)\z//;
+                (my $p2 = $sp_trim) =~ s/(?:\[redacted\].*|\.\.\.)\z//;
+                $pm_ok = 1 if $p1 ne '' && $p2 ne '' && (index($lp_trim, $p2) == 0 || index($sp_trim, $p1) == 0);
+            }
+            return (0, 'log_path_mismatch') unless $pm_ok;
+        }
     }
 
     # 2. Attack Rule Evidence Cross-Check
@@ -1479,8 +1490,10 @@ sub verify_event_evidence {
         return (0, 'invalid_burst_evidence') if $cnt < 3 || $win < 10 || $win > 600 || index($ip, ':') < 0;
         return (1, '');
     }
-    if ($rule =~ /\Aerror-ratio:(\d+)pct-(\d+)\/(\d+)s\z/i) {
-        my ($pct, $cnt, $win) = (int($1), int($2), int($3));
+    if ($rule =~ /\Aerror-ratio:(\d+)pct-(?:over-(\d+)-paths|(\d+)\/(\d+)s)\z/i) {
+        my $pct = int($1);
+        my $cnt = defined $2 ? int($2) : int($3);
+        my $win = defined $4 ? int($4) : 60;
         return (0, 'invalid_behavioral_evidence') if $pct < 70 || $cnt < 10 || $win < 10 || $win > 600;
         return (0, 'invalid_behavioral_status') if $status > 0 && $status < 400;
         return (1, '');
@@ -1493,15 +1506,15 @@ sub verify_event_evidence {
         return (0, 'invalid_behavioral_evidence') if int($1) < 3 || int($2) < 5 || int($2) > 600;
         return ($status == 0 || $status == 408) ? (1, '') : (0, 'invalid_behavioral_status');
     }
-    if ($rule =~ /\Anginx-499:(\d+)\/(\d+)s\z/i) {
+    if ($rule =~ /\Anginx-499(?:-burst)?:(\d+)\/(\d+)s\z/i) {
         return (0, 'invalid_behavioral_evidence') if int($1) < 5 || int($2) < 5 || int($2) > 600;
         return ($status == 0 || $status == 499) ? (1, '') : (0, 'invalid_behavioral_status');
     }
-    if ($rule =~ /\Aapi-429-escalation:(\d+)\/(\d+)s\z/i) {
+    if ($rule =~ /\Aapi-429-(?:abuse|escalation):(\d+)\/(\d+)s\z/i) {
         return (0, 'invalid_behavioral_evidence') if int($1) < 3 || int($2) < 5 || int($2) > 600;
         return ($status == 0 || $status == 429) ? (1, '') : (0, 'invalid_behavioral_status');
     }
-    if ($rule =~ /\Acrash-5xx-fuzz:(\d+)\/(\d+)s\z/i) {
+    if ($rule =~ /\Acrash-(?:fuzz-burst|5xx-fuzz):(\d+)(?:-paths)?\/(\d+)s\z/i) {
         return (0, 'invalid_behavioral_evidence') if int($1) < 3 || int($2) < 5 || int($2) > 600;
         return ($status == 0 || ($status >= 500 && $status <= 599)) ? (1, '') : (0, 'invalid_behavioral_status');
     }
@@ -1512,8 +1525,8 @@ sub verify_event_evidence {
     if ($rule =~ /\Aprotocol-smuggling:/i) {
         return (1, '');
     }
-    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-flood|http10-bot|cache-bust|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-abuse|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24):/i
-        || $rule eq 'cloud-key-harvest' || $rule eq 'wp-plugin-cve-chain' || $rule eq 'host-header-poison' || $rule eq 'http-smuggling-desync') {
+    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote):/i
+        || lc($rule) eq 'cloud-key-harvest' || lc($rule) eq 'wp-plugin-cve-chain' || lc($rule) eq 'host-header-poison' || lc($rule) eq 'http-smuggling-desync' || lc($rule) eq 'upload-webshell-probe' || lc($rule) eq 'direct-ip-raw-scan') {
         return (1, '');
     }
     if (lc($rule) eq 'session-fixation-query') {

@@ -1678,11 +1678,24 @@ final class Store
             if ($parsed['method'] !== $method) return [false, 'log_method_mismatch'];
 
             // Normalize BOTH raw log_excerpt path and submitted path identically so
-            // double-encoded, Tomcat ;param, and absolute-URI attacks NEVER fail!
+            // double-encoded, Tomcat ;param, trailing-slash, privacy-redacted, and absolute-URI attacks NEVER fail!
             $parsedTarget = (string)$parsed['path'];
             $lp = self::normalizeUrlPath(self::redactDecoyMarker($parsedTarget));
             $sp = self::normalizeUrlPath(self::redactDecoyMarker($path));
-            if (strcasecmp($lp, $sp) !== 0) return [false, 'log_path_mismatch'];
+            $lpTrim = strtolower(rtrim($lp, '/') ?: '/');
+            $spTrim = strtolower(rtrim($sp, '/') ?: '/');
+            if ($lpTrim !== $spTrim) {
+                $pathMatchOk = false;
+                if (str_contains($spTrim, '[redacted]') || str_contains($lpTrim, '[redacted]')
+                    || str_ends_with($spTrim, '...') || str_ends_with($lpTrim, '...')) {
+                    $p1 = preg_replace('/(?:\[redacted\].*|\.\.\.)$/', '', $lpTrim);
+                    $p2 = preg_replace('/(?:\[redacted\].*|\.\.\.)$/', '', $spTrim);
+                    if ($p1 !== '' && $p2 !== '' && (str_starts_with($lpTrim, $p2) || str_starts_with($spTrim, $p1))) {
+                        $pathMatchOk = true;
+                    }
+                }
+                if (!$pathMatchOk) return [false, 'log_path_mismatch'];
+            }
         }
 
         // 2. Attack Rule Evidence Cross-Check
@@ -1737,8 +1750,10 @@ final class Store
             if ($cnt < 3 || $win < 10 || $win > 600 || !str_contains($ip, ':')) return [false, 'invalid_burst_evidence'];
             return [true, ''];
         }
-        if (preg_match('/^error-ratio:(\d+)pct-(\d+)\/(\d+)s$/i', $rule, $m)) {
-            $pct = (int)$m[1]; $cnt = (int)$m[2]; $win = (int)$m[3];
+        if (preg_match('/^error-ratio:(\d+)pct-(?:over-(\d+)-paths|(\d+)\/(\d+)s)$/i', $rule, $m)) {
+            $pct = (int)$m[1];
+            $cnt = $m[2] !== '' ? (int)$m[2] : (int)$m[3];
+            $win = isset($m[4]) && $m[4] !== '' ? (int)$m[4] : 60;
             if ($pct < 70 || $cnt < 10 || $win < 10 || $win > 600) return [false, 'invalid_behavioral_evidence'];
             if ($status > 0 && $status < 400) return [false, 'invalid_behavioral_status'];
             return [true, ''];
@@ -1751,15 +1766,15 @@ final class Store
             if ((int)$m[1] < 3 || (int)$m[2] < 5 || (int)$m[2] > 600) return [false, 'invalid_behavioral_evidence'];
             return ($status === 0 || $status === 408) ? [true, ''] : [false, 'invalid_behavioral_status'];
         }
-        if (preg_match('/^nginx-499:(\d+)\/(\d+)s$/i', $rule, $m)) {
+        if (preg_match('/^nginx-499(?:-burst)?:(\d+)\/(\d+)s$/i', $rule, $m)) {
             if ((int)$m[1] < 5 || (int)$m[2] < 5 || (int)$m[2] > 600) return [false, 'invalid_behavioral_evidence'];
             return ($status === 0 || $status === 499) ? [true, ''] : [false, 'invalid_behavioral_status'];
         }
-        if (preg_match('/^api-429-escalation:(\d+)\/(\d+)s$/i', $rule, $m)) {
+        if (preg_match('/^api-429-(?:abuse|escalation):(\d+)\/(\d+)s$/i', $rule, $m)) {
             if ((int)$m[1] < 3 || (int)$m[2] < 5 || (int)$m[2] > 600) return [false, 'invalid_behavioral_evidence'];
             return ($status === 0 || $status === 429) ? [true, ''] : [false, 'invalid_behavioral_status'];
         }
-        if (preg_match('/^crash-5xx-fuzz:(\d+)\/(\d+)s$/i', $rule, $m)) {
+        if (preg_match('/^crash-(?:fuzz-burst|5xx-fuzz):(\d+)(?:-paths)?\/(\d+)s$/i', $rule, $m)) {
             if ((int)$m[1] < 3 || (int)$m[2] < 5 || (int)$m[2] > 600) return [false, 'invalid_behavioral_evidence'];
             return ($status === 0 || ($status >= 500 && $status <= 599)) ? [true, ''] : [false, 'invalid_behavioral_status'];
         }
@@ -1770,8 +1785,8 @@ final class Store
         if (preg_match('/^protocol-smuggling:/i', $rule)) {
             return [true, ''];
         }
-        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-flood|http10-bot|cache-bust|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-abuse|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24):/i', $rule)
-            || $rule === 'cloud-key-harvest' || $rule === 'wp-plugin-cve-chain' || $rule === 'host-header-poison' || $rule === 'http-smuggling-desync') {
+        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote):/i', $rule)
+            || in_array(strtolower($rule), ['cloud-key-harvest', 'wp-plugin-cve-chain', 'host-header-poison', 'http-smuggling-desync', 'upload-webshell-probe', 'direct-ip-raw-scan'], true)) {
             return [true, ''];
         }
         if (strcasecmp($rule, 'session-fixation-query') === 0) {
