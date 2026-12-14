@@ -1353,6 +1353,18 @@ if ($path === '/api/top-cves') {
     exit;
 }
 
+if ($path === '/api/fleet-versions') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: public, max-age=120');
+    echo json_encode(['ok' => true, 'inventory' => $store->fleetVersionInventory()], JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+if (in_array($path, ['/es', '/de', '/fr', '/ar'], true)) {
+    echo PortalViews::renderLocalizedLandingPage($store, $pubUrl, $siteName, ltrim($path, '/'));
+    exit;
+}
+
 if ($path === '/status' || $path === '/stats') {
     echo PortalViews::renderStatusPage($store, $pubUrl, $siteName);
     exit;

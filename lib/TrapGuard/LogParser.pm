@@ -208,6 +208,7 @@ sub parse_line {
     my $referer = '';
     my $user_agent = '';
     my ($ja3, $ja4) = ('', '');
+    my $duration_sec = undef;
     if (defined $tail && $tail ne '') {
         $bytes = int($1) if $tail =~ /\A\s+(\d+)\b/;
         if (index($tail, '"') >= 0 && $tail =~ /"((?:\\.|[^"\\])*)"\s+"((?:\\.|[^"\\])*)"/) {
@@ -219,6 +220,9 @@ sub parse_line {
         }
         if ($tail =~ /\bja4=([a-z0-9_]{10,64})\b/i) {
             $ja4 = lc($1);
+        }
+        if ($tail =~ /\b(?:rt|request_time|duration)=([0-9]+(?:\.[0-9]+)?)\b/i) {
+            $duration_sec = $1 + 0;
         }
     }
 
@@ -250,6 +254,7 @@ sub parse_line {
         user_agent => $user_agent,
         ($ja3 ne '' ? (ja3 => $ja3) : ()),
         ($ja4 ne '' ? (ja4 => $ja4) : ()),
+        (defined $duration_sec ? (duration_sec => $duration_sec) : ()),
         source     => defined $source_path ? $source_path : '',
     };
 }

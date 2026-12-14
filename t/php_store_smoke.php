@@ -46,6 +46,9 @@ $cases = [
     ['cloud-key-harvest',                'GET',  '/.aws/credentials', 404],
     ['git-repo-dump:2/60s',              'GET',  '/.git/HEAD',        404],
     ['rag-html-scrape:100/60s',          'GET',  '/docs/page-1',      200],
+    ['sqli-timing-probe',                'GET',  '/id?q=SLEEP(5)',    200],
+    ['auth-retry-lockout:15/60s',        'POST', '/api/v1/auth',      401],
+    ['xmlrpc-pingback-ddos:10/60s',      'POST', '/xmlrpc.php',       200],
 ];
 foreach ($cases as [$rule, $meth, $path, $st]) {
     $ex = sprintf('45.9.20.44 - - [12/Dec/2026:12:00:00 +0000] "%s %s HTTP/1.1" %d 100 "-" "Bot"', $meth, $path, $st);
@@ -57,11 +60,24 @@ foreach ($cases as [$rule, $meth, $path, $st]) {
     $assert($ok, "verifyEventEvidence accepts behavioral rule $rule ($err)");
 }
 
+// v7.1 Store helpers
+$assert(Store::batchContainsCanary([['ip' => '203.0.113.99']], ['203.0.113.99']), 'batchContainsCanary detects canary IP');
+$assert(Store::shouldEscalateCrossFleetHoneypot([['source' => 'honeypot', 'server' => 's1'], ['source' => 'honeypot', 'server' => 's2']]), 'shouldEscalateCrossFleetHoneypot requires >=2 servers');
+$assert(strlen(Store::hmacPseudonymizeIp('45.9.20.44', 'secret-key')) === 64, 'hmacPseudonymizeIp returns 64-hex HMAC');
+$sig = hash_hmac('sha256', 'payload-bytes', 'topsecret');
+$assert(Store::verifySignedPayload('payload-bytes', $sig, 'topsecret'), 'verifySignedPayload validates HMAC-SHA256');
+$assert(count(Store::parseBulkServerCsv("hostname,tags,group\nsrv1.example,env:prod;region:eu,strict\n")) === 1, 'parseBulkServerCsv parses CSV rows');
+$inv = $store->fleetVersionInventory('7.1.0');
+$assert(isset($inv['latest']) && $inv['latest'] === '7.1.0', 'fleetVersionInventory returns version matrix');
+
 // PortalViews smoke tests (catches undefined Store method calls!)
 $statusHtml = PortalViews::renderStatusPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall');
 $assert(str_contains($statusHtml, 'ACTIVE THREATS BY UTC HOUR'), 'PortalViews::renderStatusPage renders without fatal error');
+$assert(str_contains($statusHtml, 'Global Attack-Origin Choropleth Map'), 'PortalViews::renderStatusPage includes inline SVG world map');
 $widgetHtml = PortalViews::renderWidgetPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall');
 $assert(str_contains($widgetHtml, 'active attackers blocked'), 'PortalViews::renderWidgetPage renders without fatal error');
+$arHtml = PortalViews::renderLocalizedLandingPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall', 'ar');
+$assert(str_contains($arHtml, 'dir="rtl"'), 'PortalViews::renderLocalizedLandingPage renders Arabic RTL');
 $cves = PortalViews::topProbedCves($store);
 $assert(is_array($cves) && count($cves) >= 1, 'PortalViews::topProbedCves returns non-empty array');
 

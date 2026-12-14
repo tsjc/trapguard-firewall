@@ -301,12 +301,40 @@ sub _open_file {
 sub check_rotations {
     my ($self, $callback) = @_;
 
+    # Fast parent-directory mtime batching (#1045): skip per-file stat() when a parent
+    # directory's mtime hasn't changed since the last rotation sweep (only >50 watched files).
     my @keys = keys %{$self->{_watched}};
+    my $use_dir_batch = scalar(@keys) > 50 ? 1 : 0;
+    my %dir_changed;
+    if ($use_dir_batch) {
+        $self->{_dir_mtimes} ||= {};
+        my %seen_dirs;
+        for my $key (@keys) {
+            my $e = $self->{_watched}{$key} or next;
+            my $dir = $e->{path};
+            $dir =~ s{/[^/]+\z}{};
+            next if $seen_dirs{$dir}++;
+            my @dst = stat($dir);
+            if (!@dst) {
+                $dir_changed{$dir} = 1;
+            }
+            elsif (!defined $self->{_dir_mtimes}{$dir} || $self->{_dir_mtimes}{$dir} != $dst[9]) {
+                $self->{_dir_mtimes}{$dir} = $dst[9];
+                $dir_changed{$dir} = 1;
+            }
+        }
+    }
+
     for my $key (@keys) {
         my $entry = $self->{_watched}{$key};
         next unless $entry;
 
         my $path = $entry->{path};
+        if ($use_dir_batch) {
+            my $dir = $path;
+            $dir =~ s{/[^/]+\z}{};
+            next unless $dir_changed{$dir};
+        }
         my @st = stat($path);
 
         if (!@st) {

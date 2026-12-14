@@ -1221,6 +1221,63 @@ sub render_compliance_html {
          . "</body></html>";
 }
 
+# Unified line diff preview before applying updated Master/local rules (#377)
+sub render_rules_diff_html {
+    my ($old_text, $new_text) = @_;
+    my %old = map { $_ => 1 } grep { /\S/ } split /\r?\n/, ($old_text // '');
+    my %new = map { $_ => 1 } grep { /\S/ } split /\r?\n/, ($new_text // '');
+    my @added   = sort grep { !$old{$_} } keys %new;
+    my @removed = sort grep { !$new{$_} } keys %old;
+    my $h = '<div class="tg-diff" role="region" aria-label="Rule Diff Preview">';
+    $h .= '<div style="margin-bottom:6px"><strong>+' . scalar(@added) . ' added</strong> / <strong>-' . scalar(@removed) . ' removed</strong></div>';
+    $h .= '<pre style="font-size:12px;overflow:auto;max-height:240px">';
+    $h .= '<span style="color:#16a34a">+ ' . html_escape($_) . "</span>\n" for @added;
+    $h .= '<span style="color:#dc2626">- ' . html_escape($_) . "</span>\n" for @removed;
+    $h .= '</pre></div>';
+    return $h;
+}
+
+# Visual rule builder helper: turns structured UI fields into a safe rules.conf line (#376)
+sub build_visual_rule {
+    my (%f) = @_;
+    my $kind = lc($f{kind} || 'path');
+    my $val  = $f{pattern} // '';
+    $val =~ s/[\r\n]+//g;
+    return '' if $val eq '';
+    my $rule = $kind eq 'ua' ? "ua:$val" : ($kind eq 'query' ? "query:$val" : ($val =~ m{\A/} ? $val : "/$val"));
+    my @meta;
+    push @meta, "ttl=" . int($f{ttl}) if defined $f{ttl} && int($f{ttl}) > 0;
+    push @meta, "method=" . uc($f{method}) if defined $f{method} && $f{method} =~ /\A(?:GET|POST|PUT|DELETE|HEAD|OPTIONS)\z/i;
+    push @meta, "rate=" . lc($f{rate}) if defined $f{rate} && $f{rate} =~ /\A(?:single|burst|critical|low)\z/i;
+    $rule .= '  # ' . join(' ', @meta) if @meta;
+    return $rule;
+}
+
+# Interactive per-domain & decoy telemetry breakdown HTML widget (#589, #186)
+sub render_domain_breakdown_html {
+    my ($rows) = @_;
+    my %by_dom;
+    my %decoy_dom;
+    for my $r (@{$rows || []}) {
+        my $d = $r->{domain} || 'unknown';
+        $by_dom{$d}++;
+        $decoy_dom{$d}++ if (($r->{rule} // '') =~ /\Ahoneypot/i || ($r->{source} // '') eq 'honeypot');
+    }
+    my @top = (sort { $by_dom{$b} <=> $by_dom{$a} || $a cmp $b } keys %by_dom);
+    @top = @top[0..9] if @top > 10;
+    my $max = @top ? ($by_dom{$top[0]} || 1) : 1;
+    my $h = '<div class="tg-domain-chart" role="region" aria-label="Per-Domain Attack Breakdown">';
+    for my $d (@top) {
+        my $pct = int(($by_dom{$d} * 100) / $max);
+        my $dh  = $decoy_dom{$d} ? " ($decoy_dom{$d} decoy)" : '';
+        $h .= '<div style="margin:4px 0"><span style="display:inline-block;width:190px;font-family:monospace">' . html_escape($d) . '</span>'
+            . '<span style="display:inline-block;background:#ef4444;height:10px;width:' . $pct . 'px;border-radius:3px;margin:0 8px"></span>'
+            . '<strong>' . int($by_dom{$d}) . '</strong>' . html_escape($dh) . '</div>';
+    }
+    $h .= '</div>';
+    return $h;
+}
+
 # Visual Safety Shield Score (0-100%) confirming Cloudflare, crawlers, private IPs, and backup protections (#1249)
 sub safety_shield_score {
     my ($cfg, $cf_realip) = @_;

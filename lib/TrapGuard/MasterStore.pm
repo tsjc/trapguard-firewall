@@ -1525,8 +1525,8 @@ sub verify_event_evidence {
     if ($rule =~ /\Aprotocol-smuggling:/i) {
         return (1, '');
     }
-    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote):/i
-        || lc($rule) eq 'cloud-key-harvest' || lc($rule) eq 'wp-plugin-cve-chain' || lc($rule) eq 'host-header-poison' || lc($rule) eq 'http-smuggling-desync' || lc($rule) eq 'upload-webshell-probe' || lc($rule) eq 'direct-ip-raw-scan') {
+    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote|auth-retry-lockout|xmlrpc-pingback-ddos):/i
+        || lc($rule) eq 'cloud-key-harvest' || lc($rule) eq 'wp-plugin-cve-chain' || lc($rule) eq 'host-header-poison' || lc($rule) eq 'http-smuggling-desync' || lc($rule) eq 'upload-webshell-probe' || lc($rule) eq 'direct-ip-raw-scan' || lc($rule) eq 'sqli-timing-probe') {
         return (1, '');
     }
     if (lc($rule) eq 'session-fixation-query') {
@@ -3006,6 +3006,111 @@ sub is_canary_ip {
         return 1 if defined $cn && $cn eq $norm;
     }
     return 0;
+}
+
+# Anti-poisoning batch canary guard: reject entire batch if any synthetic canary IP is present (#1437)
+sub batch_contains_canary {
+    my ($events, $canary_list) = @_;
+    return 0 unless ref($events) eq 'ARRAY' && ref($canary_list) eq 'ARRAY' && @{$canary_list};
+    for my $ev (@{$events}) {
+        next unless ref($ev) eq 'HASH';
+        return 1 if is_canary_ip($ev->{ip}, $canary_list);
+    }
+    return 0;
+}
+
+# Cross-fleet honeypot-hit instant-trust escalation (>=2 distinct servers hit decoy = immediate critical, #748)
+sub should_escalate_cross_fleet_honeypot {
+    my ($events) = @_;
+    return 0 unless ref($events) eq 'ARRAY';
+    my %servers;
+    for my $ev (@{$events}) {
+        next unless ref($ev) eq 'HASH';
+        my $src  = lc($ev->{source} // '');
+        my $rule = lc($ev->{rule}   // '');
+        next unless $src eq 'honeypot' || $rule =~ /\Ahoneypot(?:-decoy)?:/;
+        my $node = $ev->{server} // $ev->{node} // '';
+        $servers{$node} = 1 if $node ne '';
+    }
+    return scalar(keys %servers) >= 2 ? 1 : 0;
+}
+
+# Zero-knowledge HMAC-SHA256 IP pseudonymizer for privacy-preserving telemetry (#898)
+sub hmac_pseudonymize_ip {
+    my ($ip, $secret) = @_;
+    my $norm = TrapGuard::IP::normalize_ip($ip);
+    return '' unless defined $norm && defined $secret && $secret ne '';
+    require Digest::SHA;
+    return Digest::SHA::hmac_sha256_hex($norm, $secret);
+}
+
+# Stale server auto-archiver: flags servers offline > stale_days without deleting audit history (#789)
+sub archive_stale_servers {
+    my ($nodes_hash, $now, $stale_days) = @_;
+    $now        ||= CORE::time();
+    $stale_days ||= 30;
+    my $cutoff = $now - ($stale_days * 86400);
+    my @archived;
+    return \@archived unless ref($nodes_hash) eq 'HASH';
+    for my $id (sort keys %{$nodes_hash}) {
+        my $n = $nodes_hash->{$id};
+        next unless ref($n) eq 'HASH';
+        my $seen = int($n->{last_seen} || 0);
+        if ($seen > 0 && $seen < $cutoff && ($n->{status} // '') ne 'archived') {
+            $n->{status}      = 'archived';
+            $n->{archived_at} = $now;
+            push @archived, $id;
+        }
+    }
+    return \@archived;
+}
+
+# Fleet version inventory & outdated-agent warning report (#753)
+sub fleet_version_inventory {
+    my ($nodes_hash, $latest_ver) = @_;
+    $latest_ver ||= $TrapGuard::Config::VERSION;
+    my (%by_ver, @outdated);
+    if (ref($nodes_hash) eq 'HASH') {
+        for my $id (sort keys %{$nodes_hash}) {
+            my $n = $nodes_hash->{$id};
+            next unless ref($n) eq 'HASH';
+            my $v = $n->{version} || 'unknown';
+            $by_ver{$v}++;
+            push @outdated, { server => $id, version => $v, latest => $latest_ver } if $v ne $latest_ver;
+        }
+    }
+    return { latest => $latest_ver, by_version => \%by_ver, outdated => \@outdated, outdated_count => scalar(@outdated) };
+}
+
+# Bulk server CSV importer parser (#767): hostname,tags,policy_group
+sub parse_bulk_server_csv {
+    my ($csv_text) = @_;
+    my @rows;
+    return \@rows unless defined $csv_text && $csv_text ne '';
+    for my $line (split /\r?\n/, $csv_text) {
+        $line =~ s/\A\s+|\s+\z//g;
+        next if $line eq '' || $line =~ /\A#/ || $line =~ /\Ahostname\s*,/i;
+        my ($host, $tags_str, $group) = split /\s*,\s*/, $line, 3;
+        next unless defined $host && $host =~ /\A[A-Za-z0-9._\-]{1,128}\z/;
+        my @tags = grep { /\A[A-Za-z0-9:._\-]{1,48}\z/ } split /\s*[;|]\s*/, ($tags_str // '');
+        push @rows, { hostname => $host, tags => \@tags, policy_group => ($group // 'default') };
+    }
+    return \@rows;
+}
+
+# Signed fleet emergency allowlist / rule payload verification (HMAC-SHA256, #550, #880)
+sub verify_signed_payload {
+    my ($payload_bytes, $sig_hex, $secret) = @_;
+    return 0 unless defined $payload_bytes && defined $sig_hex && defined $secret && $secret ne '';
+    require Digest::SHA;
+    my $expected = lc(Digest::SHA::hmac_sha256_hex($payload_bytes, $secret));
+    my $given    = lc($sig_hex);
+    return 0 unless length($expected) == length($given);
+    my $diff = 0;
+    for my $i (0 .. length($expected) - 1) {
+        $diff |= ord(substr($expected, $i, 1)) ^ ord(substr($given, $i, 1));
+    }
+    return $diff == 0 ? 1 : 0;
 }
 
 1;

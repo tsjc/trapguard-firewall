@@ -1,5 +1,15 @@
 # Changelog
 
+## v7.1.0 — 2026-12-14 ("Performance Engine, Perl/PHP Parity, Rule Audit Trail, World SVG Map & Security Hardening")
+
+### Performance, Parsers & Behavioral Security
+- **Directory-Mtime Rotation Fast Path & Mount Safety (`LogWatcher.pm`, `LogDiscovery.pm`):** Added parent-directory mtime `stat()` batching for nodes watching >50 logs and `is_network_or_virtual_fs` guard to avoid hanging on NFS/CIFS/FUSE/autofs mounts.
+- **New Behavioral Detectors & Kill-Chain Scoring (`LogParser.pm`, `Daemon.pm`):** Extracts request duration (`duration_sec`) from combined logs; added `sqli-timing-probe`, `auth-retry-lockout`, `xmlrpc-pingback-ddos`, `detect_headless_header_anomaly`, `markov_risk_score`, `is_out_of_hours_spike`, and constant-time `verify_master_hmac_signature`.
+- **Rule Lifecycle & Firewall Exports (`RuleEngine.pm`, `Config.pm`, `IP.pm`, `Firewall.pm`, `bin/trapguard-ctl`):** Added `rate=single|burst|critical|low` rule tags, safe-mode `stage_rule` / `active_staged_rules`, git-backed `commit_config_audit`, ModSecurity whitelist & Plesk/WHMCS billing-panel IP discovery, MikroTik `.rsc` (`export-mikrotik`), HAProxy `.map` (`export-haproxy`), atomic `iptables-restore --noflush` batch export, CSF temp-to-perm commands, and legacy `iptables` chain detection.
+- **Honeypot & UI (`Honeypot.pm`, `UI.pm`):** Added `verify_decoy_http_200`, randomized-latency PHP decoy generator, optional headless JS fingerprint snippet, rule diff preview (`render_rules_diff_html`), visual rule builder (`build_visual_rule`), and per-domain/decoy breakdown chart (`render_domain_breakdown_html`).
+- **Master, Portal & Ecosystem (`MasterStore.pm`, `Store.php`, `PortalViews.php`, `website/index.php`):** Added batch canary poisoning rejection, cross-fleet honeypot escalation, zero-knowledge HMAC IP pseudonymization, stale server auto-archiver, `/api/fleet-versions`, bulk server CSV parser, signed payload verification, offline inline SVG Global Attack-Origin Choropleth Map on `/status`, localized `/es`, `/de`, `/fr`, `/ar` (RTL) landing pages, differential Perl/PHP parity checker (`scripts/verify-parity.pl`), HA WAL replication, GPG release signing, license/dependency auditor, low-interaction TCP tarpit companion daemon, Cloudflare Magic Transit, DirectAdmin MSS sync, WHM iContact bridge, and `docs/INCIDENT_RUNBOOK.md`.
+- **47 Automated TAP Test Suites (1,900+ assertions passing); 1,170+ / 1,500 roadmap items completed.**
+
 ## v7.0.0 — 2026-12-14 ("Adaptive Engine, Protocol/Cloud Detectors, Portal Widgets & Hardening Suite")
 
 ### Engine, Performance & Security Hardening

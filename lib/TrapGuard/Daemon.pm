@@ -1827,6 +1827,41 @@ sub process_line {
             }
         }
 
+        # 2x. v7.1 Behavioral Detectors: SQLi timing-probe (#1176), auth retry lockout (#1180), XML-RPC pingback burst (#1182)
+        if (!$match && ($entry->{target} // '') =~ /(?:SLEEP\s*\(|BENCHMARK\s*\(|WAITFOR\s+DELAY|pg_sleep\s*\()/i
+            && (!defined($entry->{duration_sec}) || $entry->{duration_sec} >= 4.0))
+        {
+            $is_burst = 1;
+            $match = { rule => 'sqli-timing-probe', type => 'sqli_timing', path => $norm_path_pre, verdict_detail => 'Time-based SQLi probe payload detected' };
+        }
+        if (!$match && (($entry->{status} || 0) == 401 || ($entry->{status} || 0) == 403)
+            && $norm_path_pre =~ m{/(?:login|auth|token|admin|wp-login|oauth|api/v\d+/auth)}i)
+        {
+            my $arr = $self->{_auth_retry}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 15) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_auth_retry}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "auth-retry-lockout:${cnt}/60s", type => 'auth_retry_lockout', path => $norm_path_pre };
+            }
+        }
+        if (!$match && ($entry->{method} // '') eq 'POST'
+            && ($norm_path_pre =~ m{/wp-trackback\.php\z}i
+                || (($norm_path_pre =~ m{/xmlrpc\.php\z}i) && ($entry->{target} // '') =~ /pingback/i)))
+        {
+            my $arr = $self->{_xmlrpc_post}{$entry->{ip}} ||= [];
+            @{$arr} = grep { ($now - $_) <= 60 } @{$arr};
+            push @{$arr}, $now;
+            if (scalar(@{$arr}) >= 6) {
+                my $cnt = scalar(@{$arr});
+                delete $self->{_xmlrpc_post}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "xmlrpc-pingback-ddos:${cnt}/60s", type => 'xmlrpc_pingback', path => $norm_path_pre };
+            }
+        }
+
         return undef unless $match;
     }
 
@@ -2200,6 +2235,8 @@ sub _gc_behavioral_maps {
         ['_rag_scrape',     120,  4000],
         ['_cloud_bucket',   120,  3000],
         ['_ai_swarm',        60,  3000],
+        ['_auth_retry',      90,  4000],
+        ['_xmlrpc_post',     90,  4000],
         ['_subnet_esc',     900,  2000],
     ) {
         my ($map_name, $ttl, $cap) = @{$spec};
@@ -3141,6 +3178,65 @@ sub run {
     $self->remove_pid();
     $self->release_lock();
     return 0;
+}
+
+# Headless browser / missing Accept-Language + Accept-Encoding composite bot scorer (#705, #708)
+sub detect_headless_header_anomaly {
+    my ($headers) = @_;
+    return { score => 0, reasons => [] } unless ref($headers) eq 'HASH';
+    my ($score, @reasons) = (0);
+    my $ua   = $headers->{'user-agent'}      // $headers->{user_agent}      // '';
+    my $lang = $headers->{'accept-language'} // $headers->{accept_language} // '';
+    my $enc  = $headers->{'accept-encoding'} // $headers->{accept_encoding} // '';
+    if ($ua =~ /Mozilla\/5\.0/i && $lang eq '') { $score += 35; push @reasons, 'missing_accept_language'; }
+    if ($ua =~ /Mozilla\/5\.0/i && $enc  eq '') { $score += 30; push @reasons, 'missing_accept_encoding'; }
+    if ($headers->{rapid_crawl})                { $score += 35; push @reasons, 'rapid_crawl'; }
+    return { score => ($score > 100 ? 100 : $score), suspicious => ($score >= 65 ? 1 : 0), reasons => \@reasons };
+}
+
+# Predictive kill-chain Markov transition risk scorer (#731)
+sub markov_risk_score {
+    my ($stages) = @_;
+    return 0 unless ref($stages) eq 'ARRAY' && @{$stages};
+    my %weights = (
+        'recon->probe'      => 25,
+        'probe->exploit'    => 45,
+        'exploit->webshell' => 60,
+        'recon->exploit'    => 40,
+        'probe->webshell'   => 55,
+    );
+    my $score = 10;
+    for my $i (1 .. $#{$stages}) {
+        my $k = lc(($stages->[$i - 1] // '') . '->' . ($stages->[$i] // ''));
+        $score += ($weights{$k} || 5);
+    }
+    return $score > 100 ? 100 : $score;
+}
+
+# Time-of-day attack anomaly detector flagging unusual midnight/off-peak spikes (#735)
+sub is_out_of_hours_spike {
+    my ($hour_utc, $current_rate, $baseline_rate) = @_;
+    $hour_utc      = int($hour_utc || 0);
+    $current_rate  = $current_rate  || 0;
+    $baseline_rate = $baseline_rate || 1;
+    my $off_peak = ($hour_utc >= 0 && $hour_utc <= 5) ? 1 : 0;
+    my $ratio = $current_rate / ($baseline_rate > 0 ? $baseline_rate : 1);
+    return ($off_peak && $current_rate >= 20 && $ratio >= 3.0) ? 1 : 0;
+}
+
+# Verify HMAC-SHA256 signed Master payload (rules or emergency allowlist, #880)
+sub verify_master_hmac_signature {
+    my ($payload, $sig_hex, $secret) = @_;
+    return 0 unless defined $payload && defined $sig_hex && defined $secret && $secret ne '';
+    require Digest::SHA;
+    my $exp = lc(Digest::SHA::hmac_sha256_hex($payload, $secret));
+    my $got = lc($sig_hex);
+    return 0 unless length($exp) == length($got);
+    my $diff = 0;
+    for my $i (0 .. length($exp) - 1) {
+        $diff |= ord(substr($exp, $i, 1)) ^ ord(substr($got, $i, 1));
+    }
+    return $diff == 0 ? 1 : 0;
 }
 
 1;

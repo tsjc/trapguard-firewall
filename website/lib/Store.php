@@ -1785,8 +1785,8 @@ final class Store
         if (preg_match('/^protocol-smuggling:/i', $rule)) {
             return [true, ''];
         }
-        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote):/i', $rule)
-            || in_array(strtolower($rule), ['cloud-key-harvest', 'wp-plugin-cve-chain', 'host-header-poison', 'http-smuggling-desync', 'upload-webshell-probe', 'direct-ip-raw-scan'], true)) {
+        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote|auth-retry-lockout|xmlrpc-pingback-ddos):/i', $rule)
+            || in_array(strtolower($rule), ['cloud-key-harvest', 'wp-plugin-cve-chain', 'host-header-poison', 'http-smuggling-desync', 'upload-webshell-probe', 'direct-ip-raw-scan', 'sqli-timing-probe'], true)) {
             return [true, ''];
         }
         if (strcasecmp($rule, 'session-fixation-query') === 0) {
@@ -4121,5 +4121,90 @@ final class Store
     {
         if ($val === '' || in_array($val, $arr, true)) return;
         if (count($arr) < $cap) $arr[] = $val;
+    }
+
+    /** Anti-poisoning batch canary guard (#1437) */
+    public static function batchContainsCanary(array $events, array $canaryIps): bool
+    {
+        if (!$canaryIps) return false;
+        $normSet = [];
+        foreach ($canaryIps as $c) {
+            $n = self::normalizeIp((string)$c);
+            if ($n !== null) $normSet[$n] = true;
+        }
+        foreach ($events as $ev) {
+            if (!is_array($ev)) continue;
+            $n = self::normalizeIp((string)($ev['ip'] ?? ''));
+            if ($n !== null && isset($normSet[$n])) return true;
+        }
+        return false;
+    }
+
+    /** Cross-fleet honeypot-hit instant-trust escalation (#748) */
+    public static function shouldEscalateCrossFleetHoneypot(array $events): bool
+    {
+        $servers = [];
+        foreach ($events as $ev) {
+            if (!is_array($ev)) continue;
+            $src  = strtolower((string)($ev['source'] ?? ''));
+            $rule = strtolower((string)($ev['rule'] ?? ''));
+            if ($src !== 'honeypot' && !preg_match('/^honeypot(?:-decoy)?:/', $rule)) continue;
+            $node = (string)($ev['server'] ?? $ev['node'] ?? '');
+            if ($node !== '') $servers[$node] = true;
+        }
+        return count($servers) >= 2;
+    }
+
+    /** Zero-knowledge HMAC-SHA256 IP pseudonymizer (#898) */
+    public static function hmacPseudonymizeIp(string $ip, string $secret): string
+    {
+        $n = self::normalizeIp($ip);
+        if ($n === null || $secret === '') return '';
+        return hash_hmac('sha256', $n, $secret);
+    }
+
+    /** Constant-time signed payload verifier (#550, #880) */
+    public static function verifySignedPayload(string $payloadBytes, string $sigHex, string $secret): bool
+    {
+        if ($secret === '' || $sigHex === '') return false;
+        $expected = strtolower(hash_hmac('sha256', $payloadBytes, $secret));
+        return hash_equals($expected, strtolower($sigHex));
+    }
+
+    /** Fleet version inventory & outdated-agent warning report (#753) */
+    public function fleetVersionInventory(string $latestVer = '7.1.0'): array
+    {
+        $nodes = $this->readJsonHash($this->nodesFile);
+        $byVer = [];
+        $outdated = [];
+        foreach ($nodes as $id => $n) {
+            if (!is_array($n)) continue;
+            $v = (string)($n['version'] ?? 'unknown');
+            $byVer[$v] = ($byVer[$v] ?? 0) + 1;
+            if ($v !== $latestVer) {
+                $outdated[] = ['server' => $id, 'version' => $v, 'latest' => $latestVer];
+            }
+        }
+        return ['latest' => $latestVer, 'by_version' => $byVer, 'outdated' => $outdated, 'outdated_count' => count($outdated)];
+    }
+
+    /** Bulk server CSV parser (#767): hostname,tags,policy_group */
+    public static function parseBulkServerCsv(string $csvText): array
+    {
+        $rows = [];
+        foreach (preg_split('/\r?\n/', $csvText) as $line) {
+            $line = trim($line);
+            if ($line === '' || $line[0] === '#' || preg_match('/^hostname\s*,/i', $line)) continue;
+            $parts = array_map('trim', explode(',', $line, 3));
+            $host  = $parts[0] ?? '';
+            if (!preg_match('/^[A-Za-z0-9._\-]{1,128}$/', $host)) continue;
+            $tags = [];
+            foreach (preg_split('/[;|]/', (string)($parts[1] ?? '')) as $t) {
+                $t = trim($t);
+                if (preg_match('/^[A-Za-z0-9:._\-]{1,48}$/', $t)) $tags[] = $t;
+            }
+            $rows[] = ['hostname' => $host, 'tags' => $tags, 'policy_group' => ($parts[2] ?? '') !== '' ? $parts[2] : 'default'];
+        }
+        return $rows;
     }
 }

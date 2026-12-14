@@ -164,4 +164,26 @@ sub discover_log_sources {
     };
 }
 
+# Graceful handling of NFS/FUSE/autofs network mounts during log discovery (#1087)
+sub is_network_or_virtual_fs {
+    my ($path, $mounts_file) = @_;
+    return 0 unless defined $path && $path ne '';
+    $mounts_file //= '/proc/mounts';
+    return 0 unless -r $mounts_file;
+    my ($best_mp, $best_fs) = ('', '');
+    if (open my $fh, '<', $mounts_file) {
+        while (my $ln = <$fh>) {
+            my (undef, $mp, $fstype) = split /\s+/, $ln, 4;
+            next unless defined $mp && defined $fstype;
+            if ($path eq $mp || index($path, ($mp eq '/' ? '/' : "$mp/")) == 0) {
+                if (length($mp) > length($best_mp)) {
+                    ($best_mp, $best_fs) = ($mp, lc($fstype));
+                }
+            }
+        }
+        close $fh;
+    }
+    return ($best_fs =~ /\A(?:nfs|nfs4|cifs|smb3|smbfs|fuse(?:\..*)?|autofs|sshfs|glusterfs|ceph)\z/) ? 1 : 0;
+}
+
 1;

@@ -1030,4 +1030,52 @@ sub has_sufficient_disk_space {
     return 1;
 }
 
+# Automated verification that deployed decoy URL returns HTTP 200 (#188)
+sub verify_decoy_http_200 {
+    my ($url, %opts) = @_;
+    return { ok => 0, status => 0, error => 'URL required' } unless defined $url && $url =~ m{\Ahttps?://}i;
+    my $fetcher = $opts{fetcher};
+    if (!defined $fetcher) {
+        require HTTP::Tiny;
+        my $http = HTTP::Tiny->new(timeout => int($opts{timeout} || 8), verify_SSL => 0);
+        $fetcher = sub {
+            my ($u) = @_;
+            my $res = $http->get($u);
+            return ($res->{status} || 0, $res->{content} // '');
+        };
+    }
+    my ($st, $body) = $fetcher->($url);
+    my $has_marker = (defined $opts{marker} && $opts{marker} ne '')
+        ? (index($body // '', $opts{marker}) >= 0 ? 1 : 0)
+        : 1;
+    return {
+        ok         => ($st == 200 && $has_marker) ? 1 : 0,
+        status     => int($st || 0),
+        has_marker => $has_marker,
+    };
+}
+
+# Realistic randomized fake server latency PHP decoy responder (#173)
+sub render_latency_php_decoy {
+    my ($marker, %opts) = @_;
+    $marker //= 'tgdecoy_php';
+    my $min_ms = int($opts{min_ms} || 180);
+    my $max_ms = int($opts{max_ms} || 750);
+    $max_ms = $min_ms + 100 if $max_ms < $min_ms;
+    my $m = $marker; $m =~ s/[^A-Za-z0-9_\-]//g;
+    return "<?php\n"
+        . "// TrapGuard Decoy Responder ($m) — randomized latency to waste automated brute-force budget\n"
+        . "usleep(random_int($min_ms * 1000, $max_ms * 1000));\n"
+        . "header('X-Robots-Tag: noindex, nofollow');\n"
+        . "http_response_code(200);\n"
+        . "echo '<!doctype html><html><head><meta name=\"robots\" content=\"noindex,nofollow\"><title>Sign In</title></head><body>"
+        . "<form method=\"post\" action=\"?tg=$m\"><input name=\"username\" autocomplete=\"off\"><input type=\"password\" name=\"password\"><button>Sign In</button></form>"
+        . "</body></html>';\n";
+}
+
+# Optional lightweight JS headless-automation fingerprint snippet for decoy forms (#192)
+sub render_js_fingerprint_snippet {
+    return q{<script>(function(){try{var f={wd:!!navigator.webdriver,pl:(navigator.plugins||[]).length,ln:(navigator.languages||[]).length,hl:/HeadlessChrome|PhantomJS|Playwright/i.test(navigator.userAgent||'')};var i=document.createElement('input');i.type='hidden';i.name='_tg_fp';i.value=JSON.stringify(f);var fm=document.querySelector('form');if(fm)fm.appendChild(i);}catch(e){}})();</script>};
+}
+
 1;

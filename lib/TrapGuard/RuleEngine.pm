@@ -366,11 +366,11 @@ sub _compile_single_rule {
     $line =~ s/\A\s+//;
     $line =~ s/\s+\z//;
 
-    # Optional inline metadata comment: "<rule>  # cve=CVE-2025-30208 severity=critical mitre=T1190"
+    # Optional inline metadata comment: "<rule>  # cve=CVE-2025-30208 severity=critical mitre=T1190 rate=single"
     my %meta;
-    if ($line =~ s/\s+#\s+((?:(?:cve|severity|mitre|ttl)=[^\s]+\s*)+)\z//i) {
+    if ($line =~ s/\s+#\s+((?:(?:cve|severity|mitre|ttl|rate)=[^\s]+\s*)+)\z//i) {
         my $mstr = $1;
-        while ($mstr =~ /\b(cve|severity|mitre|ttl)=([^\s]+)/gi) {
+        while ($mstr =~ /\b(cve|severity|mitre|ttl|rate)=([^\s]+)/gi) {
             $meta{lc($1)} = $2;
         }
         $line =~ s/\s+\z//;
@@ -405,6 +405,7 @@ sub _compile_single_rule {
         $rule->{ttl}      = $ttl_override if defined $ttl_override && $ttl_override >= 60;
         $rule->{method}   = $method_scope if defined $method_scope;
         $rule->{status}   = $status_scope if defined $status_scope;
+        $rule->{rate}     = lc($meta{rate}) if defined $meta{rate} && lc($meta{rate}) =~ /\A(?:single|burst|critical|low)\z/;
         $rule->{cve}      = $meta{cve}      if defined $meta{cve};
         $rule->{severity} = lc($meta{severity}) if defined $meta{severity};
         $rule->{mitre}    = uc($meta{mitre})    if defined $meta{mitre};
@@ -1013,6 +1014,7 @@ sub _hit_result {
         cve             => $r->{cve},
         severity        => $r->{severity},
         mitre           => $r->{mitre},
+        rate            => $r->{rate},
         normalized_path => $norm_path,
         basename        => $basename,
         query           => $query_str,
@@ -1215,6 +1217,7 @@ sub match {
         (defined $res->{cve}      ? (cve      => $res->{cve})      : ()),
         (defined $res->{severity} ? (severity => $res->{severity}) : ()),
         (defined $res->{mitre}    ? (mitre    => $res->{mitre})    : ()),
+        (defined $res->{rate}     ? (rate     => $res->{rate})     : ()),
         path     => $res->{normalized_path},
         basename => $res->{basename},
     };
@@ -1233,6 +1236,7 @@ sub match_fast {
         (defined $res->{cve}      ? (cve      => $res->{cve})      : ()),
         (defined $res->{severity} ? (severity => $res->{severity}) : ()),
         (defined $res->{mitre}    ? (mitre    => $res->{mitre})    : ()),
+        (defined $res->{rate}     ? (rate     => $res->{rate})     : ()),
         path     => $res->{normalized_path},
         basename => $res->{basename},
     };
@@ -1590,6 +1594,29 @@ sub coverage_matrix {
         }
     }
     return { owasp => \%owasp, mitre => \%mitre, total_rules => scalar(@all) };
+}
+
+# Safe-mode rule staging: hold newly added custom rules in shadow/log-only mode for N hours (#1232)
+sub stage_rule {
+    my ($self, $raw_rule, $hours, $now) = @_;
+    return 0 unless defined $raw_rule && $raw_rule ne '';
+    $hours = ($hours && $hours > 0) ? $hours : 24;
+    $now ||= CORE::time();
+    $self->{_rule_shadow_until} ||= {};
+    $self->{_rule_shadow_until}{lc($raw_rule)} = $now + int($hours * 3600);
+    return $self->{_rule_shadow_until}{lc($raw_rule)};
+}
+
+sub active_staged_rules {
+    my ($self, $now) = @_;
+    $now ||= CORE::time();
+    my $m = $self->{_rule_shadow_until} || {};
+    my @out;
+    for my $k (sort keys %{$m}) {
+        push @out, { rule => $k, until => $m->{$k}, remaining_sec => ($m->{$k} - $now) }
+            if ($m->{$k} || 0) > $now;
+    }
+    return \@out;
 }
 
 1;

@@ -1304,9 +1304,67 @@ HTML;
             $alpha = round(0.12 + 0.88 * ($cnt / $maxH), 2);
             $h .= '<div title="' . sprintf('%02d:00 UTC — %d active IPs', $hr, $cnt) . '" style="background:rgba(220,38,38,' . $alpha . ');color:#fff;text-align:center;font-size:10px;padding:6px 2px;border-radius:4px;font-family:monospace">' . sprintf('%02d', $hr) . '</div>';
         }
-        $h .= '</div></div></div>';
+        $h .= '</div></div>';
+        $h .= '<div class="tp-card tp-mb"><h2>Global Attack-Origin Choropleth Map</h2>'
+            . '<p class="tp-muted">Regional distribution of active attacker IPs observed across the TrapGuard fleet (offline inline SVG, zero external map tiles).</p>'
+            . self::renderWorldAttackMapSvg($store)
+            . '</div></div>';
 
         return self::shell("Threat Stats, Worst Countries & System Status — $siteName", 'status', $h, $siteName);
+    }
+
+    public static function renderWorldAttackMapSvg(Store $store): string
+    {
+        $regions = ['NA' => 0, 'SA' => 0, 'EU' => 0, 'AF' => 0, 'AS' => 0, 'OC' => 0];
+        $ccMap = [
+            'US'=>'NA','CA'=>'NA','MX'=>'NA','BR'=>'SA','AR'=>'SA','CL'=>'SA','CO'=>'SA',
+            'GB'=>'EU','DE'=>'EU','FR'=>'EU','NL'=>'EU','RU'=>'EU','PL'=>'EU','RO'=>'EU','IT'=>'EU','ES'=>'EU','SE'=>'EU','UA'=>'EU','BG'=>'EU',
+            'ZA'=>'AF','EG'=>'AF','NG'=>'AF','KE'=>'AF','MA'=>'AF',
+            'CN'=>'AS','IN'=>'AS','SG'=>'AS','JP'=>'AS','KR'=>'AS','VN'=>'AS','ID'=>'AS','HK'=>'AS','TW'=>'AS','TR'=>'AS','AE'=>'AS','IR'=>'AS',
+            'AU'=>'OC','NZ'=>'OC',
+        ];
+        foreach ($store->queryBlacklist(['status' => 'blocked', 'limit' => 5000]) as $rec) {
+            $cc = strtoupper((string)($rec['country_code'] ?? $rec['country'] ?? ''));
+            $reg = $ccMap[$cc] ?? 'EU';
+            $regions[$reg]++;
+        }
+        $max = max(1, ...array_values($regions));
+        $fill = function (int $n) use ($max): string {
+            $a = round(0.18 + 0.82 * ($n / $max), 2);
+            return "rgba(220,38,38,$a)";
+        };
+        return '<svg viewBox="0 0 640 240" role="img" aria-label="Global Attack-Origin Choropleth Map" style="width:100%;max-width:720px;height:auto;background:#0f172a;border-radius:10px;padding:8px">'
+            . '<rect x="30" y="30" width="145" height="80" rx="12" fill="' . $fill($regions['NA']) . '"/><text x="102" y="75" text-anchor="middle" fill="#fff" font-size="12" font-family="sans-serif">N. America (' . $regions['NA'] . ')</text>'
+            . '<rect x="115" y="125" width="90" height="85" rx="12" fill="' . $fill($regions['SA']) . '"/><text x="160" y="172" text-anchor="middle" fill="#fff" font-size="11" font-family="sans-serif">S. America (' . $regions['SA'] . ')</text>'
+            . '<rect x="245" y="25" width="135" height="75" rx="12" fill="' . $fill($regions['EU']) . '"/><text x="312" y="67" text-anchor="middle" fill="#fff" font-size="12" font-family="sans-serif">Europe (' . $regions['EU'] . ')</text>'
+            . '<rect x="255" y="112" width="110" height="95" rx="12" fill="' . $fill($regions['AF']) . '"/><text x="310" y="164" text-anchor="middle" fill="#fff" font-size="11" font-family="sans-serif">Africa (' . $regions['AF'] . ')</text>'
+            . '<rect x="400" y="28" width="195" height="95" rx="12" fill="' . $fill($regions['AS']) . '"/><text x="497" y="80" text-anchor="middle" fill="#fff" font-size="12" font-family="sans-serif">Asia (' . $regions['AS'] . ')</text>'
+            . '<rect x="475" y="142" width="115" height="65" rx="12" fill="' . $fill($regions['OC']) . '"/><text x="532" y="179" text-anchor="middle" fill="#fff" font-size="11" font-family="sans-serif">Oceania (' . $regions['OC'] . ')</text>'
+            . '</svg>';
+    }
+
+    public static function renderLocalizedLandingPage(Store $store, string $pubUrl, string $siteName, string $lang): string
+    {
+        $copy = [
+            'es' => ['dir' => 'ltr', 'title' => 'Cortafuegos en Tiempo Real para Linux y cPanel', 'cta' => 'Instalar ahora', 'sub' => 'Bloquea escáneres de vulnerabilidades, bots maliciosos e intentos de intrusión automáticamente.'],
+            'de' => ['dir' => 'ltr', 'title' => 'Echtzeit-Firewall für Linux & cPanel', 'cta' => 'Jetzt installieren', 'sub' => 'Blockiert Schwachstellen-Scanner, bösartige Bots und Exploit-Versuche automatisch auf Netzwerkebene.'],
+            'fr' => ['dir' => 'ltr', 'title' => 'Pare-feu Temps Réel pour Linux et cPanel', 'cta' => 'Installer maintenant', 'sub' => 'Bloque automatiquement les scanners de vulnérabilités, robots malveillants et tentatives d\'exploitation.'],
+            'ar' => ['dir' => 'rtl', 'title' => 'جدار حماية فوري لخوادم Linux و cPanel', 'cta' => 'ثبّت الآن', 'sub' => 'يحظر تلقائياً ماسحات الثغرات والروبوتات الخبيثة ومحاولات الاختراق على مستوى جدار الحماية.'],
+        ];
+        $c = $copy[$lang] ?? $copy['es'];
+        $stats = $store->computeStats();
+        $active = number_format((int)($stats['active_blacklisted'] ?? 0));
+        $h = '<div class="tp-container tp-main" dir="' . $c['dir'] . '">'
+           . '<div class="tp-card tp-mb"><h1>' . self::esc($siteName) . ' — ' . self::esc($c['title']) . '</h1>'
+           . '<p class="tp-muted">' . self::esc($c['sub']) . '</p>'
+           . '<p><strong>' . $active . '</strong> active IPs | <a class="tp-btn tp-btn-primary" href="/install">' . self::esc($c['cta']) . '</a></p>'
+           . '<div class="tp-code">curl -fsSL ' . self::esc(rtrim($pubUrl, '/')) . '/install.sh | sudo bash</div>'
+           . '<p class="tp-muted" style="margin-top:12px">Languages: <a href="/">English</a> · <a href="/es">Español</a> · <a href="/de">Deutsch</a> · <a href="/fr">Français</a> · <a href="/ar">العربية</a></p>'
+           . '</div></div>';
+        return self::shell($c['title'] . " — $siteName", 'home', $h, $siteName, $c['sub'], [
+            'pub_url' => $pubUrl,
+            'canonical' => rtrim($pubUrl, '/') . '/' . $lang,
+        ]);
     }
 
     public static function topProbedCves(Store $store): array

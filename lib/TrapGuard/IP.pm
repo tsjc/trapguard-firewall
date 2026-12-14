@@ -1617,4 +1617,60 @@ sub import_third_party_whitelists {
     return \@entries;
 }
 
+# Automatic ModSecurity whitelist rule awareness preventing double-action friction (#1224)
+sub parse_modsec_whitelist_ips {
+    my (%opts) = @_;
+    my @files = ref($opts{files}) eq 'ARRAY'
+        ? @{$opts{files}}
+        : (
+            '/etc/apache2/conf.d/modsec/modsec2.whitelist.conf',
+            '/etc/modsecurity/whitelist.conf',
+            '/usr/local/apache/conf/modsec2.whitelist.conf',
+        );
+    my (@ips, %seen);
+    for my $f (@files) {
+        next unless defined $f && -f $f;
+        if (open my $fh, '<', $f) {
+            while (my $ln = <$fh>) {
+                next if $ln =~ /\A\s*#/;
+                next unless $ln =~ /REMOTE_ADDR|ipMatch/i;
+                while ($ln =~ /\b((?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?)\b/g) {
+                    my $c = $1;
+                    next unless parse_cidr($c);
+                    push @ips, $c unless $seen{$c}++;
+                }
+            }
+            close $fh;
+        }
+    }
+    return \@ips;
+}
+
+# Automatic protection of Plesk & WHMCS billing/API integration IPs (#1231)
+sub discover_billing_panel_ips {
+    my (%opts) = @_;
+    my @files = ref($opts{files}) eq 'ARRAY'
+        ? @{$opts{files}}
+        : (
+            '/etc/psa/admin/conf/panel.ini',
+            '/etc/trapguard/billing_ips.conf',
+        );
+    my (@ips, %seen);
+    for my $f (@files) {
+        next unless defined $f && -f $f;
+        if (open my $fh, '<', $f) {
+            while (my $ln = <$fh>) {
+                $ln =~ s/#.*\z//;
+                while ($ln =~ /\b((?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?)\b/g) {
+                    my $c = $1;
+                    next unless parse_cidr($c);
+                    push @ips, $c unless $seen{$c}++;
+                }
+            }
+            close $fh;
+        }
+    }
+    return \@ips;
+}
+
 1;

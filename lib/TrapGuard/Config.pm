@@ -9,7 +9,7 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '7.0.0';
+our $VERSION = '7.1.0';
 
 # Strict JSON decode guard enforcing max payload size, control-char hygiene & max nesting depth (#873, #888)
 sub decode_json_safe {
@@ -645,6 +645,31 @@ sub drop_privileges {
     $> = $uid;
     $< = $uid;
     return ($> == $uid && $< == $uid) ? (1, "Dropped privileges to $name ($uid:$gid)") : (0, "Failed dropping privileges to $user");
+}
+
+# Git-backed local /etc/trapguard audit trail recording UI/CLI edits with operator & timestamp (#1143)
+sub commit_config_audit {
+    my ($config_dir, $message, $actor) = @_;
+    return (0, 'config_dir missing') unless defined $config_dir && -d $config_dir;
+    return (0, 'git repo not initialized') unless -d File::Spec->catdir($config_dir, '.git');
+    $actor ||= $ENV{SUDO_USER} || $ENV{USER} || 'root';
+    $actor =~ s/[^A-Za-z0-9._\-]//g;
+    $actor ||= 'root';
+    $message ||= 'TrapGuard config update';
+    $message =~ s/[\r\n]+/ /g;
+    my $git_ok = 0;
+    for my $d (qw(/usr/bin /usr/local/bin /bin)) {
+        if (-x "$d/git") { $git_ok = "$d/git"; last; }
+    }
+    return (0, 'git binary not found') unless $git_ok;
+    system($git_ok, '-C', $config_dir, 'add', '-A') == 0 or return (0, 'git add failed');
+    my $rc = system(
+        $git_ok, '-C', $config_dir,
+        '-c', "user.name=$actor",
+        '-c', "user.email=$actor\@localhost",
+        'commit', '-q', '-m', "$message [by $actor]"
+    );
+    return ($rc == 0 ? (1, 'committed') : (1, 'no changes'));
 }
 
 sub normalize_domain_pattern {

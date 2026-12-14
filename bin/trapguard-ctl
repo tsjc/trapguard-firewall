@@ -2347,6 +2347,48 @@ if ($cmd eq 'coverage') {
     exit 0;
 }
 
+if ($cmd eq 'export-mikrotik') {
+    my $out_file = shift @ARGV;
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $fw  = TrapGuard::Firewall->new(config => $cfg, history_file => $paths->{history_file}, data_dir => $paths->{data_dir});
+    my ($txt, $cnt) = $fw->export_mikrotik_rsc($out_file);
+    print defined $out_file ? "Exported $cnt IPs to MikroTik RSC: $out_file\n" : $txt;
+    exit 0;
+}
+
+if ($cmd eq 'export-haproxy') {
+    my $out_file = shift @ARGV;
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $fw  = TrapGuard::Firewall->new(config => $cfg, history_file => $paths->{history_file}, data_dir => $paths->{data_dir});
+    my ($txt, $cnt) = $fw->export_haproxy_map($out_file);
+    print defined $out_file ? "Exported $cnt IPs to HAProxy map: $out_file\n" : $txt;
+    exit 0;
+}
+
+if ($cmd eq 'stage-rule') {
+    my ($hours) = (24);
+    GetOptionsFromArray(\@ARGV, 'hours=i' => \$hours);
+    my $rule = shift @ARGV or die "Usage: trapguard-ctl stage-rule <pattern> [--hours 24]\n";
+    my $sf = File::Spec->catfile($paths->{data_dir}, 'staged_rules.json');
+    my $cur = {};
+    if (-f $sf) {
+        my ($dec) = TrapGuard::Config::decode_json_safe(TrapGuard::Config::read_text_file($sf));
+        $cur = $dec if ref($dec) eq 'HASH';
+    }
+    my $exp = time() + int(($hours > 0 ? $hours : 24) * 3600);
+    $cur->{lc($rule)} = $exp;
+    TrapGuard::Config::write_file_atomic($sf, TrapGuard::Config::json_codec(1)->encode($cur), 0640);
+    printf "Staged shadow rule '%s' for %dh (expires %d)\n", $rule, $hours, $exp;
+    exit 0;
+}
+
+if ($cmd eq 'commit-config') {
+    my $msg = join(' ', @ARGV) || 'trapguard-ctl config audit commit';
+    my ($ok, $note) = TrapGuard::Config::commit_config_audit($paths->{config_dir}, $msg);
+    printf "Config audit: %s (%s)\n", ($ok ? 'OK' : 'SKIP'), $note;
+    exit($ok ? 0 : 1);
+}
+
 if ($cmd eq 'import-whitelists') {
     my $apply = 0;
     GetOptionsFromArray(\@ARGV, 'apply' => \$apply);
