@@ -1544,6 +1544,13 @@ final class Store
         // 2. Standard Apache/NGINX/LiteSpeed Combined or Vhost-prefixed (lazy target supports literal spaces in SQLi!)
         if (!preg_match('/^(?:[A-Za-z0-9._:\-]+\s+)?([0-9a-fA-F:.]+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"([A-Z]+)\s+(.+?)(?:\s+HTTP\/[0-9.]+)?"\s+(\d{3}|-)\b/', $line, $m)) {
             if (!preg_match('/^"?([0-9a-fA-F:.]+)"?\s+\S+\s+\S+\s+\[[^\]]+\]\s+"([A-Z]+)\s+(.+?)(?:\s+HTTP\/[0-9.]+)?"\s+(\d{3}|-)\b/', $line, $m)) {
+                // Backward compatibility for pre-v6.8 legacy agents that truncated long request URLs at 320 chars
+                if (strlen($line) >= 300 && preg_match('/^(?:[A-Za-z0-9._:\-]+\s+)?"?([0-9a-fA-F:.]+)"?\s+\S+\s+\S+\s+\[[^\]]+\]\s+"([A-Z]+)\s+(\S+)/', $line, $m)) {
+                    $ip = self::normalizeIp($m[1]);
+                    if ($ip !== null) {
+                        return ['ip' => $ip, 'method' => strtoupper($m[2]), 'path' => $m[3], 'status' => 0];
+                    }
+                }
                 return null;
             }
         }
@@ -2025,6 +2032,14 @@ final class Store
 
             $nodes[$node] = $nd;
             $this->writeJsonHash($this->nodesFile, $nodes);
+            if ($auth && !empty($auth['token_hash']) && $nd['version'] !== '') {
+                $tokens = $this->readJsonHash($this->tokensFile);
+                $th = (string)$auth['token_hash'];
+                if (isset($tokens[$th]) && is_array($tokens[$th]) && (($tokens[$th]['version'] ?? '') !== $nd['version'])) {
+                    $tokens[$th]['version'] = $nd['version'];
+                    $this->writeJsonHash($this->tokensFile, $tokens);
+                }
+            }
             [, $rmeta] = $this->getMasterRules();
             return [true, $node, $rmeta];
         });
@@ -2133,7 +2148,7 @@ final class Store
                         // Dynamic third-party official_whitelists CIDRs (e.g. newly synced Azure/AWS/crawler blocks)
                         // must NEVER blacklist the IP, but should NOT auto-suspend legitimate fleet servers whose
                         // local crawler list has not synced yet. Keep full anti-poisoning penalties on core ranges!
-                        if (str_starts_with((string)$protWhy, 'protected_range:')) {
+                        if (str_starts_with((string)$protWhy, 'protected_range:') || str_starts_with((string)$protWhy, 'synced_official_whitelist:')) {
                             $rejectReasons['protected_range_skipped'] = ($rejectReasons['protected_range_skipped'] ?? 0) + 1;
                         } else {
                             $rejectReasons['protected_ip'] = ($rejectReasons['protected_ip'] ?? 0) + 1;

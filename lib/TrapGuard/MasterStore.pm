@@ -1919,7 +1919,7 @@ sub ingest_events {
                 my ($is_prot, $prot_why) = $self->is_protected_ip($ip, remote_addr => $remote_addr, _tokens => $tokens);
                 if ($is_prot) {
                     $rejected++;
-                    if (($prot_why // '') =~ /\Aprotected_range:/) {
+                    if (($prot_why // '') =~ /\A(?:protected_range|synced_official_whitelist):/) {
                         $reject_reasons{protected_range_skipped}++;
                     } else {
                         $reject_reasons{protected_ip}++;

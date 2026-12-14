@@ -5,8 +5,9 @@ declare(strict_types=1);
  * PHPUnit-free smoke & regression test for website/lib/Store.php (#1444).
  * Runs standalone via `php t/php_store_smoke.php`.
  */
-require_once __DIR__ . '/../website/lib/Store.php';
-require_once __DIR__ . '/../website/lib/PortalViews.php';
+$webDir = getenv('TRAPGUARD_SMOKE_WEBSITE') ?: (__DIR__ . '/../website');
+require_once $webDir . '/lib/Store.php';
+require_once $webDir . '/lib/PortalViews.php';
 
 use TrapGuard\Store;
 use TrapGuard\PortalViews;
@@ -80,6 +81,22 @@ $arHtml = PortalViews::renderLocalizedLandingPage($store, 'https://trapguardfire
 $assert(str_contains($arHtml, 'dir="rtl"'), 'PortalViews::renderLocalizedLandingPage renders Arabic RTL');
 $cves = PortalViews::topProbedCves($store);
 $assert(is_array($cves) && count($cves) >= 1, 'PortalViews::topProbedCves returns non-empty array');
+
+// Legacy 320-char truncated log_excerpt backward compatibility
+$legacyTrunc = substr('45.9.20.77 - - [14/Dec/2026:12:00:00 +0000] "GET /wp-login.php?' . str_repeat('a=1&', 80) . ' HTTP/1.1" 404 12 "-" "Bot"', 0, 320);
+$parsedLegacy = Store::parseAccessLogExcerpt($legacyTrunc);
+$assert(is_array($parsedLegacy) && ($parsedLegacy['ip'] ?? '') === '45.9.20.77', 'parseAccessLogExcerpt accepts legacy 320-char truncated excerpt');
+
+// Synced official whitelist does not add abuse strikes
+file_put_contents($tmp . '/synced_whitelists.json', json_encode(['cidrs' => ['107.178.193.64/27'], 'updated_at' => gmdate('c')]));
+$exSync = '107.178.193.70 - - [14/Dec/2026:12:00:00 +0000] "GET /.env HTTP/1.1" 404 12 "-" "Bot"';
+$ingRes = $store->ingestEvents([[
+    'ip' => '107.178.193.70', 'rule' => '/.env', 'path' => '/.env', 'method' => 'GET', 'status' => 404,
+    'source' => 'logwatcher', 'log_source_hash' => hash('sha256', 'smoke'), 'log_excerpt' => $exSync,
+]], 'smoke-node', '45.9.20.200', $auth);
+$assert(($ingRes['reject_reasons']['protected_range_skipped'] ?? 0) === 1, 'synced_official_whitelist skips without penalty');
+$authPost = $store->authenticateAgent($tok, '198.51.100.10', '', false);
+$assert((int)($authPost['fraud_strikes'] ?? 0) === 0, 'synced_official_whitelist adds zero fraud strikes');
 
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
