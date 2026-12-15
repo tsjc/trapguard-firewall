@@ -149,9 +149,28 @@ my @MISTRAL_CIDRS = (
 );
 
 # Official additional Search Engines & AI Crawlers (verified operator-published CIDRs & dedicated ASNs):
+#   Google LLC Search/Proxy/Agent (AS15169/AS36040 non-cloud), OpenAI AdsBot, Mistral Index, Common Crawl,
 #   Mojeek, You.com AI, Seznam, Qwant, Baidu, Naver, Yahoo, Internet Archive, Marginalia,
 #   Petal Search, Sogou, Meta AI/Search, LinkedIn, Pinterest, Telegram
 my @ADDITIONAL_SEARCH_AI_CIDRS = (
+    # Google Official User-Triggered Agents (https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json)
+    '136.121.16.0/24',     '136.121.24.0/21',     '136.121.40.0/21',     '136.122.0.0/16',
+    '74.125.232.0/25',     '2001:4860:c::/121',
+    # Google LLC Core Non-Cloud Search, Proxy & Fetcher Infrastructure (gstatic goog.json minus cloud.json — zero GCP VM overlap)
+    '64.233.160.0/19',     '66.102.0.0/20',       '66.249.64.0/19',      '72.14.192.0/18',
+    '74.125.0.0/16',       '108.177.0.0/17',      '136.22.2.0/23',       '136.22.4.0/23',
+    '136.22.8.0/21',       '136.22.16.0/20',      '136.22.160.0/20',     '136.22.176.0/21',
+    '136.22.184.0/23',     '136.22.186.0/24',     '136.120.0.0/22',      '136.121.8.0/21',
+    '136.124.0.0/15',      '142.250.0.0/15',      '172.217.0.0/16',      '172.253.0.0/16',
+    '173.194.0.0/16',      '192.178.0.0/15',      '209.85.128.0/17',     '216.58.192.0/19',
+    '216.239.32.0/19',
+    '2001:4860::/32',      '2404:6800::/32',      '2607:f8b0::/32',      '2800:3f0::/32',
+    '2a00:1450::/32',      '2c0f:fb50::/32',
+    # OpenAI AdsBot (https://openai.com/adsbot.json) & Mistral Index (https://mistral.ai/mistralai-index-ips.json)
+    '130.131.229.128/25',  '20.168.90.128/25',    '135.225.57.92/32',    '20.240.192.194/32',
+    # Common Crawl CCBot (https://index.commoncrawl.org/ccbot.json)
+    '3.41.188.32/29',      '18.97.9.168/29',      '18.97.14.80/29',      '18.97.14.88/30',
+    '2600:1f28:365:8000::/56',
     # MojeekBot (https://www.mojeek.com/mojeekbot.json)
     '5.102.173.64/28',
     # You.com AI (YouBot — https://you.com/docs/youbot)
@@ -410,7 +429,7 @@ sub sync_crawler_ips {
 
     my (@cidrs, %seen);
     for my $src (
-        ['Googlebot', 'https://developers.google.com/static/search/apis/ipranges/googlebot.json'],
+        ['Googlebot', 'https://developers.google.com/static/crawling/ipranges/common-crawlers.json'],
         ['Bingbot',   'https://www.bing.com/toolbox/bingbot.json'],
     ) {
         my ($ok, $body, $err) = $fetcher->($src->[1]);
@@ -427,22 +446,29 @@ sub sync_crawler_ips {
         }
     }
 
-    # Optional official live JSON feeds (Gemini/Google special, DuckDuckBot, OpenAI/ChatGPT, Claude, Perplexity)
+    # Optional official live JSON feeds (all 5 Google crawling feeds, Apple, DuckDuckGo + DuckAssist,
+    # Mojeek, OpenAI Search/GPT/ChatGPT/Ads, Anthropic Claude, Perplexity, Mistral, Common Crawl, Ahrefs)
     # Best-effort: never fails sync if any optional vendor feed is temporarily unreachable
     for my $opt_url (
-        'https://developers.google.com/static/search/apis/ipranges/special-crawlers.json',
-        'https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers-google.json',
-        'https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers.json',
+        'https://developers.google.com/static/crawling/ipranges/special-crawlers.json',
+        'https://developers.google.com/static/crawling/ipranges/user-triggered-fetchers-google.json',
+        'https://developers.google.com/static/crawling/ipranges/user-triggered-fetchers.json',
+        'https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json',
         'https://search.developer.apple.com/applebot.json',
         'https://duckduckgo.com/duckduckbot.json',
+        'https://duckduckgo.com/duckassistbot.json',
         'https://www.mojeek.com/mojeekbot.json',
         'https://openai.com/searchbot.json',
         'https://openai.com/gptbot.json',
         'https://openai.com/chatgpt-user.json',
+        'https://openai.com/adsbot.json',
         'https://claude.com/crawling/bots.json',
         'https://www.perplexity.ai/perplexitybot.json',
         'https://www.perplexity.ai/perplexity-user.json',
         'https://mistral.ai/mistralai-user-ips.json',
+        'https://mistral.ai/mistralai-index-ips.json',
+        'https://index.commoncrawl.org/ccbot.json',
+        'https://api.ahrefs.com/v3/public/crawler-ip-ranges',
     ) {
         eval {
             my ($dok, $dbody) = $fetcher->($opt_url);
@@ -461,6 +487,46 @@ sub sync_crawler_ips {
             }
         };
     }
+
+    # Dynamic Google-owned non-cloud ranges (gstatic goog.json minus cloud.json — zero overlap with GCP customer VMs)
+    eval {
+        my ($gok, $gbody) = $fetcher->('https://www.gstatic.com/ipranges/goog.json');
+        my ($cok, $cbody) = $fetcher->('https://www.gstatic.com/ipranges/cloud.json');
+        if ($gok && $cok && defined $gbody && defined $cbody) {
+            my $gj = eval { JSON::PP->new->utf8->decode($gbody) };
+            my $cj = eval { JSON::PP->new->utf8->decode($cbody) };
+            if (ref($gj) eq 'HASH' && ref($gj->{prefixes}) eq 'ARRAY'
+                && ref($cj) eq 'HASH' && ref($cj->{prefixes}) eq 'ARRAY')
+            {
+                my @cloud_parsed;
+                for my $p (@{$cj->{prefixes}}) {
+                    next unless ref($p) eq 'HASH';
+                    for my $k (qw(ipv4Prefix ipv6Prefix)) {
+                        my $pc = defined $p->{$k} ? parse_cidr($p->{$k}) : undef;
+                        push @cloud_parsed, $pc if defined $pc;
+                    }
+                }
+                for my $p (@{$gj->{prefixes}}) {
+                    next unless ref($p) eq 'HASH';
+                    for my $k (qw(ipv4Prefix ipv6Prefix)) {
+                        my $c = $p->{$k};
+                        next unless defined $c;
+                        my $pg = parse_cidr($c) or next;
+                        my $overlaps_cloud = 0;
+                        for my $pc (@cloud_parsed) {
+                            next if $pc->{family} != $pg->{family};
+                            my $narrow_mask = $pc->{prefix} <= $pg->{prefix} ? $pc->{mask} : $pg->{mask};
+                            if (($pg->{network} & $narrow_mask) eq ($pc->{network} & $narrow_mask)) {
+                                $overlaps_cloud = 1;
+                                last;
+                            }
+                        }
+                        push @cidrs, $c if !$overlaps_cloud && !$seen{lc($c)}++;
+                    }
+                }
+            }
+        }
+    };
 
     # Always include built-in Search & AI Bot baselines in synced cache
     for my $c (@YANDEXBOT_CIDRS, @OPENAI_CIDRS, @CLAUDE_CIDRS, @GOOGLE_GEMINI_CIDRS, @PERPLEXITY_CIDRS, @MISTRAL_CIDRS, @ADDITIONAL_SEARCH_AI_CIDRS, '17.0.0.0/8') {
@@ -830,6 +896,8 @@ sub new {
         protect_admin_sessions  => defined $opts{protect_admin_sessions}  ? $opts{protect_admin_sessions}  : 1,
         cloudflare_file        => $opts{cloudflare_file},
         crawler_file           => $opts{crawler_file},
+        cdn_file               => $opts{cdn_file},
+        webhook_file           => $opts{webhook_file},
         imunify_whitelist_dir  => defined $opts{imunify_whitelist_dir}
             ? $opts{imunify_whitelist_dir}
             : ($ENV{TRAPGUARD_IMUNIFY_WHITELIST_DIR} || '/etc/imunify360/whitelist'),
@@ -1204,9 +1272,24 @@ sub reload {
         $counts{cloudflare} = scalar(@cf);
     }
 
-    # 7. Verified CDN, Webhook, Uptime Monitor & Cloud Health-Check ranges
+    # 7. Verified CDN, Webhook, Uptime Monitor & Cloud Health-Check ranges (built-in + synced caches)
     if ($self->{protect_cdn_webhooks}) {
-        my @cdn = grep { defined } map { parse_cidr($_) } @CDN_WEBHOOK_CIDRS;
+        my %seen_cdn;
+        my @cdn;
+        for my $c (@CDN_WEBHOOK_CIDRS) {
+            next if $seen_cdn{lc($c)}++;
+            my $p = parse_cidr($c);
+            push @cdn, $p if defined $p;
+        }
+        my $data_dir = $ENV{TRAPGUARD_DATA_DIR} || '/var/lib/trapguard';
+        for my $f (
+            $self->{cdn_file}     || File::Spec->catfile($data_dir, 'cdn_ips.conf'),
+            $self->{webhook_file} || File::Spec->catfile($data_dir, 'webhook_ips.conf'),
+        ) {
+            if (defined $f && $f ne '' && -f $f) {
+                push @cdn, _parse_list_file($f, 0, \%seen_cdn);
+            }
+        }
         push @groups, { name => 'cdn_webhook', cidrs => \@cdn };
         $counts{cdn_webhook} = scalar(@cdn);
     }

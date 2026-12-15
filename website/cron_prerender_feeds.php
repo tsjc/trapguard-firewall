@@ -3,6 +3,13 @@
 declare(strict_types=1);
 // Pre-renders high-traffic plaintext/JSON/nftables feeds + .gz variants into public_html/feeds_cache/
 // so NGINX/Apache can serve 10,000+ req/s with zero PHP execution overhead.
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg' && (!empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['REMOTE_ADDR']))) {
+    http_response_code(403);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo "CLI only\n";
+    exit(1);
+}
+
 require_once __DIR__ . '/lib/Store.php';
 
 use TrapGuard\Store;

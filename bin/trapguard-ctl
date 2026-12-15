@@ -2535,6 +2535,36 @@ if ($cmd eq 'sync-webhooks') {
     exit($ok ? 0 : 1);
 }
 
+if ($cmd eq 'sync-all') {
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my @steps = (
+        ['rules',      sub {
+            my $mc = TrapGuard::MasterClient->new(
+                config            => $cfg,
+                queue_file        => $paths->{master_queue_file},
+                master_rules_file => $paths->{master_rules_file},
+                meta_file         => $paths->{master_meta_file},
+            );
+            my ($ok, $changed, $msg) = $mc->sync_rules();
+            return ($ok, $msg);
+        }],
+        ['crawlers',   sub { TrapGuard::IP::sync_crawler_ips(cache_file => $paths->{crawler_file}) }],
+        ['cloudflare', sub { TrapGuard::IP::sync_cloudflare_ips(cache_file => $paths->{cloudflare_file}) }],
+        ['cdn',        sub { TrapGuard::IP::sync_cdn_ips(cache_file => File::Spec->catfile($paths->{data_dir}, 'cdn_ips.conf')) }],
+        ['webhooks',   sub { TrapGuard::IP::sync_webhook_ips(cache_file => File::Spec->catfile($paths->{data_dir}, 'webhook_ips.conf')) }],
+    );
+    my $any_ok = 0;
+    for my $s (@steps) {
+        my ($name, $fn) = @{$s};
+        my ($ok, $msg) = eval { $fn->() };
+        $msg = "error: $@" if $@;
+        printf "  [%-10s] %s (%s)\n", $name, ($ok ? 'OK' : 'WARN'), ($msg // '');
+        $any_ok = 1 if $ok;
+    }
+    TrapGuard::UI::reload_daemon($paths) if $any_ok;
+    exit 0;
+}
+
 if ($cmd eq 'config-drift') {
     require Digest::SHA;
     my ($record, $as_json) = (0, 0);

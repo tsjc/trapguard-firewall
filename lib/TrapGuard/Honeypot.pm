@@ -29,6 +29,84 @@ use TrapGuard::Compat ();
 # Decoy file name planted in each docroot (a flat file, not a directory).
 my $DECOY_FILENAME = 'login.php';
 
+# Built-in 100% static/inert decoy packs: fake logins, fake webshells, and fake sensitive files.
+# ZERO PHP code tags, ZERO executable commands, ZERO real secrets -> safe from RCE and AV false positives.
+sub decoy_pack_catalog {
+    return {
+        logins => [
+            { file => 'admin-login.php',  title => 'Administration Portal',     slug => 'admin-login',  kind => 'login' },
+            { file => 'cpanel-login.php', title => 'Control Panel & Webmail',   slug => 'cpanel-login', kind => 'login' },
+            { file => 'portal-login.php', title => 'Corporate SSO Sign In',     slug => 'portal-login', kind => 'login' },
+            { file => 'adminer.php',      title => 'Adminer 4.8.1 Login',       slug => 'adminer',      kind => 'db_login' },
+            { file => 'pma-login.php',    title => 'phpMyAdmin Sign In',        slug => 'pma-login',    kind => 'db_login' },
+            { file => 'whm-login.php',    title => 'Server Manager Login',      slug => 'whm-login',    kind => 'login' },
+        ],
+        shells => [
+            { file => 'wso.php',          title => 'WSO 4.2.5',                 slug => 'shell-wso',      kind => 'shell' },
+            { file => 'alfa.php',         title => 'Alfa-Team Tesla v4.1',      slug => 'shell-alfa',     kind => 'shell' },
+            { file => 'c99.php',          title => 'c99shell v1.0',             slug => 'shell-c99',      kind => 'shell' },
+            { file => 'r57.php',          title => 'r57shell v1.4',             slug => 'shell-r57',      kind => 'shell' },
+            { file => 'b374k.php',        title => 'b374k 3.2.8',               slug => 'shell-b374k',    kind => 'shell' },
+            { file => 'shell.php',        title => 'Web Console Terminal',      slug => 'shell-console',  kind => 'shell' },
+            { file => 'uploader.php',     title => 'File Uploader Utility',     slug => 'shell-uploader', kind => 'uploader' },
+            { file => 'filemanager.php',  title => 'TinyFileManager',           slug => 'shell-fm',       kind => 'shell' },
+        ],
+        files => [
+            { file => 'config.php.bak',   title => 'Config Backup',             slug => 'cfg-bak',        kind => 'cfg_bak' },
+            { file => '.env.bak',         title => 'Environment Backup',        slug => 'env-bak',        kind => 'env_bak' },
+            { file => 'backup.sql.txt',   title => 'SQL Dump Backup',           slug => 'sql-bak',        kind => 'sql_bak' },
+            { file => 'phpinfo.php',      title => 'PHP Diagnostics',           slug => 'phpinfo',        kind => 'phpinfo' },
+            { file => 'debug.log',        title => 'Application Debug Log',     slug => 'debug-log',      kind => 'debug_log' },
+            { file => 'credentials.txt',  title => 'Staging Credentials',       slug => 'creds-txt',      kind => 'creds_txt' },
+        ],
+    };
+}
+
+sub is_trapguard_decoy_content {
+    my ($content) = @_;
+    return 0 unless defined $content && $content ne '';
+    return 1 if index($content, 'trapguard-decoy') >= 0;
+    return 1 if $content =~ /Staff Login|Administrator Login|Administration Login/ && $content =~ /noindex, nofollow/;
+    return 0;
+}
+
+sub render_pack_decoy {
+    my ($item, $marker) = @_;
+    $marker = '' unless defined $marker;
+    my $action = "/$marker/" . ($item->{slug} || 'trap');
+    my $title  = $item->{title} || 'Staff Login';
+    my $kind   = $item->{kind}  || 'login';
+
+    if ($kind eq 'env_bak') {
+        return "# trapguard-decoy\nAPP_ENV=staging\nAPP_DEBUG=false\nAPP_KEY=base64:VEdDQU5BUllLRVkwMDAwMDAwMDAwMDAwMDAwMDAwMDA=\nDB_HOST=127.0.0.1\nDB_DATABASE=app_staging\nADMIN_RECOVERY_ENDPOINT=$action\n";
+    }
+    if ($kind eq 'cfg_bak') {
+        return "# trapguard-decoy\n# Legacy configuration archive\n# db_host=127.0.0.1\n# db_name=staging_db\n# admin_endpoint=$action\n";
+    }
+    if ($kind eq 'sql_bak') {
+        return "-- trapguard-decoy\n-- MySQL dump 10.13 (staging snapshot)\n-- Admin restore URL: $action\nCREATE TABLE IF NOT EXISTS _canary_audit (id INT PRIMARY KEY, note VARCHAR(64));\n";
+    }
+    if ($kind eq 'debug_log') {
+        return "# trapguard-decoy\n[2026-01-01 00:00:01] production.INFO: Maintenance snapshot completed; admin diagnostics moved to $action\n";
+    }
+    if ($kind eq 'creds_txt') {
+        return "# trapguard-decoy\n# Temporary migration note\nPortal: $action\nAccount: staging-readonly\n";
+    }
+    if ($kind eq 'phpinfo') {
+        return "<!doctype html>\n<!-- trapguard-decoy -->\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>phpinfo()</title></head><body><h1>PHP Version 8.3.14</h1><p>Diagnostic Console: <a href=\"$action\">Open Status</a></p></body></html>\n";
+    }
+    if ($kind eq 'shell' || $kind eq 'uploader') {
+        my $extra = $kind eq 'uploader'
+            ? '<input type="text" name="dest_path" placeholder="/public_html/upload.php" autocomplete="off">'
+            : '<input type="password" name="pass" placeholder="Shell Passkey" autocomplete="off">';
+        return "<!doctype html>\n<!-- trapguard-decoy -->\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>$title</title><style>body{background:#0b0f14;color:#cbd5e1;font-family:monospace;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}form{background:#111827;border:1px solid #1f2937;padding:24px;border-radius:6px;width:300px}input,button{width:100%;box-sizing:border-box;padding:8px;margin-top:8px;background:#0f172a;color:#e2e8f0;border:1px solid #334155}</style></head><body><form method=\"post\" action=\"$action\"><h3>$title</h3>$extra<button type=\"submit\">Unlock</button></form></body></html>\n";
+    }
+    if ($kind eq 'db_login') {
+        return "<!doctype html>\n<!-- trapguard-decoy -->\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>$title</title></head><body><form method=\"post\" action=\"$action\"><h2>$title</h2><input name=\"server\" value=\"localhost\"><input name=\"username\" placeholder=\"root\"><input type=\"password\" name=\"password\" placeholder=\"Password\"><input name=\"db\" placeholder=\"Database\"><button type=\"submit\">Login</button></form></body></html>\n";
+    }
+    return "<!doctype html>\n<!-- trapguard-decoy -->\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>$title</title></head><body><form method=\"post\" action=\"$action\"><h2>$title</h2><input type=\"text\" name=\"username\" placeholder=\"Username\" autocomplete=\"off\"><input type=\"password\" name=\"password\" placeholder=\"Password\" autocomplete=\"off\"><button type=\"submit\">Sign In</button></form></body></html>\n";
+}
+
 sub default_paths {
     return {
         userdata_dir    => $ENV{TRAPGUARD_USERDATA_DIR}    || '/var/cpanel/userdata',
@@ -587,58 +665,81 @@ sub deploy {
         }
         my ($doc_uid, $doc_gid) = ($dst[4], $dst[5]);
 
-        if (!$force && docroot_has_real_login($docroot)) {
-            # Domain already exposes a real login/admin surface (wp-login.php,
-            # /admin, /wp-admin, /panel, login.asp, etc.): never shadow it.
+        my $has_real_login = (!$force && (docroot_has_real_login($docroot) || docroot_is_wordpress($docroot))) ? 1 : 0;
+
+        # Determine requested decoy packs (backwards-compatible default: empty -> only login.php)
+        my $req_packs = $opts{packs};
+        if (!defined $req_packs && ref($config->{honeypot_decoy_packs}) eq 'ARRAY') {
+            $req_packs = $config->{honeypot_decoy_packs};
+        }
+        my %want_pack = map { lc($_) => 1 } (ref($req_packs) eq 'ARRAY' ? @{$req_packs} : ());
+        my $catalog   = decoy_pack_catalog();
+        my $has_nonlogin_packs = ($want_pack{shells} || $want_pack{files}) ? 1 : 0;
+
+        if ($has_real_login && !$has_nonlogin_packs) {
             push @skipped, { domain => $v->{domain}, reason => 'real login/admin surface detected in docroot' };
             next;
         }
 
-        # WordPress sites always expose wp-login.php somewhere in their stack:
-        # never plant the decoy on any WordPress docroot either.
-        if (!$force && docroot_is_wordpress($docroot)) {
-            push @skipped, { domain => $v->{domain}, reason => 'WordPress site detected (real wp-login.php exists)' };
-            next;
-        }
-
-        my $decoy_file = File::Spec->catfile($docroot, $DECOY_FILENAME);
-
-        # Refuse symlinked target file even with --force (O_NOFOLLOW also guards)
-        if (-l $decoy_file) {
-            push @skipped, { domain => $v->{domain}, reason => 'target login.php is a symlink (skipped for safety)' };
-            next;
-        }
-
-        if (!$force && -e $decoy_file) {
-            push @skipped, { domain => $v->{domain}, reason => 'login.php already exists in docroot' };
-            next;
-        }
-
-        # Open with O_NOFOLLOW to prevent symlink-following writes as root
+        my @planted;
         my $flags = O_WRONLY | O_CREAT | O_TRUNC;
         $flags |= O_NOFOLLOW if eval { O_NOFOLLOW() };
-        my $fh;
-        if (!sysopen($fh, $decoy_file, $flags, 0644)) {
-            push @skipped, { domain => $v->{domain}, reason => "cannot create $DECOY_FILENAME: $!" };
-            next;
-        }
-        print {$fh} decoy_html(marker => $marker);
-        close $fh;
-        chmod(0644, $decoy_file);
+        my $write_one = sub {
+            my ($fname, $body) = @_;
+            my $target = File::Spec->catfile($docroot, $fname);
+            return ('symlink', $target) if -l $target;
+            return ('exists',  $target) if !$force && -e $target;
+            my $fh;
+            return ("err:$!", $target) unless sysopen($fh, $target, $flags, 0644);
+            print {$fh} $body;
+            close $fh;
+            chmod(0644, $target);
+            if ($> == 0 && defined $doc_uid && defined $doc_gid && ($doc_uid != 0 || $doc_gid != 0)) {
+                chown($doc_uid, $doc_gid, $target);
+            }
+            return ('ok', $target);
+        };
 
-        # Inherit docroot ownership so cPanel/DirectAdmin accounts and web servers read cleanly
-        if ($> == 0 && defined $doc_uid && defined $doc_gid && ($doc_uid != 0 || $doc_gid != 0)) {
-            chown($doc_uid, $doc_gid, $decoy_file);
+        if (!$has_real_login) {
+            my ($st, $p) = $write_one->($DECOY_FILENAME, decoy_html(marker => $marker));
+            if ($st eq 'ok') {
+                push @planted, $p;
+            } elsif (!$has_nonlogin_packs && !$want_pack{logins}) {
+                my $why = $st eq 'symlink' ? 'target login.php is a symlink (skipped for safety)'
+                        : $st eq 'exists'  ? 'login.php already exists in docroot'
+                        : "cannot create $DECOY_FILENAME: $st";
+                push @skipped, { domain => $v->{domain}, reason => $why };
+                next;
+            }
+            if ($want_pack{logins}) {
+                for my $it (@{$catalog->{logins} || []}) {
+                    my ($s2, $p2) = $write_one->($it->{file}, render_pack_decoy($it, $marker));
+                    push @planted, $p2 if $s2 eq 'ok';
+                }
+            }
+        }
+        for my $pk (qw(shells files)) {
+            next unless $want_pack{$pk};
+            for my $it (@{$catalog->{$pk} || []}) {
+                my ($s2, $p2) = $write_one->($it->{file}, render_pack_decoy($it, $marker));
+                push @planted, $p2 if $s2 eq 'ok';
+            }
+        }
+
+        if (!@planted) {
+            push @skipped, { domain => $v->{domain}, reason => 'all requested decoy targets already exist or were skipped' };
+            next;
         }
 
         $manifest->{sites}{$docroot} = {
             user    => $v->{user},
             domain  => $v->{domain},
-            file    => $decoy_file,
-            files   => [$decoy_file],
+            file    => $planted[0],
+            files   => \@planted,
+            packs   => [sort keys %want_pack],
             added   => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
         };
-        push @all_new_files, $decoy_file;
+        push @all_new_files, @planted;
         $deployed++;
     }
 
@@ -676,9 +777,9 @@ sub remove {
 
             if (-f $file && !-l $file) {
                 my $content = TrapGuard::Config::read_text_file($file);
-                # Only unlink files we ourselves generated (single-page decoy
-                # signature + legacy multi-page decoy signature)
-                if ($content =~ /Staff Login|Administrator Login|Administration Login/ && $content =~ /noindex, nofollow/) {
+                # Only unlink files we ourselves generated (single-page decoy,
+                # decoy pack trapguard-decoy marker, or legacy multi-page decoy)
+                if (is_trapguard_decoy_content($content)) {
                     if (unlink $file) {
                         push @removed_files, $file;
                         $site_removed = 1;
@@ -752,7 +853,7 @@ sub remove_for_disabled {
         for my $file (@files) {
             next unless defined $file && $file ne '' && -f $file && !-l $file;
             my $content = TrapGuard::Config::read_text_file($file);
-            if ($content =~ /Staff Login|Administrator Login|Administration Login/ && $content =~ /noindex, nofollow/) {
+            if (is_trapguard_decoy_content($content)) {
                 if (unlink $file) {
                     push @removed_files, $file;
                 }
@@ -796,7 +897,7 @@ sub verify_integrity {
             next;
         }
         my $txt = TrapGuard::Config::read_text_file($file);
-        if ($txt !~ /Staff Login|Administrator Login/ || $txt !~ /noindex, nofollow/) {
+        if (!is_trapguard_decoy_content($txt)) {
             push @altered, { domain => ($info->{domain} // $doc), file => $file };
             next;
         }

@@ -136,6 +136,16 @@ final class Store
         '44.208.221.197/32', '107.20.236.150/32',
         // Verified official Mistral AI (https://mistral.ai/mistralai-user-ips.json)
         '20.240.160.1/32', '20.240.160.161/32', '20.240.194.83/32', '51.12.243.114/32',
+        // Verified official Google User-Triggered Agents & Core Non-Cloud Search/Proxy Infrastructure (AS15169/AS36040, zero GCP VM overlap)
+        '136.121.16.0/24', '136.121.24.0/21', '136.121.40.0/21', '136.122.0.0/16', '74.125.232.0/25', '2001:4860:c::/121',
+        '64.233.160.0/19', '66.102.0.0/20', '66.249.64.0/19', '72.14.192.0/18', '74.125.0.0/16', '108.177.0.0/17',
+        '136.22.2.0/23', '136.22.4.0/23', '136.22.8.0/21', '136.22.16.0/20', '136.22.160.0/20', '136.22.176.0/21', '136.22.184.0/23', '136.22.186.0/24',
+        '136.120.0.0/22', '136.121.8.0/21', '136.124.0.0/15', '142.250.0.0/15', '172.217.0.0/16', '172.253.0.0/16',
+        '173.194.0.0/16', '192.178.0.0/15', '209.85.128.0/17', '216.58.192.0/19', '216.239.32.0/19',
+        '2001:4860::/32', '2404:6800::/32', '2607:f8b0::/32', '2800:3f0::/32', '2a00:1450::/32', '2c0f:fb50::/32',
+        // Verified official OpenAI AdsBot, Mistral Index & Common Crawl CCBot
+        '130.131.229.128/25', '20.168.90.128/25', '135.225.57.92/32', '20.240.192.194/32',
+        '3.41.188.32/29', '18.97.9.168/29', '18.97.14.80/29', '18.97.14.88/30', '2600:1f28:365:8000::/56',
         // Verified official Mojeek, You.com AI, Seznam, Qwant, Baidu, Naver, Yahoo, Internet Archive, Marginalia, Petal, Sogou, Meta AI, LinkedIn, Pinterest, Telegram
         '5.102.173.64/28', '68.67.112.0/24', '77.75.76.0/23', '77.75.78.0/23', '2a02:598::/32',
         '194.187.168.0/22', '110.249.201.0/24', '110.249.202.0/24', '123.125.71.0/24', '180.76.15.0/24', '220.181.108.0/24',
@@ -172,16 +182,33 @@ final class Store
         if (strlen($p) > 1) $p = rtrim($p, '/');
         if (in_array($p, [
             '/robots.txt', '/ads.txt', '/app-ads.txt', '/sellers.json',
-            '/humans.txt', '/security.txt', '/.well-known/security.txt',
-            '/llms.txt', '/llms-full.txt', '/ai.txt', '/.well-known/ai-plugin.json',
-            '/favicon.ico', '/favicon.png', '/favicon.svg',
-            '/browserconfig.xml', '/manifest.json', '/site.webmanifest',
-            '/feed', '/rss', '/rss.xml', '/atom.xml', '/index.xml',
+            '/humans.txt', '/security.txt', '/trust.txt',
+            '/.well-known/security.txt', '/.well-known/trust.txt',
+            '/.well-known/ai-plugin.json', '/.well-known/traffic-advice',
+            '/.well-known/assetlinks.json', '/.well-known/apple-app-site-association',
+            '/.well-known/apple-developer-merchantid-domain-association',
+            '/.well-known/change-password', '/.well-known/gpc.json',
+            '/.well-known/dnt-policy.txt', '/.well-known/mta-sts.txt',
+            '/.well-known/webfinger', '/.well-known/host-meta',
+            '/.well-known/nodeinfo', '/.well-known/openid-configuration',
+            '/.well-known/jwks.json',
+            '/llms.txt', '/llms-full.txt', '/ai.txt',
+            '/favicon.ico', '/favicon.png', '/favicon.svg', '/favicon.gif',
+            '/safari-pinned-tab.svg', '/browserconfig.xml',
+            '/manifest.json', '/manifest.webmanifest', '/site.webmanifest',
+            '/opensearch.xml', '/service-worker.js', '/sw.js',
+            '/crossdomain.xml', '/clientaccesspolicy.xml', '/bingsiteauth.xml',
+            '/feed', '/feed/atom', '/feed/rss', '/feed/rss2', '/comments/feed',
+            '/rss', '/rss.xml', '/rss2.xml', '/atom.xml', '/index.xml', '/rdf.xml',
+            '/sitemap.xsl', '/main-sitemap.xsl',
         ], true)) {
             return true;
         }
-        return (bool)preg_match('#^/(?:[a-z0-9._\-]*-)?(?:wp-)?sitemap[a-z0-9._\-]*\.xml(?:\.gz)?$#', $p)
-            || (bool)preg_match('#^/apple-touch-icon[a-z0-9._\-]*\.png$#', $p);
+        return (bool)preg_match('#^/(?:sitemaps/)?(?:[a-z0-9._\-]*-)?(?:wp-)?sitemap[a-z0-9._\-]*\.(?:xml|xml\.gz|txt|rss|xsl)$#', $p)
+            || (bool)preg_match('#^/favicon-[a-z0-9._\-]+\.(?:png|ico|svg|webp)$#', $p)
+            || (bool)preg_match('#^/(?:apple-touch-icon|android-chrome|mstile)[a-z0-9._\-]*\.png$#', $p)
+            || (bool)preg_match('#^/\.well-known/(?:acme-challenge|pki-validation)/#', $p)
+            || (bool)preg_match('#^/(?:google[0-9a-f]{8,32}|yandex_[0-9a-f]{8,32}|baidu_verify_[a-z0-9_\-]{4,40}|naver[0-9a-f]{8,32}|pinterest-[0-9a-f]{8,32})\.html$#', $p);
     }
 
     private const VALID_HTTP_METHODS = [
@@ -2174,6 +2201,23 @@ final class Store
                     continue;
                 }
 
+                $rule   = $this->cleanStr((string)($ev['rule'] ?? $ev['reason'] ?? 'unknown'), 120) ?: 'unknown';
+                $domain = $this->cleanStr((string)($ev['domain'] ?? 'omitted'), 120) ?: 'omitted';
+                $path   = $this->cleanStr((string)($ev['path'] ?? '/'), 300) ?: '/';
+                $method = strtoupper($this->cleanStr((string)($ev['method'] ?? 'GET'), 16)) ?: 'GET';
+                $status = (isset($ev['status']) && is_numeric($ev['status'])) ? (int)$ev['status'] : 0;
+                $driver = strtolower($this->cleanStr((string)($ev['driver'] ?? 'unknown'), 24)) ?: 'unknown';
+                $ua     = $this->cleanStr((string)($ev['user_agent'] ?? ''), 200);
+
+                // Never blacklist IPs solely for accessing standard search-engine / AI discovery files
+                // (/robots.txt, /sitemap*.xml, /llms.txt, /ads.txt, /favicon.ico, etc.), even from older fleet agents
+                // or Google/search IPs (checked before protected_ip gate so legacy agents incur 0 fraud strikes).
+                if ($isRemote && self::isBenignDiscoveryPath($path) && !preg_match('/^query:/i', $rule)) {
+                    $rejected++;
+                    $rejectReasons['benign_discovery_path_skipped'] = ($rejectReasons['benign_discovery_path_skipped'] ?? 0) + 1;
+                    continue;
+                }
+
                 if ($isRemote) {
                     [$isProt, $protWhy] = $this->isProtectedIp($ip, $remoteAddr, $tokens, false);
                     if ($isProt) {
@@ -2189,22 +2233,6 @@ final class Store
                         }
                         continue;
                     }
-                }
-
-                $rule   = $this->cleanStr((string)($ev['rule'] ?? $ev['reason'] ?? 'unknown'), 120) ?: 'unknown';
-                $domain = $this->cleanStr((string)($ev['domain'] ?? 'omitted'), 120) ?: 'omitted';
-                $path   = $this->cleanStr((string)($ev['path'] ?? '/'), 300) ?: '/';
-                $method = strtoupper($this->cleanStr((string)($ev['method'] ?? 'GET'), 16)) ?: 'GET';
-                $status = (isset($ev['status']) && is_numeric($ev['status'])) ? (int)$ev['status'] : 0;
-                $driver = strtolower($this->cleanStr((string)($ev['driver'] ?? 'unknown'), 24)) ?: 'unknown';
-                $ua     = $this->cleanStr((string)($ev['user_agent'] ?? ''), 200);
-
-                // Never blacklist IPs solely for accessing standard search-engine / AI discovery files
-                // (/robots.txt, /sitemap*.xml, /llms.txt, /ads.txt, /favicon.ico, etc.), even from older fleet agents.
-                if ($isRemote && self::isBenignDiscoveryPath($path) && !preg_match('/^query:/i', $rule)) {
-                    $rejected++;
-                    $rejectReasons['benign_discovery_path_skipped'] = ($rejectReasons['benign_discovery_path_skipped'] ?? 0) + 1;
-                    continue;
                 }
 
                 if ($isRemote) {
@@ -3311,23 +3339,29 @@ final class Store
             }
         }
 
-        // 2. Official Search Engine & AI Bot JSON feeds (15 live vendor JSON endpoints)
+        // 2. Official Search Engine & AI Bot JSON feeds (21 live vendor JSON endpoints)
         $jsonFeeds = [
-            'googlebot'       => 'https://developers.google.com/static/search/apis/ipranges/googlebot.json',
-            'google_special'  => 'https://developers.google.com/static/search/apis/ipranges/special-crawlers.json',
-            'google_gemini'   => 'https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers-google.json',
-            'google_utf'      => 'https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers.json',
+            'googlebot'       => 'https://developers.google.com/static/crawling/ipranges/common-crawlers.json',
+            'google_special'  => 'https://developers.google.com/static/crawling/ipranges/special-crawlers.json',
+            'google_gemini'   => 'https://developers.google.com/static/crawling/ipranges/user-triggered-fetchers-google.json',
+            'google_utf'      => 'https://developers.google.com/static/crawling/ipranges/user-triggered-fetchers.json',
+            'google_agents'   => 'https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json',
             'applebot'        => 'https://search.developer.apple.com/applebot.json',
             'bingbot'         => 'https://www.bing.com/toolbox/bingbot.json',
             'duckduckbot'     => 'https://duckduckgo.com/duckduckbot.json',
+            'duckassistbot'   => 'https://duckduckgo.com/duckassistbot.json',
             'mojeekbot'       => 'https://www.mojeek.com/mojeekbot.json',
             'openai_search'   => 'https://openai.com/searchbot.json',
             'openai_gptbot'   => 'https://openai.com/gptbot.json',
             'openai_chatgpt'  => 'https://openai.com/chatgpt-user.json',
+            'openai_adsbot'   => 'https://openai.com/adsbot.json',
             'anthropic_claude'=> 'https://claude.com/crawling/bots.json',
             'perplexity_bot'  => 'https://www.perplexity.ai/perplexitybot.json',
             'perplexity_user' => 'https://www.perplexity.ai/perplexity-user.json',
             'mistral_ai'      => 'https://mistral.ai/mistralai-user-ips.json',
+            'mistral_index'   => 'https://mistral.ai/mistralai-index-ips.json',
+            'common_crawl'    => 'https://index.commoncrawl.org/ccbot.json',
+            'ahrefsbot'       => 'https://api.ahrefs.com/v3/public/crawler-ip-ranges',
         ];
         foreach ($jsonFeeds as $name => $url) {
             $raw = @file_get_contents($url, false, $ctx);
@@ -3342,6 +3376,43 @@ final class Store
                 }
             }
             if ($got > 0) $sourcesOk++;
+        }
+
+        // 2b. Dynamic pure Google-owned non-cloud services (gstatic goog.json minus cloud.json — zero GCP VM overlap)
+        $gRaw = @file_get_contents('https://www.gstatic.com/ipranges/goog.json', false, $ctx);
+        $cRaw = @file_get_contents('https://www.gstatic.com/ipranges/cloud.json', false, $ctx);
+        if (is_string($gRaw) && is_string($cRaw)) {
+            $gj = json_decode($gRaw, true);
+            $cj = json_decode($cRaw, true);
+            if (is_array($gj['prefixes'] ?? null) && is_array($cj['prefixes'] ?? null)) {
+                $cloudCidrs = [];
+                foreach ($cj['prefixes'] as $p) {
+                    if (!is_array($p)) continue;
+                    foreach (['ipv4Prefix', 'ipv6Prefix'] as $k) {
+                        if (!empty($p[$k]) && is_string($p[$k])) $cloudCidrs[] = $p[$k];
+                    }
+                }
+                $got = 0;
+                foreach ($gj['prefixes'] as $p) {
+                    if (!is_array($p)) continue;
+                    foreach (['ipv4Prefix', 'ipv6Prefix'] as $k) {
+                        if (empty($p[$k]) || !is_string($p[$k])) continue;
+                        $gc = $p[$k];
+                        $gParts = explode('/', $gc, 2);
+                        $gNet = $gParts[0];
+                        $overlaps = false;
+                        foreach ($cloudCidrs as $cc) {
+                            $cParts = explode('/', $cc, 2);
+                            if (self::ipInCidr($gNet, $cc) || self::ipInCidr($cParts[0], $gc)) {
+                                $overlaps = true;
+                                break;
+                            }
+                        }
+                        if (!$overlaps) { $addCidr($gc, 'google_noncloud'); $got++; }
+                    }
+                }
+                if ($got > 0) $sourcesOk++;
+            }
         }
 
         // 3. Persist atomically only if we got healthy vendor coverage (>= 50 CIDRs)

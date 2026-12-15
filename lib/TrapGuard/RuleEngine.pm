@@ -1021,7 +1021,7 @@ sub _hit_result {
     };
 }
 
-# Canonical predicate for standard search-engine & AI discovery files that should never trigger blocks
+# Canonical predicate for standard search-engine, browser & AI discovery files that should never trigger blocks
 sub is_search_discovery_path {
     my ($path) = @_;
     return 0 unless defined $path && $path ne '';
@@ -1035,24 +1035,59 @@ sub is_search_discovery_path {
         || $p eq '/sellers.json'
         || $p eq '/humans.txt'
         || $p eq '/security.txt'
+        || $p eq '/trust.txt'
         || $p eq '/.well-known/security.txt'
+        || $p eq '/.well-known/trust.txt'
+        || $p eq '/.well-known/ai-plugin.json'
+        || $p eq '/.well-known/traffic-advice'
+        || $p eq '/.well-known/assetlinks.json'
+        || $p eq '/.well-known/apple-app-site-association'
+        || $p eq '/.well-known/apple-developer-merchantid-domain-association'
+        || $p eq '/.well-known/change-password'
+        || $p eq '/.well-known/gpc.json'
+        || $p eq '/.well-known/dnt-policy.txt'
+        || $p eq '/.well-known/mta-sts.txt'
+        || $p eq '/.well-known/webfinger'
+        || $p eq '/.well-known/host-meta'
+        || $p eq '/.well-known/nodeinfo'
+        || $p eq '/.well-known/openid-configuration'
+        || $p eq '/.well-known/jwks.json'
         || $p eq '/llms.txt'
         || $p eq '/llms-full.txt'
         || $p eq '/ai.txt'
-        || $p eq '/.well-known/ai-plugin.json'
         || $p eq '/favicon.ico'
         || $p eq '/favicon.png'
         || $p eq '/favicon.svg'
+        || $p eq '/favicon.gif'
+        || $p eq '/safari-pinned-tab.svg'
         || $p eq '/browserconfig.xml'
         || $p eq '/manifest.json'
+        || $p eq '/manifest.webmanifest'
         || $p eq '/site.webmanifest'
+        || $p eq '/opensearch.xml'
+        || $p eq '/service-worker.js'
+        || $p eq '/sw.js'
+        || $p eq '/crossdomain.xml'
+        || $p eq '/clientaccesspolicy.xml'
+        || $p eq '/bingsiteauth.xml'
         || $p eq '/feed'
+        || $p eq '/feed/atom'
+        || $p eq '/feed/rss'
+        || $p eq '/feed/rss2'
+        || $p eq '/comments/feed'
         || $p eq '/rss'
         || $p eq '/rss.xml'
+        || $p eq '/rss2.xml'
         || $p eq '/atom.xml'
         || $p eq '/index.xml'
-        || $p =~ m{\A/(?:[a-z0-9._\-]*-)?(?:wp-)?sitemap[a-z0-9._\-]*\.xml(?:\.gz)?\z}
-        || $p =~ m{\A/apple-touch-icon[a-z0-9._\-]*\.png\z};
+        || $p eq '/rdf.xml'
+        || $p eq '/sitemap.xsl'
+        || $p eq '/main-sitemap.xsl'
+        || $p =~ m{\A/(?:sitemaps/)?(?:[a-z0-9._\-]*-)?(?:wp-)?sitemap[a-z0-9._\-]*\.(?:xml|xml\.gz|txt|rss|xsl)\z}
+        || $p =~ m{\A/favicon-[a-z0-9._\-]+\.(?:png|ico|svg|webp)\z}
+        || $p =~ m{\A/(?:apple-touch-icon|android-chrome|mstile)[a-z0-9._\-]*\.png\z}
+        || $p =~ m{\A/\.well-known/(?:acme-challenge|pki-validation)/}
+        || $p =~ m{\A/(?:google[0-9a-f]{8,32}|yandex_[0-9a-f]{8,32}|baidu_verify_[a-z0-9_\-]{4,40}|naver[0-9a-f]{8,32}|pinterest-[0-9a-f]{8,32})\.html\z};
     return 0;
 }
 

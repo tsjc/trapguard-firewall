@@ -139,6 +139,26 @@ $assert(($blAfter['136.22.10.22']['status'] ?? '') === 'unbanned'
     && ($blAfter['45.9.20.99']['status'] ?? '') === 'blocked',
     'purgeBenignDiscoveryPaths sets benign-only IPs to unbanned and keeps /.env IP blocked');
 
+// Verify expanded Google LLC (AS36040, user-triggered-agents, AS15169) & AI/Search crawler IP protection
+foreach (['136.22.10.21', '136.121.16.10', '142.250.32.10', '130.131.229.130', '3.41.188.33'] as $gip) {
+    [$isP, $whyP] = $store->isProtectedIp($gip);
+    $assert($isP === true, "Store::isProtectedIp protects expanded Google/Search/AI IP $gip ($whyP)");
+}
+[$isGcp, $whyGcp] = $store->isProtectedIp('35.200.10.10');
+$assert($isGcp === false, 'Store::isProtectedIp does NOT broadly whitelist GCP customer VM 35.200.10.10');
+
+// Verify expanded browser & Googlebot discovery paths
+foreach ([
+    '/favicon-32x32.png', '/.well-known/traffic-advice', '/sitemaps/post-sitemap.xml',
+    '/google1234567890abcdef.html', '/BingSiteAuth.xml', '/manifest.webmanifest',
+    '/android-chrome-192x192.png', '/opensearch.xml', '/comments/feed',
+] as $bp) {
+    $assert(Store::isBenignDiscoveryPath($bp) === true, "Store::isBenignDiscoveryPath protects $bp");
+}
+foreach (['/wso.php', '/backup.sql.txt', '/admin-login.php', '/aws-credentials.json'] as $np) {
+    $assert(Store::isBenignDiscoveryPath($np) === false, "Store::isBenignDiscoveryPath does not exempt $np");
+}
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }

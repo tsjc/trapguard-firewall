@@ -254,6 +254,7 @@ sub defaults {
         honeypot_marker         => '',
         honeypot_prev_marker    => '',
         honeypot_prev_until     => 0,
+        honeypot_decoy_packs    => [],
         ban_ports               => '',
         open_proxy_relay_enabled => JSON::PP::true,
         direct_ip_scan_enabled   => JSON::PP::false,

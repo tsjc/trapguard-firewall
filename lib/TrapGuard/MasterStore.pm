@@ -1925,6 +1925,23 @@ sub ingest_events {
                 next;
             }
 
+            my $rule   = _clean_str($ev->{rule}   // $ev->{reason} // 'unknown', 120) || 'unknown';
+            my $domain = _clean_str($ev->{domain} // 'omitted', 120) || 'omitted';
+            my $path   = _clean_str($ev->{path}   // '/', 300) || '/';
+            my $method = uc(_clean_str($ev->{method} // 'GET', 16)) || 'GET';
+            my $status = (defined $ev->{status} && $ev->{status} =~ /\A\d{1,3}\z/) ? int($ev->{status}) : 0;
+            my $driver = lc(_clean_str($ev->{driver} // 'unknown', 24)) || 'unknown';
+            my $ua     = _clean_str($ev->{user_agent} // '', 200);
+
+            # Never blacklist IPs solely for accessing standard search-engine / AI discovery files
+            # (/robots.txt, /sitemap*.xml, /llms.txt, /ads.txt, /favicon.ico, etc.), with zero abuse penalty
+            # (checked before protected_ip gate so legacy agents incur 0 fraud strikes).
+            if ($is_remote && is_benign_discovery_path($path) && $rule !~ /\Aquery:/i) {
+                $rejected++;
+                $reject_reasons{benign_discovery_path_skipped}++;
+                next;
+            }
+
             # Gate 3: Strict Protected-IP Veto (impossible to blacklist Cloudflare, DNS, private, crawlers, or fleet servers!)
             if ($is_remote) {
                 my ($is_prot, $prot_why) = $self->is_protected_ip($ip, remote_addr => $remote_addr, _tokens => $tokens);
@@ -1939,22 +1956,6 @@ sub ingest_events {
                     }
                     next;
                 }
-            }
-
-            my $rule   = _clean_str($ev->{rule}   // $ev->{reason} // 'unknown', 120) || 'unknown';
-            my $domain = _clean_str($ev->{domain} // 'omitted', 120) || 'omitted';
-            my $path   = _clean_str($ev->{path}   // '/', 300) || '/';
-            my $method = uc(_clean_str($ev->{method} // 'GET', 16)) || 'GET';
-            my $status = (defined $ev->{status} && $ev->{status} =~ /\A\d{1,3}\z/) ? int($ev->{status}) : 0;
-            my $driver = lc(_clean_str($ev->{driver} // 'unknown', 24)) || 'unknown';
-            my $ua     = _clean_str($ev->{user_agent} // '', 200);
-
-            # Never blacklist IPs solely for accessing standard search-engine / AI discovery files
-            # (/robots.txt, /sitemap*.xml, /llms.txt, /ads.txt, /favicon.ico, etc.), with zero abuse penalty.
-            if ($is_remote && is_benign_discovery_path($path) && $rule !~ /\Aquery:/i) {
-                $rejected++;
-                $reject_reasons{benign_discovery_path_skipped}++;
-                next;
             }
 
             # Gate 4: Genuine LogWatcher Proof + Rule Evidence Cross-Check

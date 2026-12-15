@@ -10,7 +10,7 @@ declare(strict_types=1);
 // Schedule (cPanel / Linux cron):
 //   0 2 * * * /usr/local/bin/php -q /home/trapguard/public_html/cron_sync_whitelists.php >> /home/trapguard/trapguard_data/whitelist_cron.log 2>&1
 
-if (PHP_SAPI !== 'cli') {
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg' && (!empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['REMOTE_ADDR']))) {
     http_response_code(403);
     header('Content-Type: text/plain; charset=utf-8');
     echo "CLI only\n";

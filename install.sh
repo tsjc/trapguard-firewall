@@ -590,24 +590,28 @@ if [[ -n "$MASTER_URL" ]]; then
     chmod 0600 "$CONFIG_DIR/config.json"
 fi
 "$INSTALL_PREFIX/bin/trapguard-ctl" sync-rules || \
-    echo "    Note: initial Master Rules fetch deferred (local 660+ shipped rules are active immediately)."
+    echo "    Note: initial Master Rules fetch deferred (local 720+ shipped rules are active immediately)."
+"$INSTALL_PREFIX/bin/trapguard-ctl" sync-crawlers >/dev/null 2>&1 || true
+"$INSTALL_PREFIX/bin/trapguard-ctl" sync-cloudflare >/dev/null 2>&1 || true
+"$INSTALL_PREFIX/bin/trapguard-ctl" sync-cdn >/dev/null 2>&1 || true
+"$INSTALL_PREFIX/bin/trapguard-ctl" sync-webhooks >/dev/null 2>&1 || true
 
-# Install daily Master Rules sync + weekly Crawler/Cloudflare whitelist sync + daily Auto-Update check
+# Install daily Master Rules sync + daily Search/AI/Browser/CDN/Webhook whitelist sync + daily Auto-Update check
 if [[ -d /etc/cron.d ]]; then
     JITTER_MIN="$("$PERL_BIN" -MDigest::SHA=sha256_hex -MPOSIX=uname -e 'my (undef,$h)=uname(); print 15 + (hex(substr(sha256_hex($h||"node"),0,4)) % 40)')"
     UPG_MIN="$(( (JITTER_MIN + 17) % 55 ))"
     cat > /etc/cron.d/trapguard-rules-sync <<CRON
-# TrapGuard Automated Maintenance (Rules Sync, Search/AI/CDN Whitelist Sync & Auto-Update)
+# TrapGuard Automated Maintenance (Rules Sync, Search/AI/Browser/CDN/Webhook Whitelist Sync & Auto-Update)
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ${JITTER_MIN} 0 * * * root /usr/local/sbin/trapguard-ctl sync-rules >/dev/null 2>&1
-${JITTER_MIN} 2 * * 0 root /usr/local/sbin/trapguard-ctl sync-crawlers >/dev/null 2>&1 && /usr/local/sbin/trapguard-ctl sync-cloudflare >/dev/null 2>&1
+${JITTER_MIN} 2 * * * root /usr/local/sbin/trapguard-ctl sync-all >/dev/null 2>&1
 ${UPG_MIN} 3 * * * root /usr/local/sbin/trapguard-ctl upgrade --auto >/dev/null 2>&1
 CRON
     chmod 0644 /etc/cron.d/trapguard-rules-sync
     echo "    Automated maintenance active in /etc/cron.d/trapguard-rules-sync:"
     echo "      * Daily Master Rules sync (00:${JITTER_MIN} UTC)"
-    echo "      * Weekly Search/AI Bot & Cloudflare whitelist sync (Sun 02:${JITTER_MIN} UTC)"
+    echo "      * Daily Search/AI/Browser/Cloudflare/CDN/Webhook whitelist sync (02:${JITTER_MIN} UTC)"
     echo "      * Daily SHA-256 verified Auto-Update check (03:${UPG_MIN} UTC; toggle via auto_update in config.json)"
 fi
 

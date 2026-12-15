@@ -15,7 +15,15 @@ my $cmd = shift @ARGV || 'status';
 my $opt_force  = 0;
 my $opt_new    = 0;
 my $opt_json   = 0;
-GetOptions('force' => \$opt_force, 'new-marker' => \$opt_new, 'json' => \$opt_json);
+my $opt_packs  = '';
+my $opt_all    = 0;
+GetOptions(
+    'force'      => \$opt_force,
+    'new-marker' => \$opt_new,
+    'json'       => \$opt_json,
+    'packs=s'    => \$opt_packs,
+    'all-decoys' => \$opt_all,
+);
 
 my $paths = TrapGuard::Config::default_paths();
 my $hp_paths = TrapGuard::Honeypot::default_paths();
@@ -45,16 +53,25 @@ if ($cmd eq 'install') {
         TrapGuard::Config::save_config($cfg, $paths->{config_file});
     }
 
+    my $packs;
+    if ($opt_all) {
+        $packs = ['logins', 'shells', 'files'];
+    } elsif (defined $opt_packs && $opt_packs ne '') {
+        $packs = [ grep { $_ ne '' } map { lc($_) } split(/\s*,\s*/, $opt_packs) ];
+    }
+
     my ($deployed, $skipped, $err) = TrapGuard::Honeypot::deploy(
         paths  => $hp_paths,
         config => $cfg,
         marker => $marker,
         force  => $opt_force,
+        (defined $packs ? (packs => $packs) : ()),
     );
     if ($err) { print STDERR "ERROR: $err\n"; exit 1; }
 
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
-        print "Deployed $deployed decoy login page(s) with marker '$marker'.\n";
+    my $pack_note = (defined $packs && @{$packs}) ? (' [packs: ' . join(',', @{$packs}) . ']') : '';
+    print "Deployed decoys on $deployed site(s) with marker '$marker'$pack_note.\n";
     if (@{$skipped}) {
         print "Skipped " . scalar(@{$skipped}) . " domain(s):\n";
         my %by_reason;
@@ -73,6 +90,22 @@ if ($cmd eq 'remove') {
     if ($err) { print STDERR "ERROR: $err\n"; exit 1; }
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "Removed $removed decoy page(s). $rmsg\n";
+    exit 0;
+}
+
+if ($cmd eq 'catalog') {
+    my $cat = TrapGuard::Honeypot::decoy_pack_catalog();
+    if ($opt_json) {
+        print JSON_PP()->encode($cat), "\n";
+        exit 0;
+    }
+    print "TrapGuard Decoy Pack Catalog (use --packs logins,shells,files or --all-decoys):\n";
+    for my $pk (sort keys %{$cat}) {
+        printf "  [%s] (%d files)\n", $pk, scalar(@{$cat->{$pk}});
+        for my $it (@{$cat->{$pk}}) {
+            printf "    - %-20s %s\n", $it->{file}, $it->{title};
+        }
+    }
     exit 0;
 }
 
