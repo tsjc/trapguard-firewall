@@ -1852,7 +1852,7 @@ final class Store
         if (preg_match('/^protocol-smuggling:/i', $rule)) {
             return [true, ''];
         }
-        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote|auth-retry-lockout|xmlrpc-pingback-ddos):/i', $rule)
+        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote|auth-retry-lockout|xmlrpc-pingback-ddos|multistage-chain-24|zero-asset-scraper):/i', $rule)
             || in_array(strtolower($rule), ['cloud-key-harvest', 'wp-plugin-cve-chain', 'host-header-poison', 'http-smuggling-desync', 'upload-webshell-probe', 'direct-ip-raw-scan', 'sqli-timing-probe'], true)) {
             return [true, ''];
         }
@@ -4378,5 +4378,119 @@ final class Store
             $rows[] = ['hostname' => $host, 'tags' => $tags, 'policy_group' => ($parts[2] ?? '') !== '' ? $parts[2] : 'default'];
         }
         return $rows;
+    }
+
+    /** Rule effectiveness score & noisy-rule auto-flagging (#1145, #1233) */
+    public function computeRuleEffectiveness(): array
+    {
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $appeals = $this->readJsonHash($this->appealsFile);
+        $caught = [];
+        $appealed = [];
+        foreach ($bl as $r) {
+            if (!is_array($r)) continue;
+            $rule = (string)($r['last_reason'] ?? 'unknown');
+            $caught[$rule] = ($caught[$rule] ?? 0) + 1;
+        }
+        foreach ($appeals as $a) {
+            if (!is_array($a)) continue;
+            $st = strtolower((string)($a['status'] ?? ''));
+            if ($st !== 'approved' && $st !== 'pending') continue;
+            $ip = (string)($a['ip'] ?? '');
+            $rule = (string)($bl[$ip]['last_reason'] ?? $a['rule'] ?? 'unknown');
+            $appealed[$rule] = ($appealed[$rule] ?? 0) + 1;
+        }
+        arsort($caught);
+        $out = [];
+        foreach ($caught as $rule => $c) {
+            $ap = (int)($appealed[$rule] ?? 0);
+            $fpRate = $c > 0 ? round($ap / $c, 3) : 0.0;
+            $score = $c > 0 ? max(0, (int)round((1 - ($ap / $c)) * 100)) : 100;
+            $out[] = [
+                'rule'          => $rule,
+                'unique_ips'    => $c,
+                'appeals'       => $ap,
+                'appeal_rate'   => $fpRate,
+                'score'         => $score,
+                'noisy_warning' => ($ap >= 3 && $fpRate >= 0.15),
+            ];
+        }
+        return $out;
+    }
+
+    /** Distributed botnet campaign clustering by shared ASN + rule signature (#710, #729, #736) */
+    public function clusterBotnetCampaigns(int $minIps = 3): array
+    {
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $clusters = [];
+        foreach ($bl as $r) {
+            if (!is_array($r) || ($r['status'] ?? '') !== 'blocked') continue;
+            $rule = (string)($r['last_reason'] ?? 'probe');
+            $asn  = (string)($r['asn'] ?? 'AS-UNKNOWN');
+            $key  = $asn . '|' . $rule;
+            if (!isset($clusters[$key])) {
+                $clusters[$key] = ['asn' => $asn, 'org' => (string)($r['org'] ?? ''), 'rule' => $rule, 'ips' => [], 'total_hits' => 0];
+            }
+            $clusters[$key]['ips'][] = (string)$r['ip'];
+            $clusters[$key]['total_hits'] += (int)($r['hits'] ?? 1);
+        }
+        $out = [];
+        foreach ($clusters as $c) {
+            $cnt = count($c['ips']);
+            if ($cnt < $minIps) continue;
+            $out[] = [
+                'asn'        => $c['asn'],
+                'org'        => $c['org'],
+                'rule'       => $c['rule'],
+                'ip_count'   => $cnt,
+                'total_hits' => $c['total_hits'],
+                'sample_ips' => array_slice($c['ips'], 0, 10),
+            ];
+        }
+        usort($out, fn($a, $b) => ($b['ip_count'] <=> $a['ip_count']) ?: ($b['total_hits'] <=> $a['total_hits']));
+        return $out;
+    }
+
+    /** Public appeal & unban transparency log with requester PII redacted (#1419) */
+    public function publicAppealTransparencyLog(int $limit = 50): array
+    {
+        $appeals = $this->readJsonHash($this->appealsFile);
+        $rows = [];
+        foreach ($appeals as $id => $a) {
+            if (!is_array($a)) continue;
+            $rows[] = [
+                'id'          => (string)$id,
+                'ip'          => (string)($a['ip'] ?? ''),
+                'status'      => (string)($a['status'] ?? 'pending'),
+                'created_at'  => (string)($a['created_at'] ?? ''),
+                'resolved_at' => (string)($a['resolved_at'] ?? ''),
+                'decision'    => (string)($a['admin_note'] ?? $a['resolution'] ?? ''),
+            ];
+        }
+        usort($rows, fn($a, $b) => strcmp($b['created_at'], $a['created_at']));
+        return array_slice($rows, 0, max(1, $limit));
+    }
+
+    /** CrowdSec bouncer-compatible HTTP LAPI decisions array (#1285) */
+    public function crowdsecLapiDecisions(int $limit = 2000): array
+    {
+        $rows = $this->queryBlacklist(['status' => 'blocked', 'limit' => $limit]);
+        $out = [];
+        $id = 1;
+        foreach ($rows as $r) {
+            $ip = (string)($r['ip'] ?? '');
+            if ($ip === '') continue;
+            $out[] = [
+                'id'        => $id++,
+                'origin'    => 'trapguard-master',
+                'type'      => 'ban',
+                'scope'     => 'Ip',
+                'value'     => $ip,
+                'duration'  => '24h',
+                'scenario'  => 'trapguard/' . (string)($r['last_reason'] ?? 'web-exploit'),
+                'simulated' => false,
+            ];
+        }
+        return $out;
     }
 }

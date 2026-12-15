@@ -2521,6 +2521,27 @@ sub _render_settings_tab {
     return $out;
 }
 
+# WHM Reseller scoped read-only dashboard showing only domains owned by that reseller (#564, #1360)
+sub render_reseller_scoped_dashboard {
+    my ($reseller, $owned_domains, $blocks) = @_;
+    my %dom = map { lc($_) => 1 } @{$owned_domains || []};
+    my @mine = grep { $dom{lc($_->{domain} // '')} } @{$blocks || []};
+    my $h = '<div class="tg-card"><h3>Reseller Security Summary: ' . html_escape($reseller // 'reseller') . '</h3>'
+          . '<p>Owned Domains: <strong>' . scalar(keys %dom) . '</strong> &middot; Recent Blocks: <strong>' . scalar(@mine) . '</strong></p>'
+          . '<ul>';
+    for my $b (@mine[0 .. ($#mine < 19 ? $#mine : 19)]) {
+        $h .= '<li><code>' . html_escape($b->{ip} // '') . '</code> &mdash; ' . html_escape($b->{domain} // '') . ' (' . html_escape($b->{rule} // '') . ')</li>';
+    }
+    $h .= '</ul></div>';
+    return $h;
+}
+
+# DirectAdmin user/reseller read-only security widget filtered strictly to customer domains (#395, #1359)
+sub render_directadmin_user_widget {
+    my ($username, $user_domains, $blocks) = @_;
+    return render_reseller_scoped_dashboard("DirectAdmin:$username", $user_domains, $blocks);
+}
+
 sub _render_system_tab {
     my ($st, $csrf, $action_u, $hid_auth) = @_;
     my $cfg  = $st->{config};

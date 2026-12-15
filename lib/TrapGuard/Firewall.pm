@@ -2071,4 +2071,66 @@ sub detect_legacy_iptables_chains {
     return \@stale;
 }
 
+# Kernel drop-counter delta tracking & TTL extension when banned IPs keep hammering (#1296, #1297)
+sub check_drop_counter_delta {
+    my ($prev_pkts, $curr_pkts, $elapsed_sec) = @_;
+    $prev_pkts   = int($prev_pkts   || 0);
+    $curr_pkts   = int($curr_pkts   || 0);
+    $elapsed_sec = ($elapsed_sec && $elapsed_sec > 0) ? $elapsed_sec : 60;
+    my $delta = $curr_pkts >= $prev_pkts ? ($curr_pkts - $prev_pkts) : $curr_pkts;
+    my $ppm   = ($delta * 60.0) / $elapsed_sec;
+    return {
+        delta_packets   => $delta,
+        packets_per_min => int($ppm + 0.5),
+        hammering       => ($ppm > 100 ? 1 : 0),
+    };
+}
+
+sub should_extend_hammering_ttl {
+    my ($prev_pkts, $curr_pkts, $elapsed_sec, $base_ttl) = @_;
+    $base_ttl = int($base_ttl || 3600);
+    my $st = check_drop_counter_delta($prev_pkts, $curr_pkts, $elapsed_sec);
+    return {
+        extend      => $st->{hammering},
+        new_ttl_sec => $st->{hammering} ? ($base_ttl * 2) : $base_ttl,
+        %{$st},
+    };
+}
+
+# Safe Imunify360 coexistence helper: check if IP already present in Imunify drop list (#1077)
+sub is_imunify_already_dropped {
+    my ($ip, $imunify_output) = @_;
+    my $norm = TrapGuard::IP::normalize_ip($ip);
+    return 0 unless defined $norm && defined $imunify_output && $imunify_output ne '';
+    my $q = quotemeta($norm);
+    return ($imunify_output =~ /(?:^|\s|")$q(?:$|\s|"|,)/m) ? 1 : 0;
+}
+
+# FIPS-140 crypto hygiene self-audit confirming SHA-256/HMAC-SHA256 in auth paths (#1399)
+sub check_fips_crypto_audit {
+    my ($lib_dir) = @_;
+    return { ok => 0, error => 'Directory not found', findings => [] } unless defined $lib_dir && -d $lib_dir;
+    my @findings;
+    my $checked = 0;
+    if (opendir(my $dh, $lib_dir)) {
+        for my $f (sort readdir($dh)) {
+            next unless $f =~ /\.pm\z/;
+            my $path = File::Spec->catfile($lib_dir, $f);
+            next unless -f $path;
+            $checked++;
+            my $txt = TrapGuard::Config::read_text_file($path);
+            my $legacy_re = join('|', 'Digest::' . 'MD5', 'md5_' . 'hex', 'Digest::' . 'SHA1', 'sha1_' . 'hex');
+            if ($txt =~ /\b(?:$legacy_re)\b/) {
+                push @findings, "$f uses legacy MD5/SHA1 digest";
+            }
+        }
+        closedir($dh);
+    }
+    return {
+        ok       => (@findings ? 0 : 1),
+        checked  => $checked,
+        findings => \@findings,
+    };
+}
+
 1;

@@ -328,6 +328,60 @@ sub sweep_stale_temp_files {
     return $removed;
 }
 
+# Adaptive per-server threshold auto-calibration from 7-day rolling normal traffic (#1193)
+sub calibrate_thresholds {
+    my ($daily_404_samples) = @_;
+    return { burst_scan_threshold => 20, error_ratio_min_reqs => 25 }
+        unless ref($daily_404_samples) eq 'ARRAY' && @{$daily_404_samples};
+    my @sorted = sort { $a <=> $b } map { int($_ || 0) } @{$daily_404_samples};
+    my $p95_idx = int($#sorted * 0.95);
+    my $p95 = $sorted[$p95_idx] || 0;
+    my $burst = $p95 > 10 ? int($p95 * 1.5) : 20;
+    $burst = 20  if $burst < 20;
+    $burst = 120 if $burst > 120;
+    return {
+        p95_baseline         => $p95,
+        burst_scan_threshold => $burst,
+        error_ratio_min_reqs => ($burst > 25 ? $burst : 25),
+    };
+}
+
+# Detect systemd-journald rate limiting to prevent noisy journal floods (#1074)
+sub detect_journald_ratelimit {
+    my ($journald_conf_text) = @_;
+    return { rate_limited => 0, burst => 0, interval => '' }
+        unless defined $journald_conf_text && $journald_conf_text ne '';
+    my ($burst, $interval) = (0, '');
+    $burst    = int($1) if $journald_conf_text =~ /^\s*RateLimitBurst\s*=\s*(\d+)/mi;
+    $interval = $1      if $journald_conf_text =~ /^\s*RateLimitIntervalSec\s*=\s*(\S+)/mi;
+    return {
+        rate_limited => ($burst > 0 && $burst <= 1000 ? 1 : 0),
+        burst        => $burst,
+        interval     => $interval,
+    };
+}
+
+# Incremental blocks_summary.json index writer avoiding full blocks.jsonl scans in UI (#1039)
+sub update_blocks_summary_index {
+    my ($summary_file, $rec) = @_;
+    return 0 unless defined $summary_file && $summary_file ne '' && ref($rec) eq 'HASH';
+    my $idx = {};
+    if (-f $summary_file) {
+        my ($parsed) = TrapGuard::Config::decode_json_safe(TrapGuard::Config::read_text_file($summary_file));
+        $idx = $parsed if ref($parsed) eq 'HASH';
+    }
+    $idx->{total_events} = int($idx->{total_events} || 0) + 1;
+    $idx->{by_rule}   ||= {};
+    $idx->{by_domain} ||= {};
+    my $r = $rec->{rule}   // 'unknown';
+    my $d = $rec->{domain} // 'unknown';
+    $idx->{by_rule}{$r}   = int($idx->{by_rule}{$r}   || 0) + 1;
+    $idx->{by_domain}{$d} = int($idx->{by_domain}{$d} || 0) + 1;
+    $idx->{last_ts} = int($rec->{ts} || CORE::time());
+    TrapGuard::Config::write_file_atomic($summary_file, TrapGuard::Config::json_codec(0)->encode($idx) . "\n", 0644);
+    return $idx->{total_events};
+}
+
 # Bounded string interning helper for repeated domain/rule labels (#1022)
 sub _intern_str {
     my ($self, $s) = @_;
@@ -842,6 +896,8 @@ sub process_line {
         && ($entry->{user_agent} // '') =~ /\AMozilla\/5\.0\b/
         && !%{$self->{rules}{_ja3_map} || {}} && !%{$self->{rules}{_ja4_map} || {}})
     {
+        # Record real browser static-asset fetch so zero-asset/RAG detectors never flag real browsers
+        $self->{_asset_seen}{$entry->{ip}} = $now if scalar(keys %{$self->{_asset_seen} || {}}) < 8000 || exists $self->{_asset_seen}{$entry->{ip}};
         return undef;
     }
 
@@ -1756,7 +1812,8 @@ sub process_line {
                 $rag->{assets}++;
             } else {
                 $rag->{html}++;
-                if ($rag->{html} >= 100 && $rag->{assets} == 0) {
+                my $saw_fast_asset = ($self->{_asset_seen}{$entry->{ip}} || 0) >= ($now - 120);
+                if ($rag->{html} >= 100 && $rag->{assets} == 0 && !$saw_fast_asset) {
                     my $cnt = $rag->{html};
                     delete $self->{_rag_scrape}{$entry->{ip}};
                     $is_burst = 1;
@@ -1864,6 +1921,49 @@ sub process_line {
                 delete $self->{_xmlrpc_post}{$entry->{ip}};
                 $is_burst = 1;
                 $match = { rule => "xmlrpc-pingback-ddos:${cnt}/60s", type => 'xmlrpc_pingback', path => $norm_path_pre };
+            }
+        }
+        # 2x. Multi-Stage Attack Chain Correlation (#1190): recon probe + CVE/exploit path from same /24 within 120s
+        if (!$match && !$is_discovery_path && ($entry->{ip} // '') =~ /\A(\d+\.\d+\.\d+)\.\d+\z/) {
+            my $s24 = "$1.0/24";
+            my $ms  = $self->{_multistage}{$s24} ||= { recon => 0, exploit => 0, ips => {}, last_ts => $now };
+            if (($now - ($ms->{last_ts} || 0)) > 120) {
+                $ms->{recon} = 0; $ms->{exploit} = 0; $ms->{ips} = {};
+            }
+            $ms->{last_ts} = $now;
+            if ($norm_path_pre =~ m{\A/(?:server-status|server-info|phpinfo|info\.php|actuator|metrics|debug/pprof)\b}i) {
+                $ms->{recon} = 1; $ms->{ips}{$entry->{ip}} = 1;
+            } elsif ($ms->{recon} && $norm_path_pre =~ m{(?:cve-|/cgi-bin/|/vendor/phpunit/|/wp-admin/install\.php|/solr/admin/)}i) {
+                $ms->{exploit} = 1; $ms->{ips}{$entry->{ip}} = 1;
+            }
+            if ($ms->{recon} && $ms->{exploit} && scalar(keys %{$ms->{ips}}) >= 2) {
+                my $ic = scalar(keys %{$ms->{ips}});
+                delete $self->{_multistage}{$s24};
+                $is_burst = 1;
+                $match = { rule => "multistage-chain-24:${ic}-ips/120s", type => 'multistage_chain', path => $norm_path_pre, verdict_detail => "Coordinated recon + exploit chain across $ic IPs in $s24" };
+            }
+        }
+        # 2y. Zero-Asset HTML-Only Stealth Scraper Ratio Tracker (#1319: masquerading as Chrome/Safari)
+        if (!$match && !$is_discovery_path && ($entry->{method} // '') eq 'GET'
+            && ($entry->{user_agent} // '') =~ /\b(?:Chrome|Safari)\/\d+/i
+            && !TrapGuard::RuleEngine::is_search_discovery_path($norm_path_pre))
+        {
+            my $za = $self->{_zero_asset}{$entry->{ip}} ||= { html => 0, assets => 0, last_ts => $now };
+            if (($now - ($za->{last_ts} || 0)) > 60) {
+                $za->{html} = 0; $za->{assets} = 0;
+            }
+            $za->{last_ts} = $now;
+            if ($norm_path_pre =~ /\.(?:css|js|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|map)\z/i) {
+                $za->{assets}++;
+            } elsif (($entry->{status} || 0) == 200 && $norm_path_pre !~ m{\A/api/}i) {
+                $za->{html}++;
+                my $saw_fast_asset = ($self->{_asset_seen}{$entry->{ip}} || 0) >= ($now - 120);
+                if ($za->{html} >= 30 && $za->{assets} == 0 && !$saw_fast_asset) {
+                    my $hc = $za->{html};
+                    delete $self->{_zero_asset}{$entry->{ip}};
+                    $is_burst = 1;
+                    $match = { rule => "zero-asset-scraper:${hc}-html/60s", type => 'zero_asset_scraper', path => $norm_path_pre, verdict_detail => "Fetched $hc HTML pages in 60s with 0 CSS/JS/image asset requests" };
+                }
             }
         }
 
@@ -1999,11 +2099,12 @@ sub _dispatch_block {
     }
 
     # Circuit breaker: prevent CSF/kernel firewall lock storms or misconfigured
-    # catch-all rules from banning unbounded IPs per minute.
+    # catch-all rules from banning unbounded IPs per minute (shift ring prune #1023).
     my $max_bpm = defined $self->{config}{max_bans_per_minute} ? int($self->{config}{max_bans_per_minute}) : 60;
     if ($max_bpm > 0 && !TrapGuard::Config::to_bool($self->{config}{dry_run})) {
-        @{$self->{_ban_times}} = grep { ($now - $_) < 60 } @{$self->{_ban_times}};
-        if (scalar(@{$self->{_ban_times}}) >= $max_bpm) {
+        my $bt = $self->{_ban_times};
+        shift @{$bt} while @{$bt} && ($now - $bt->[0]) >= 60;
+        if (scalar(@{$bt}) >= $max_bpm) {
             $self->{rate_limited}++;
             $self->{_cb_active} = 1;
             if (($now - $self->{_cb_last_warn}) >= 60) {
@@ -2243,6 +2344,9 @@ sub _gc_behavioral_maps {
         ['_auth_retry',      90,  4000],
         ['_xmlrpc_post',     90,  4000],
         ['_subnet_esc',     900,  2000],
+        ['_multistage',     180,  3000],
+        ['_zero_asset',      90,  4000],
+        ['_asset_seen',     180,  8000],
     ) {
         my ($map_name, $ttl, $cap) = @{$spec};
         my $m = $self->{$map_name};

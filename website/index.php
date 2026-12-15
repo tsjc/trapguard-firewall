@@ -666,6 +666,57 @@ if ($path === '/feeds/campaigns.json') {
     sendCachedBody('application/json; charset=utf-8', $body, 60, true);
 }
 
+// CrowdSec bouncer-compatible HTTP LAPI mirror (#1285)
+if ($path === '/v1/decisions' || $path === '/v1/decisions/stream') {
+    $decs = $store->crowdsecLapiDecisions(1000);
+    $payload = ($path === '/v1/decisions/stream')
+        ? ['new' => $decs, 'deleted' => []]
+        : $decs;
+    sendCachedBody('application/json; charset=utf-8', json_encode($payload, JSON_UNESCAPED_SLASHES) . "\n", 60, true);
+}
+
+// Public rule-change RSS feed (#946)
+if ($path === '/feeds/rules-changelog.xml') {
+    [, $rmeta] = $store->getMasterRules();
+    $esc = fn(string $s): string => htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+    $ver = (string)($rmeta['version'] ?? '7.2.0');
+    $cnt = (int)($rmeta['rule_count'] ?? 0);
+    $upd = (string)($rmeta['updated_at'] ?? gmdate('Y-m-d\TH:i:s\Z'));
+    $xml = '<?xml version="1.0" encoding="UTF-8"?>' . "\n<rss version=\"2.0\"><channel>\n"
+         . '<title>' . $esc("$siteName — Master Rules Changelog") . "</title>\n"
+         . '<link>' . $esc($pubUrl . '/rules') . "</link>\n"
+         . "<description>Updates to TrapGuard Master Rules signatures.</description>\n"
+         . '<item><title>' . $esc("Master Ruleset $ver ($cnt active rules)") . '</title>'
+         . '<link>' . $esc($pubUrl . '/rules') . '</link>'
+         . '<guid>' . $esc($pubUrl . '/rules#' . $ver . '-' . $cnt) . '</guid>'
+         . '<description>' . $esc("Updated $upd — $cnt verified zero-FP rules active.") . "</description></item>\n"
+         . "</channel></rss>\n";
+    sendCachedBody('application/rss+xml; charset=utf-8', $xml, 300, true);
+}
+
+// Public appeal/unban transparency log (PII redacted, #1419)
+if ($path === '/api/appeals-log') {
+    $log = $store->publicAppealTransparencyLog(100);
+    sendCachedBody('application/json; charset=utf-8', json_encode(['service' => $siteName, 'count' => count($log), 'decisions' => $log], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", 60, true);
+}
+
+// Fleet rule effectiveness & false-appeal telemetry (#1145, #1233)
+if ($path === '/api/rule-effectiveness') {
+    $eff = $store->computeRuleEffectiveness(30);
+    sendCachedBody('application/json; charset=utf-8', json_encode(['service' => $siteName, 'count' => count($eff), 'rules' => $eff], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", 120, true);
+}
+
+// Distributed botnet campaign clustering (#710, #729, #736)
+if ($path === '/api/botnet-campaigns') {
+    $bot = $store->clusterBotnetCampaigns(3);
+    sendCachedBody('application/json; charset=utf-8', json_encode(['service' => $siteName, 'count' => count($bot), 'clusters' => $bot], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", 120, true);
+}
+
+// Public benchmark comparison & ROI calculator (#932, #936, #1475)
+if ($path === '/benchmarks') {
+    sendHtml(200, PortalViews::renderBenchmarksPage($store, $pubUrl, $siteName));
+}
+
 if ($path === '/api/cf-check') {
     $viaCf = !empty($_SERVER['HTTP_CF_CONNECTING_IP']) || !empty($_SERVER['HTTP_CF_RAY']);
     sendJson(200, [

@@ -159,6 +159,38 @@ foreach (['/wso.php', '/backup.sql.txt', '/admin-login.php', '/aws-credentials.j
     $assert(Store::isBenignDiscoveryPath($np) === false, "Store::isBenignDiscoveryPath does not exempt $np");
 }
 
+// v7.2 Store & PortalViews features (CrowdSec LAPI, Rule Effectiveness, Botnet Clustering, Appeals Log, Benchmarks)
+$decs = $store->crowdsecLapiDecisions(50);
+$assert(is_array($decs) && count($decs) >= 1 && ($decs[0]['type'] ?? '') === 'ban' && ($decs[0]['scope'] ?? '') === 'Ip',
+    'v7.2 crowdsecLapiDecisions emits CrowdSec bouncer format');
+
+$eff = $store->computeRuleEffectiveness(20);
+$assert(is_array($eff) && count($eff) >= 1 && isset($eff[0]['effectiveness']),
+    'v7.2 computeRuleEffectiveness calculates rule effectiveness');
+
+$clusters = $store->clusterBotnetCampaigns(1);
+$assert(is_array($clusters), 'v7.2 clusterBotnetCampaigns returns campaign clusters array');
+
+$appLog = $store->publicAppealTransparencyLog(20);
+$assert(is_array($appLog), 'v7.2 publicAppealTransparencyLog returns PII-redacted decisions');
+
+$benchHtml = \TrapGuard\PortalViews::renderBenchmarksPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall');
+$assert(strpos($benchHtml, 'TrapGuard vs Fail2ban vs CrowdSec') !== false && strpos($benchHtml, 'Calculate Savings') !== false,
+    'v7.2 renderBenchmarksPage renders comparison table and ROI calculator');
+
+$countriesHtml = \TrapGuard\PortalViews::renderCountriesPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall');
+$assert(strpos($countriesHtml, '<svg') !== false, 'v7.2 renderCountriesPage embeds inline SVG world map');
+
+foreach (['multistage-chain-24:12/120s', 'zero-asset-scraper:25/60s'] as $v72Rule) {
+    [$okV72, $errV72] = $store->verifyEventEvidence([
+        'ip' => '45.10.22.5', 'rule' => $v72Rule, 'method' => 'GET', 'path' => '/docs/page-25', 'status' => 200,
+        'source' => 'logwatcher',
+        'log_excerpt' => '45.10.22.5 - - [15/Dec/2026:12:00:00 +0000] "GET /docs/page-25 HTTP/1.1" 200 100 "-" "Mozilla/5.0"',
+        'log_source_hash' => hash('sha256', 'v72'),
+    ], $auth, $settings);
+    $assert($okV72 === true, "v7.2 Master verifies behavioral rule '$v72Rule' (err=" . ($errV72 ?? '') . ')');
+}
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }

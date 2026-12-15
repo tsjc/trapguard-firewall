@@ -1706,4 +1706,52 @@ sub active_staged_rules {
     return \@out;
 }
 
+# Verify SHA-256 checksum of an external community rule pack (#1123)
+sub verify_rule_feed_sha256 {
+    my ($content, $expected_hex) = @_;
+    require Digest::SHA;
+    return { ok => 0, error => 'Missing expected SHA-256 digest' }
+        unless defined $expected_hex && $expected_hex =~ /\A[0-9a-fA-F]{64}\z/;
+    my $actual = Digest::SHA::sha256_hex(defined $content ? $content : '');
+    my $ok = (lc($actual) eq lc($expected_hex)) ? 1 : 0;
+    return { ok => $ok, actual => $actual, expected => lc($expected_hex) };
+}
+
+# ReDoS worst-case latency guard verifying every compiled rule finishes under threshold (#988)
+sub check_redos_latency {
+    my ($self, %opts) = @_;
+    require Time::HiRes;
+    my $max_ms = defined $opts{max_ms} ? $opts{max_ms} : 0.5;
+    my $adversarial_path  = '/' . ('a' x 120) . '/' . ('b' x 120) . '?' . ('x=1&' x 40) . ('../' x 20);
+    my $adversarial_ua    = 'Mozilla/5.0 (' . ('compat/' x 40) . ') ' . ('A' x 180);
+    my @all = (
+        @{$self->{_rules} || []},
+        @{$self->{_query_rules} || []},
+        @{$self->{_ua_rules} || []},
+        @{$self->{_scoped_rules} || []},
+    );
+    my @slow;
+    my $checked = 0;
+    for my $r (@all) {
+        next unless defined $r->{regex};
+        $checked++;
+        my $t0 = Time::HiRes::time();
+        if (($r->{type} // '') eq 'user_agent') {
+            my $m = ($adversarial_ua =~ $r->{regex});
+        } else {
+            my $m = ($adversarial_path =~ $r->{regex});
+        }
+        my $ms = (Time::HiRes::time() - $t0) * 1000.0;
+        if ($ms > $max_ms) {
+            push @slow, { rule => ($r->{raw} // ''), ms => sprintf('%.3f', $ms) + 0 };
+        }
+    }
+    return {
+        ok      => (@slow ? 0 : 1),
+        checked => $checked,
+        max_ms  => $max_ms,
+        slow    => \@slow,
+    };
+}
+
 1;

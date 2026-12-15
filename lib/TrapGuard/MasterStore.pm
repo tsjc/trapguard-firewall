@@ -1536,7 +1536,7 @@ sub verify_event_evidence {
     if ($rule =~ /\Aprotocol-smuggling:/i) {
         return (1, '');
     }
-    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote|auth-retry-lockout|xmlrpc-pingback-ddos):/i
+    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote|auth-retry-lockout|xmlrpc-pingback-ddos|multistage-chain-24|zero-asset-scraper):/i
         || lc($rule) eq 'cloud-key-harvest' || lc($rule) eq 'wp-plugin-cve-chain' || lc($rule) eq 'host-header-poison' || lc($rule) eq 'http-smuggling-desync' || lc($rule) eq 'upload-webshell-probe' || lc($rule) eq 'direct-ip-raw-scan' || lc($rule) eq 'sqli-timing-probe') {
         return (1, '');
     }
@@ -3131,6 +3131,91 @@ sub verify_signed_payload {
         $diff |= ord(substr($expected, $i, 1)) ^ ord(substr($given, $i, 1));
     }
     return $diff == 0 ? 1 : 0;
+}
+
+# Rule effectiveness score (unique attacker IPs caught vs false-appeal rate) & noisy-rule flag (#1145, #1233)
+sub compute_rule_effectiveness {
+    my ($self) = @_;
+    my $bl = $self->_read_json_hash($self->{blacklist_file});
+    my $appeals = $self->_read_json_hash($self->{appeals_file});
+    my (%caught, %appealed);
+    for my $r (values %{$bl}) {
+        next unless ref($r) eq 'HASH';
+        my $rule = $r->{last_reason} || 'unknown';
+        $caught{$rule}++;
+    }
+    for my $a (values %{$appeals}) {
+        next unless ref($a) eq 'HASH';
+        my $ip = $a->{ip} // '';
+        my $rule = (ref($bl->{$ip}) eq 'HASH' && $bl->{$ip}{last_reason}) ? $bl->{$ip}{last_reason} : ($a->{rule} || 'unknown');
+        $appealed{$rule}++ if ($a->{status} // '') =~ /\A(?:approved|pending)\z/i;
+    }
+    my @out;
+    for my $rule (sort { $caught{$b} <=> $caught{$a} || $a cmp $b } keys %caught) {
+        my $c = $caught{$rule} || 0;
+        my $ap = $appealed{$rule} || 0;
+        my $fp_rate = $c > 0 ? sprintf('%.3f', $ap / $c) + 0 : 0;
+        my $score = $c > 0 ? int((1 - ($ap / $c)) * 100 + 0.5) : 100;
+        $score = 0 if $score < 0;
+        push @out, {
+            rule          => $rule,
+            unique_ips    => $c,
+            appeals       => $ap,
+            appeal_rate   => $fp_rate,
+            score         => $score,
+            noisy_warning => ($ap >= 3 && $fp_rate >= 0.15) ? 1 : 0,
+        };
+    }
+    return \@out;
+}
+
+# Low-and-slow distributed botnet campaign clustering linking rotating IPs sharing rule + ASN (#710, #729, #736)
+sub cluster_botnet_campaigns {
+    my ($self, $min_ips) = @_;
+    $min_ips ||= 3;
+    my $bl = $self->_read_json_hash($self->{blacklist_file});
+    my %clusters;
+    for my $r (values %{$bl}) {
+        next unless ref($r) eq 'HASH' && ($r->{status} // '') eq 'blocked';
+        my $rule = $r->{last_reason} || 'probe';
+        my $asn  = $r->{asn} || 'AS-UNKNOWN';
+        my $key  = "$asn|$rule";
+        my $c = $clusters{$key} ||= { asn => $asn, org => ($r->{org} || ''), rule => $rule, ips => [], total_hits => 0 };
+        push @{$c->{ips}}, $r->{ip};
+        $c->{total_hits} += int($r->{hits} || 1);
+    }
+    my @out;
+    for my $c (values %clusters) {
+        next if scalar(@{$c->{ips}}) < $min_ips;
+        $c->{ip_count} = scalar(@{$c->{ips}});
+        $c->{sample_ips} = [ @{$c->{ips}}[0 .. ($c->{ip_count} > 10 ? 9 : $c->{ip_count} - 1)] ];
+        delete $c->{ips};
+        push @out, $c;
+    }
+    @out = sort { $b->{ip_count} <=> $a->{ip_count} || $b->{total_hits} <=> $a->{total_hits} } @out;
+    return \@out;
+}
+
+# Public appeal & unban transparency log with requester PII redacted (#1419)
+sub public_appeal_transparency_log {
+    my ($self, $limit) = @_;
+    $limit ||= 50;
+    my $appeals = $self->_read_json_hash($self->{appeals_file});
+    my @rows;
+    for my $id (keys %{$appeals}) {
+        my $a = $appeals->{$id};
+        next unless ref($a) eq 'HASH';
+        push @rows, {
+            id          => $id,
+            ip          => ($a->{ip} // ''),
+            status      => ($a->{status} // 'pending'),
+            created_at  => ($a->{created_at} // ''),
+            resolved_at => ($a->{resolved_at} // ''),
+            decision    => ($a->{admin_note} // $a->{resolution} // ''),
+        };
+    }
+    @rows = sort { ($b->{created_at} // '') cmp ($a->{created_at} // '') } @rows;
+    return [ @rows[0 .. ($#rows < $limit - 1 ? $#rows : $limit - 1)] ];
 }
 
 1;

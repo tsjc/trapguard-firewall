@@ -2565,6 +2565,42 @@ if ($cmd eq 'sync-all') {
     exit 0;
 }
 
+if ($cmd eq 'fips-audit') {
+    my $res = TrapGuard::Firewall::check_fips_crypto_audit(
+        File::Spec->catdir($RealBin, '..', 'lib', 'TrapGuard')
+    );
+    print TrapGuard::Config::json_codec(1)->encode($res);
+    exit($res->{ok} ? 0 : 1);
+}
+
+if ($cmd eq 'redos-check') {
+    my $max_ms = 5.0;
+    GetOptionsFromArray(\@ARGV, 'max-ms=f' => \$max_ms);
+    my $raw = TrapGuard::Config::read_text_file($paths->{rules_file});
+    my $mr  = TrapGuard::Config::read_text_file($paths->{master_rules_file});
+    my $eng = TrapGuard::RuleEngine->new(rules_text => "$raw\n$mr");
+    my $res = $eng->check_redos_latency(max_ms => $max_ms);
+    printf "ReDoS audit: %d regexes tested | slow=%d | max=%.2fms | status=%s\n",
+        $res->{checked}, scalar(@{$res->{slow} || []}), $res->{max_ms}, ($res->{ok} ? 'PASS' : 'FAIL');
+    exit($res->{ok} ? 0 : 1);
+}
+
+if ($cmd eq 'calibrate') {
+    my $days = 7;
+    GetOptionsFromArray(\@ARGV, 'days=i' => \$days);
+    require TrapGuard::Daemon;
+    my $hist = TrapGuard::CSF::read_history(File::Spec->catfile($paths->{data_dir}, 'blocks.jsonl'), limit => 5000);
+    my %by_day;
+    for my $r (@{$hist}) {
+        my $d = substr($r->{iso_time} // '', 0, 10) || 'today';
+        $by_day{$d}++;
+    }
+    my @counts = values %by_day;
+    my $cal = TrapGuard::Daemon::calibrate_thresholds(\@counts);
+    print TrapGuard::Config::json_codec(1)->encode($cal);
+    exit 0;
+}
+
 if ($cmd eq 'config-drift') {
     require Digest::SHA;
     my ($record, $as_json) = (0, 0);

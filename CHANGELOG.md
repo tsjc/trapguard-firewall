@@ -1,5 +1,14 @@
 # Changelog
 
+## v7.2.0 — 2026-12-15 ("CrowdSec LAPI Mirror, Botnet Clustering, Rule Effectiveness, ReDoS/FIPS Audits & Zero-FP Honeypot Packs")
+
+### Detection, Performance & Hardening
+- **Behavioral Detectors & Calibration (`lib/TrapGuard/Daemon.pm`):** Added multi-stage `/24` recon-to-CVE attack-chain correlation (`multistage-chain-24`), zero-asset HTML-only stealth scraper detection (`zero-asset-scraper`, respecting `is_search_discovery_path`), 7-day rolling threshold auto-calibration (`calibrate_thresholds`), `systemd-journald` rate-limit detection (`detect_journald_ratelimit`), incremental `blocks_summary.json` index (`update_blocks_summary_index`), and O(1) `shift`-pruned `_ban_times` circuit breaker.
+- **Security & Firewall Audits (`lib/TrapGuard/RuleEngine.pm`, `lib/TrapGuard/Firewall.pm`, `bin/trapguard-ctl`):** Added SHA-256 signed rule-feed verifier (`verify_rule_feed_sha256`), ReDoS worst-case latency benchmark (`check_redos_latency` + `trapguard-ctl redos-check`), FIPS-140 zero-MD5/SHA1 auth audit (`check_fips_crypto_audit` + `trapguard-ctl fips-audit`), kernel drop-counter hammering TTL extension (`check_drop_counter_delta` / `should_extend_hammering_ttl`), Imunify360 duplicate-drop coexistence check (`is_imunify_already_dropped`), and `trapguard-ctl calibrate`.
+- **Master Portal, CrowdSec LAPI & Transparency (`website/index.php`, `website/lib/Store.php`, `website/lib/PortalViews.php`, `lib/TrapGuard/MasterStore.pm`, `lib/TrapGuard/UI.pm`):** Added CrowdSec bouncer-compatible `/v1/decisions` & `/v1/decisions/stream` HTTP LAPI mirror, `/feeds/rules-changelog.xml` RSS feed, `/api/appeals-log` PII-redacted appeal transparency log, `/api/rule-effectiveness`, `/api/botnet-campaigns`, `/benchmarks` comparison & interactive ROI calculator page, inline SVG world choropleth on `/countries`, and WHM Reseller / DirectAdmin User scoped dashboards (`UI.pm`).
+- **Release Hygiene & Integrations:** Added `scripts/verify-release.pl`, `scripts/dr-gameday-drill.sh`, `scripts/export-academic-dataset.pl`, `integrations/cloudflare/turnstile-challenge.js`, `integrations/cpanel-hooks/prekillacct-cleanup.sh`, and `docs/audits/2026-SECURITY-AUDIT.md`.
+- **49 Automated TAP Test Suites (2,060+ assertions passing); 1,210+ / 1,500 roadmap items completed.**
+
 ## v7.1.0 — 2026-12-14 ("Performance Engine, Perl/PHP Parity, Rule Audit Trail, World SVG Map & Security Hardening")
 
 ### Performance, Parsers & Behavioral Security
