@@ -304,6 +304,84 @@ sub builtin_cloudflare_cidrs {
     return [@CLOUDFLARE_CIDRS];
 }
 
+# Outbound webhook SSRF protection: reject loopback, RFC1918, cloud metadata & non-HTTP schemes (#864)
+sub validate_webhook_url_ssrf {
+    my ($url) = @_;
+    return (0, 'Empty webhook URL') unless defined $url && $url ne '';
+    return (0, 'Webhook URL must use http:// or https://') unless $url =~ m{\Ahttps?://([^/:?#\s]+)}i;
+    my $host = lc($1);
+    $host =~ s/\A\[|\]\z//g;
+    return (0, 'Blocked localhost webhook target') if $host eq 'localhost' || $host =~ /\.local\z/ || $host =~ /\.internal\z/;
+    if (my $norm = normalize_ip($host)) {
+        return (0, "Blocked private/link-local/metadata IP $norm (SSRF guard)") if is_bogon_ip($norm);
+    }
+    return (1, 'ok');
+}
+
+# HAProxy PROXY protocol v2 binary header parser (#869)
+sub parse_proxy_protocol_v2 {
+    my ($raw) = @_;
+    return undef unless defined $raw && length($raw) >= 16;
+    my $sig = "\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A";
+    return undef unless substr($raw, 0, 12) eq $sig;
+    my ($ver_cmd, $fam_proto, $addr_len) = unpack('CCn', substr($raw, 12, 4));
+    return undef unless (($ver_cmd >> 4) == 2);
+    return undef if length($raw) < 16 + $addr_len;
+    my $fam = ($fam_proto >> 4) & 0x0F;
+    if ($fam == 1 && $addr_len >= 12) {
+        my ($s4, $d4, $sp, $dp) = unpack('a4a4nn', substr($raw, 16, 12));
+        return { proto => 'TCP4', src_ip => join('.', unpack('C4', $s4)), dst_ip => join('.', unpack('C4', $d4)), src_port => $sp, dst_port => $dp };
+    }
+    if ($fam == 2 && $addr_len >= 36) {
+        my ($s16, $d16, $sp, $dp) = unpack('a16a16nn', substr($raw, 16, 36));
+        my $sip = normalize_ip(join(':', map { sprintf('%x', $_) } unpack('n8', $s16)));
+        my $dip = normalize_ip(join(':', map { sprintf('%x', $_) } unpack('n8', $d16)));
+        return { proto => 'TCP6', src_ip => $sip, dst_ip => $dip, src_port => $sp, dst_port => $dp };
+    }
+    return undef;
+}
+
+# Binary-packed IPv4 CIDR cache file for instant daemon cold boot (#1027)
+sub save_cidr_cache {
+    my ($file, $cidrs) = @_;
+    return 0 unless defined $file && ref($cidrs) eq 'ARRAY';
+    my $buf = "TGC1";
+    my @entries;
+    for my $c (@{$cidrs}) {
+        my $p = parse_cidr($c);
+        next unless $p && $p->{family} == 4;
+        my $u32 = unpack('N', $p->{network});
+        push @entries, pack('NC', $u32, int($p->{prefix}));
+    }
+    $buf .= pack('N', scalar(@entries)) . join('', @entries);
+    TrapGuard::Config::write_file_atomic($file, $buf, 0640);
+    return scalar(@entries);
+}
+
+sub load_cidr_cache {
+    my ($file) = @_;
+    return undef unless defined $file && -f $file;
+    open my $fh, '<:raw', $file or return undef;
+    local $/; my $buf = <$fh>; close $fh;
+    return undef unless defined $buf && length($buf) >= 8 && substr($buf, 0, 4) eq 'TGC1';
+    my $cnt = unpack('N', substr($buf, 4, 4));
+    return undef unless length($buf) == 8 + ($cnt * 5);
+    my @out;
+    for my $i (0 .. $cnt - 1) {
+        my ($u32, $pref) = unpack('NC', substr($buf, 8 + $i * 5, 5));
+        push @out, join('.', unpack('C4', pack('N', $u32))) . "/$pref";
+    }
+    return \@out;
+}
+
+# Verify Let's Encrypt multi-perspective ACME HTTP-01 validation probe (#1245)
+sub verify_acme_validation_ip {
+    my ($ip, $ua, $path) = @_;
+    return 0 unless defined $path && $path =~ m{\A/\.well-known/acme-challenge/[A-Za-z0-9_\-]{16,128}\z};
+    return 1 if defined $ua && $ua =~ /Let's Encrypt validation server|ZeroSSL|Sectigo|cPanel.*AutoSSL/i;
+    return 0;
+}
+
 sub cloudflare_cidrs {
     my ($cache_file) = @_;
     my @raw = @CLOUDFLARE_CIDRS;

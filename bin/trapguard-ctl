@@ -2812,6 +2812,48 @@ if ($cmd eq 'rotate-token') {
     exit 0;
 }
 
+if ($cmd eq 'safety-digest') {
+    my $as_json = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $st  = TrapGuard::UI::daemon_status($paths);
+    my $stats = TrapGuard::CSF::compute_stats($paths->{history_file});
+    my $shield = TrapGuard::UI::safety_shield_score($cfg, undef);
+    my $out = {
+        generated_at       => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
+        safety_shield_pct  => $shield,
+        protected_skips    => int($st->{telemetry}{protected_skips} || 0),
+        blocked_24h        => int($stats->{blocked_24h} || 0),
+        blocked_7d         => int($stats->{blocked_7d}  || 0),
+        zero_fp_healthy    => ($shield >= 85 ? JSON::PP::true : JSON::PP::false),
+    };
+    if ($as_json) { print TrapGuard::Config::json_codec(1)->encode($out); exit 0; }
+    printf "TrapGuard Weekly Safety Digest (%s)\n  Safety Shield : %d%%\n  Protected Skips: %d\n  Blocked (24h/7d): %d / %d\n",
+        $out->{generated_at}, $out->{safety_shield_pct}, $out->{protected_skips}, $out->{blocked_24h}, $out->{blocked_7d};
+    exit 0;
+}
+
+if ($cmd eq 'c2-audit') {
+    my $as_json = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    require TrapGuard::Daemon;
+    my $hist = TrapGuard::CSF::read_history($paths->{history_file}, limit => 5000);
+    my %seen; my @bad = grep { defined $_ && $_ ne '' && !$seen{$_}++ } map { $_->{ip} } @{$hist};
+    my $ss_out = `ss -tunap 2>/dev/null` // '';
+    my $hits = TrapGuard::Daemon::detect_outbound_c2_beacons($ss_out, \@bad);
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode({ checked_bad_ips => scalar(@bad), hits => $hits });
+        exit(@{$hits} ? 2 : 0);
+    }
+    if (@{$hits}) {
+        print "WARNING: Detected " . scalar(@{$hits}) . " outbound connection(s) to blocked IPs:\n";
+        print "  - $_->{remote_ip}: $_->{line}\n" for @{$hits};
+        exit 2;
+    }
+    print "OK: 0 outbound web-worker connections to known blocked IPs (checked " . scalar(@bad) . " IPs).\n";
+    exit 0;
+}
+
 if ($cmd eq 'reload') {
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "$rmsg\n";

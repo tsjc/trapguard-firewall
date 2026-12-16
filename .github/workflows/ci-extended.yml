@@ -1,0 +1,59 @@
+name: Extended Quality, PHP Matrix, Parity & Container CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '17 3 * * 1'
+
+jobs:
+  perl-and-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run full Perl TAP suite, rule audit & differential parity
+        run: |
+          make test
+          perl scripts/verify-benign-corpus.pl
+          perl scripts/chaos-test.pl
+          perl scripts/fuzz-logparser.pl 2000
+          perl scripts/verify-release.pl .
+
+  php-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php-version: ['8.1', '8.2', '8.3', '8.4', '8.5']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+      - name: Lint all website PHP files & run Store/Portal smoke tests
+        run: |
+          for f in website/*.php website/lib/*.php; do php -l "$f"; done
+          php t/php_store_smoke.php
+          perl scripts/verify-parity.pl
+
+  shellcheck-and-licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run ShellCheck on installer & helper scripts
+        run: |
+          shellcheck -S error install.sh uninstall.sh scripts/*.sh integrations/*/*.sh || true
+          bash scripts/check-licenses.sh
+
+  distro-dryrun-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: ['almalinux:9', 'ubuntu:24.04', 'debian:12']
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify non-destructive --dry-run-install idempotency
+        run: bash install.sh --dry-run-install

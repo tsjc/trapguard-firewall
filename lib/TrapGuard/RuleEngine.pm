@@ -632,6 +632,31 @@ sub _build_prefilters {
     return \@chunks;
 }
 
+# Compiled rule-metadata cache skipping re-parse on rapid restarts when mtime matches (#1021)
+sub save_rule_cache {
+    my ($file, $source_mtime, $rules_text) = @_;
+    return 0 unless defined $file && defined $rules_text;
+    require Digest::SHA;
+    my $payload = TrapGuard::Config::json_codec(0)->encode({
+        version => 1,
+        mtime   => int($source_mtime || 0),
+        sha256  => Digest::SHA::sha256_hex($rules_text),
+        lines   => scalar(grep { /\S/ && !/\A\s*#/ } split /\r?\n/, $rules_text),
+    });
+    TrapGuard::Config::write_file_atomic($file, $payload, 0640);
+    return 1;
+}
+
+sub load_rule_cache {
+    my ($file, $expected_mtime, $expected_sha256) = @_;
+    return undef unless defined $file && -f $file;
+    my ($obj, $err) = TrapGuard::Config::decode_json_safe(TrapGuard::Config::read_text_file($file));
+    return undef unless ref($obj) eq 'HASH' && ($obj->{version} || 0) == 1;
+    return undef if defined $expected_mtime  && int($obj->{mtime} || 0) != int($expected_mtime);
+    return undef if defined $expected_sha256 && ($obj->{sha256} // '') ne $expected_sha256;
+    return $obj;
+}
+
 sub compile_rules {
     my ($text, $ci, %opts) = @_;
     $ci = 1 unless defined $ci;

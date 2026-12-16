@@ -71,6 +71,29 @@ sub new {
     }, $class;
 }
 
+# mTLS client-certificate SSL_options builder for enterprise fleet nodes (#244)
+sub build_mtls_ssl_options {
+    my ($cfg) = @_;
+    return {} unless ref($cfg) eq 'HASH';
+    my %ssl;
+    $ssl{SSL_ca_file}   = $cfg->{mtls_ca_file}   if defined $cfg->{mtls_ca_file}   && $cfg->{mtls_ca_file}   ne '' && -r $cfg->{mtls_ca_file};
+    $ssl{SSL_cert_file} = $cfg->{mtls_cert_file} if defined $cfg->{mtls_cert_file} && $cfg->{mtls_cert_file} ne '' && -r $cfg->{mtls_cert_file};
+    $ssl{SSL_key_file}  = $cfg->{mtls_key_file}  if defined $cfg->{mtls_key_file}  && $cfg->{mtls_key_file}  ne '' && -r $cfg->{mtls_key_file};
+    return \%ssl;
+}
+
+# Extract Master-echoed outbound NAT gateway IP for automatic self-protection (#541)
+sub extract_nat_egress_ip {
+    my ($resp) = @_;
+    return undef unless ref($resp) eq 'HASH';
+    for my $k (qw(egress_ip remote_ip client_ip server_ip)) {
+        next unless defined $resp->{$k} && $resp->{$k} ne '';
+        my $norm = TrapGuard::IP::normalize_ip($resp->{$k});
+        return $norm if defined $norm && !TrapGuard::IP::is_bogon_ip($norm);
+    }
+    return undef;
+}
+
 sub _rand_nonce {
     my $hex = '';
     if (open my $ur, '<', '/dev/urandom') {

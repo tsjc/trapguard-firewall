@@ -1536,8 +1536,8 @@ sub verify_event_evidence {
     if ($rule =~ /\Aprotocol-smuggling:/i) {
         return (1, '');
     }
-    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote|auth-retry-lockout|xmlrpc-pingback-ddos|multistage-chain-24|zero-asset-scraper):/i
-        || lc($rule) eq 'cloud-key-harvest' || lc($rule) eq 'wp-plugin-cve-chain' || lc($rule) eq 'host-header-poison' || lc($rule) eq 'http-smuggling-desync' || lc($rule) eq 'upload-webshell-probe' || lc($rule) eq 'direct-ip-raw-scan' || lc($rule) eq 'sqli-timing-probe') {
+    if ($rule =~ /\A(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote|auth-retry-lockout|xmlrpc-pingback-ddos|multistage-chain-24|zero-asset-scraper|ssr-middleware-bypass|ai-agent-retry-loop):/i
+        || lc($rule) eq 'cloud-key-harvest' || lc($rule) eq 'wp-plugin-cve-chain' || lc($rule) eq 'host-header-poison' || lc($rule) eq 'http-smuggling-desync' || lc($rule) eq 'upload-webshell-probe' || lc($rule) eq 'direct-ip-raw-scan' || lc($rule) eq 'sqli-timing-probe' || lc($rule) eq 'ssr-middleware-bypass') {
         return (1, '');
     }
     if (lc($rule) eq 'session-fixation-query') {
@@ -3216,6 +3216,90 @@ sub public_appeal_transparency_log {
     }
     @rows = sort { ($b->{created_at} // '') cmp ($a->{created_at} // '') } @rows;
     return [ @rows[0 .. ($#rows < $limit - 1 ? $#rows : $limit - 1)] ];
+}
+
+# Attacker dwell-time & persistence scoring across 30/90-day windows (#730)
+sub compute_attacker_dwell_score {
+    my ($record, $now) = @_;
+    return { dwell_days => 0, persistence_score => 0, tier => 'transient' } unless ref($record) eq 'HASH';
+    $now ||= CORE::time();
+    my $first = int($record->{first_ts} || $now);
+    my $last  = int($record->{last_ts}  || $first);
+    my $span  = $last > $first ? ($last - $first) : 0;
+    my $days  = sprintf('%.1f', $span / 86400);
+    my $hits  = int($record->{hits} || $record->{hit_count} || 1);
+    my $score = int(($days >= 90 ? 50 : ($days / 90) * 50) + ($hits >= 100 ? 50 : ($hits / 100) * 50));
+    $score = 100 if $score > 100;
+    my $tier = $score >= 75 ? 'chronic' : ($score >= 40 ? 'persistent' : 'transient');
+    return { dwell_days => 0 + $days, persistence_score => $score, tier => $tier };
+}
+
+# Server tagging & tag-based filtering (#768)
+sub filter_servers_by_tag {
+    my ($nodes_hash, $tag) = @_;
+    return [] unless ref($nodes_hash) eq 'HASH' && defined $tag && $tag ne '';
+    my $want = lc($tag);
+    my @out;
+    for my $id (sort keys %{$nodes_hash}) {
+        my $n = $nodes_hash->{$id};
+        next unless ref($n) eq 'HASH';
+        my $tags = ref($n->{tags}) eq 'ARRAY' ? $n->{tags} : [];
+        if (grep { lc($_ // '') eq $want } @{$tags}) {
+            push @out, { id => $id, %{$n} };
+        }
+    }
+    return \@out;
+}
+
+# Fleet-wide honeypot marker audit ensuring zero marker reuse across servers (#793)
+sub audit_honeypot_marker_uniqueness {
+    my ($nodes_hash) = @_;
+    return { ok => 1, duplicates => [] } unless ref($nodes_hash) eq 'HASH';
+    my %seen;
+    for my $id (sort keys %{$nodes_hash}) {
+        my $m = $nodes_hash->{$id}{honeypot_marker} // '';
+        next if $m eq '';
+        push @{$seen{$m}}, $id;
+    }
+    my @dups = map { { marker => $_, servers => $seen{$_} } } grep { @{$seen{$_}} > 1 } sort keys %seen;
+    return { ok => (@dups ? 0 : 1), duplicates => \@dups };
+}
+
+# Server OS & kernel EOL advisory checker (#794)
+sub check_os_eol_advisory {
+    my ($os_string) = @_;
+    my $s = lc($os_string // '');
+    return { eol => 1, advisory => 'CentOS 7/8 reached EOL; migrate to AlmaLinux 9 or Rocky 9' } if $s =~ /centos\s*(?:linux\s*)?[678]\b/;
+    return { eol => 1, advisory => 'Ubuntu 18.04/20.04 standard support ended; upgrade to 22.04/24.04 LTS' } if $s =~ /ubuntu\s*(?:16|18|20)\.04/;
+    return { eol => 1, advisory => 'Debian 10/11 LTS approaching/past EOL; upgrade to Debian 12+' } if $s =~ /debian\s*(?:9|10)\b/;
+    return { eol => 0, advisory => '' };
+}
+
+# Automated Master Rules rollback decision if fleet ban rate spikes >500% within 5m (#771)
+sub should_auto_rollback_rules {
+    my ($baseline_5m, $current_5m, $multiplier) = @_;
+    $multiplier ||= 5.0;
+    my $base = int($baseline_5m || 0);
+    my $cur  = int($current_5m  || 0);
+    return 0 if $base < 10;
+    return ($cur >= $base * $multiplier) ? 1 : 0;
+}
+
+# Master self-diagnostics snapshot (#800)
+sub master_self_diagnostics {
+    my ($self) = @_;
+    my $t0 = time();
+    my $bl = $self->_read_json_hash($self->{blacklist_file});
+    my $t1 = time();
+    my $bl_bytes = -f $self->{blacklist_file} ? (-s $self->{blacklist_file}) : 0;
+    return {
+        ok              => 1,
+        data_dir        => $self->{data_dir},
+        blacklist_count => scalar(keys %{$bl}),
+        blacklist_bytes => int($bl_bytes),
+        read_sec        => ($t1 - $t0),
+        checked_at      => $t1,
+    };
 }
 
 1;

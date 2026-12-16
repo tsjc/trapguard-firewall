@@ -1852,8 +1852,8 @@ final class Store
         if (preg_match('/^protocol-smuggling:/i', $rule)) {
             return [true, ''];
         }
-        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote|auth-retry-lockout|xmlrpc-pingback-ddos|multistage-chain-24|zero-asset-scraper):/i', $rule)
-            || in_array(strtolower($rule), ['cloud-key-harvest', 'wp-plugin-cve-chain', 'host-header-poison', 'http-smuggling-desync', 'upload-webshell-probe', 'direct-ip-raw-scan', 'sqli-timing-probe'], true)) {
+        if (preg_match('/^(?:entropy-fuzz|wp-plugin-enum|idor-enum|graphql-abuse|wp-(?:comment-flood|ajax-flood|flood)|http10-bot(?:-mismatch)?|cache-bust(?:-dos)?|checkout-abuse|signup-flood|ai-scraper|ai-agent-recon|ua-burst|domain-ema-surge|ja3-ua-mismatch|slow-login-brute|subnet-login-brute|upload-to-webshell|webdav-(?:verb-)?abuse|ws-flood|websocket-flood|pagination-scrape|direct-ip-scan|swagger-harvest|sourcemap-harvest|path-confusion-burst|verb-fuzzer|form-spam-burst|auth-log(?:-brute)?|headless-browser-leak|git-repo-dump|api-auth-brute|graphql-mutation-brute|nextjs-rsc-probe|infra-panel-probe|nuclei-template-burst|rag-html-scrape|cloud-bucket-scan|grpc-enum-probe|huge-post-flood|ai-proxy-swarm|subnet-escalation-24|subnet-autopromote|auth-retry-lockout|xmlrpc-pingback-ddos|multistage-chain-24|zero-asset-scraper|ssr-middleware-bypass|ai-agent-retry-loop):/i', $rule)
+            || in_array(strtolower($rule), ['cloud-key-harvest', 'wp-plugin-cve-chain', 'host-header-poison', 'http-smuggling-desync', 'upload-webshell-probe', 'direct-ip-raw-scan', 'sqli-timing-probe', 'ssr-middleware-bypass'], true)) {
             return [true, ''];
         }
         if (strcasecmp($rule, 'session-fixation-query') === 0) {
@@ -4492,5 +4492,138 @@ final class Store
             ];
         }
         return $out;
+    }
+
+    /** Attacker dwell-time & persistence scoring across 30/90-day windows (#730) */
+    public static function computeAttackerDwellScore(array $record, ?int $now = null): array
+    {
+        $now   = $now ?? time();
+        $first = (int)($record['first_ts'] ?? $now);
+        $last  = (int)($record['last_ts']  ?? $first);
+        $span  = max(0, $last - $first);
+        $days  = round($span / 86400, 1);
+        $hits  = (int)($record['hits'] ?? $record['hit_count'] ?? 1);
+        $score = min(100, (int)(($days >= 90 ? 50 : ($days / 90) * 50) + ($hits >= 100 ? 50 : ($hits / 100) * 50)));
+        $tier  = $score >= 75 ? 'chronic' : ($score >= 40 ? 'persistent' : 'transient');
+        return ['dwell_days' => $days, 'persistence_score' => $score, 'tier' => $tier];
+    }
+
+    /** Server tag filtering (#768) */
+    public static function filterServersByTag(array $nodes, string $tag): array
+    {
+        if ($tag === '') return [];
+        $want = strtolower($tag);
+        $out  = [];
+        foreach ($nodes as $id => $n) {
+            if (!is_array($n)) continue;
+            $tags = is_array($n['tags'] ?? null) ? $n['tags'] : [];
+            foreach ($tags as $t) {
+                if (strtolower((string)$t) === $want) {
+                    $out[] = array_merge(['id' => (string)$id], $n);
+                    break;
+                }
+            }
+        }
+        return $out;
+    }
+
+    /** Fleet-wide honeypot marker uniqueness audit (#793) */
+    public static function auditHoneypotMarkerUniqueness(array $nodes): array
+    {
+        $seen = [];
+        foreach ($nodes as $id => $n) {
+            if (!is_array($n)) continue;
+            $m = (string)($n['honeypot_marker'] ?? '');
+            if ($m === '') continue;
+            $seen[$m][] = (string)$id;
+        }
+        $dups = [];
+        foreach ($seen as $m => $srvs) {
+            if (count($srvs) > 1) $dups[] = ['marker' => $m, 'servers' => $srvs];
+        }
+        return ['ok' => empty($dups), 'duplicates' => $dups];
+    }
+
+    /** Server OS & kernel EOL advisory checker (#794) */
+    public static function checkOsEolAdvisory(string $osString): array
+    {
+        $s = strtolower($osString);
+        if (preg_match('/centos\s*(?:linux\s*)?[678]\b/', $s)) {
+            return ['eol' => true, 'advisory' => 'CentOS 7/8 reached EOL; migrate to AlmaLinux 9 or Rocky 9'];
+        }
+        if (preg_match('/ubuntu\s*(?:16|18|20)\.04/', $s)) {
+            return ['eol' => true, 'advisory' => 'Ubuntu 18.04/20.04 standard support ended; upgrade to 22.04/24.04 LTS'];
+        }
+        if (preg_match('/debian\s*(?:9|10)\b/', $s)) {
+            return ['eol' => true, 'advisory' => 'Debian 10/11 LTS approaching/past EOL; upgrade to Debian 12+'];
+        }
+        return ['eol' => false, 'advisory' => ''];
+    }
+
+    /** Automated Master Rules rollback trigger on >500% 5m fleet ban spike (#771) */
+    public static function shouldAutoRollbackRules(int $baseline5m, int $current5m, float $multiplier = 5.0): bool
+    {
+        if ($baseline5m < 10) return false;
+        return $current5m >= ($baseline5m * $multiplier);
+    }
+
+    /** Zero-trust IP-bound & 30-min idle-timeout signed admin session token (#884, #885) */
+    public static function signAdminSessionCookie(string $adminToken, string $peerIp, ?int $now = null): string
+    {
+        $ts  = $now ?? time();
+        $msg = $peerIp . '|' . $ts;
+        $sig = hash_hmac('sha256', $msg, $adminToken);
+        return 'v2:' . $ts . ':' . $sig;
+    }
+
+    public static function verifyAdminSessionCookie(string $cookieVal, string $adminToken, string $peerIp, int $idleSec = 1800, ?int $now = null): bool
+    {
+        if ($cookieVal === '' || $adminToken === '') return false;
+        // Backwards compatibility with raw admin token cookie if set previously
+        if (hash_equals($adminToken, $cookieVal)) return true;
+        if (!preg_match('/^v2:(\d+):([0-9a-f]{64})$/', $cookieVal, $m)) return false;
+        $ts  = (int)$m[1];
+        $now = $now ?? time();
+        if (($now - $ts) > $idleSec || ($ts - $now) > 300) return false;
+        $expected = hash_hmac('sha256', $peerIp . '|' . $ts, $adminToken);
+        return hash_equals($expected, $m[2]);
+    }
+
+    /** Read-only scoped API key verifier for SOC/NOC dashboards (#762, #1374) */
+    public function verifyScopedApiToken(string $rawToken, string $requiredScope = 'readonly'): ?array
+    {
+        if ($rawToken === '') return null;
+        $hash = hash('sha256', $rawToken);
+        $file = $this->dataDir . '/scoped_api_tokens.json';
+        $all  = $this->readJsonHash($file);
+        $now  = time();
+        foreach ($all as $id => $rec) {
+            if (!is_array($rec) || ($rec['status'] ?? '') !== 'active') continue;
+            if (!empty($rec['expires_ts']) && (int)$rec['expires_ts'] < $now) continue;
+            if (!hash_equals((string)($rec['token_sha256'] ?? ''), $hash)) continue;
+            $scopes = is_array($rec['scopes'] ?? null) ? $rec['scopes'] : ['readonly'];
+            if (in_array($requiredScope, $scopes, true) || in_array('admin', $scopes, true)) {
+                return ['id' => (string)$id, 'label' => (string)($rec['label'] ?? ''), 'scopes' => $scopes];
+            }
+        }
+        return null;
+    }
+
+    /** Master self-diagnostics snapshot (#800) */
+    public function masterSelfDiagnostics(): array
+    {
+        $t0 = microtime(true);
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $ms = round((microtime(true) - $t0) * 1000, 2);
+        $freeGb = function_exists('disk_free_space') ? round(((float)@disk_free_space($this->dataDir)) / 1073741824, 2) : -1;
+        return [
+            'ok'              => true,
+            'blacklist_count' => count($bl),
+            'blacklist_bytes' => is_file($this->blacklistFile) ? (int)filesize($this->blacklistFile) : 0,
+            'read_latency_ms' => $ms,
+            'disk_free_gb'    => $freeGb,
+            'php_version'     => PHP_VERSION,
+            'checked_at'      => gmdate('Y-m-d\TH:i:s\Z'),
+        ];
     }
 }

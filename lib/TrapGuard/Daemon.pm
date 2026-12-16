@@ -289,6 +289,134 @@ sub estimate_category_savings {
     return { counts => \%cats, estimated_mb_saved => \%mb };
 }
 
+# Per-country safety override (#1226)
+sub is_country_allowed {
+    my ($country, $allowed_list) = @_;
+    return 0 unless defined $country && $country ne '' && ref($allowed_list) eq 'ARRAY' && @{$allowed_list};
+    my $cc = uc($country);
+    return (grep { uc($_ // '') eq $cc } @{$allowed_list}) ? 1 : 0;
+}
+
+# Webhook routing per severity / category / server tag + Opsgenie/Pushover/Matrix formatters (#777, #1395)
+sub route_webhook_targets {
+    my ($event, $routes) = @_;
+    return [] unless ref($event) eq 'HASH' && ref($routes) eq 'ARRAY';
+    my $sev = lc($event->{severity} // 'medium');
+    my $cat = lc($event->{category} // '');
+    my $tag = lc($event->{tag}      // '');
+    my @matched;
+    for my $r (@{$routes}) {
+        next unless ref($r) eq 'HASH' && ($r->{url} // '') ne '';
+        next if ($r->{severity} // '') ne '' && lc($r->{severity}) ne $sev;
+        next if ($r->{category} // '') ne '' && lc($r->{category}) ne $cat;
+        next if ($r->{tag}      // '') ne '' && lc($r->{tag})      ne $tag;
+        push @matched, $r->{url};
+    }
+    return \@matched;
+}
+
+sub format_opsgenie {
+    my (%ev) = @_;
+    return {
+        message     => sprintf('TrapGuard blocked %s (%s)', $ev{ip} // 'unknown', $ev{rule} // 'rule'),
+        alias       => 'tg-' . ($ev{ip} // 'unknown'),
+        priority    => (lc($ev{severity} // '') eq 'critical' ? 'P1' : 'P3'),
+        description => $ev{detail} // $ev{path} // '',
+        tags        => ['trapguard', ($ev{category} // 'security')],
+    };
+}
+
+sub format_pushover {
+    my (%ev) = @_;
+    return {
+        title    => 'TrapGuard Firewall Alert',
+        message  => sprintf('Blocked %s on %s (%s)', $ev{ip} // 'unknown', $ev{domain} // '-', $ev{rule} // 'rule'),
+        priority => (lc($ev{severity} // '') eq 'critical' ? 1 : 0),
+    };
+}
+
+sub format_matrix {
+    my (%ev) = @_;
+    return {
+        msgtype => 'm.notice',
+        body    => sprintf('[TrapGuard] Blocked %s on %s — rule=%s path=%s', $ev{ip} // '?', $ev{domain} // '-', $ev{rule} // '?', $ev{path} // '/'),
+    };
+}
+
+# Similarity clustering fingerprint for obfuscated SQLi & XSS payloads (#738)
+sub payload_similarity_fingerprint {
+    my ($raw) = @_;
+    return '' unless defined $raw && $raw ne '';
+    my $s = lc($raw);
+    $s =~ s/%([0-9a-f]{2})/chr(hex($1))/ge;
+    $s =~ s{/\*.*?\*/}{ }gs;
+    $s =~ s/\b\d+\b/N/g;
+    $s =~ s/'[^']*'/S/g;
+    $s =~ s/"[^"]*"/S/g;
+    $s =~ s/\s+/ /g;
+    $s =~ s/\A\s+|\s+\z//g;
+    require Digest::SHA;
+    return substr(Digest::SHA::sha256_hex($s), 0, 16);
+}
+
+# Kernel ring-buffer (dmesg) OOM & conntrack drop monitor (#692)
+sub check_dmesg_conntrack_drops {
+    my ($dmesg_text) = @_;
+    $dmesg_text //= '';
+    my $ct_drops = () = ($dmesg_text =~ /nf_conntrack:\s*table full/gi);
+    my $oom_hits = () = ($dmesg_text =~ /Out of memory:\s*Killed process|oom-killer/gi);
+    return {
+        conntrack_drops => $ct_drops,
+        oom_events      => $oom_hits,
+        healthy         => ($ct_drops == 0 && $oom_hits == 0 ? 1 : 0),
+    };
+}
+
+# IPv4-to-IPv6 dual-stack attacker correlation via shared ASN/JA4 fingerprint (#684)
+sub correlate_dual_stack_attacker {
+    my ($events) = @_;
+    return [] unless ref($events) eq 'ARRAY';
+    my %by_sig;
+    for my $e (@{$events}) {
+        next unless ref($e) eq 'HASH' && ($e->{ip} // '') ne '';
+        my $sig = join('|', lc($e->{ja4} // $e->{ja3} // ''), uc($e->{asn} // ''));
+        next if $sig eq '|';
+        my $fam = ($e->{ip} =~ /:/) ? 'v6' : 'v4';
+        $by_sig{$sig}{$fam}{$e->{ip}} = 1;
+    }
+    my @pairs;
+    for my $sig (sort keys %by_sig) {
+        next unless keys %{$by_sig{$sig}{v4} || {}} && keys %{$by_sig{$sig}{v6} || {}};
+        push @pairs, {
+            signature => $sig,
+            ipv4      => [sort keys %{$by_sig{$sig}{v4}}],
+            ipv6      => [sort keys %{$by_sig{$sig}{v6}}],
+        };
+    }
+    return \@pairs;
+}
+
+# Outbound webshell C2 beacon correlation via ss/netstat socket audit (#727)
+sub detect_outbound_c2_beacons {
+    my ($ss_output, $bad_ips) = @_;
+    return [] unless defined $ss_output && ref($bad_ips) eq 'ARRAY';
+    my %bad = map { lc($_) => 1 } @{$bad_ips};
+    my @hits;
+    for my $line (split /\r?\n/, $ss_output) {
+        next unless $line =~ /ESTAB|SYN-SENT/i;
+        next unless $line =~ /\b(?:php|lsphp|httpd|apache2|nginx|www-data|nobody|node|python)\b/i;
+        for my $tok (split /\s+/, $line) {
+            my $ip = $tok;
+            $ip =~ s/\A\[([^\]]+)\]:\d+\z/$1/ or $ip =~ s/:\d+\z//;
+            if ($bad{lc($ip)}) {
+                push @hits, { remote_ip => $ip, line => $line };
+                last;
+            }
+        }
+    }
+    return \@hits;
+}
+
 # Detect when a single hosted domain absorbs >50% of server-wide exploit traffic (#1363)
 sub detect_domain_dominance {
     my ($domain_counts, $min_total) = @_;
@@ -1967,6 +2095,30 @@ sub process_line {
             }
         }
 
+        # 2z. Next.js / Nuxt / SvelteKit SSR payload smuggling & middleware-bypass probes (#1189)
+        if (!$match && !$is_discovery_path
+            && (($entry->{target} // '') =~ m{(?:x-middleware-subrequest|/_nuxt/\.\.|/__sveltekit/.*\.\.|/_next/image\?url=https?://(?:169\.254\.169\.254|127\.0\.0\.1))}i))
+        {
+            $is_burst = 1;
+            $match = { rule => 'ssr-middleware-bypass', type => 'ssr_bypass', path => $norm_path_pre, verdict_detail => 'SSR middleware-bypass / SSRF smuggling probe' };
+        }
+        # 2aa. AI offensive agent retry-loop fingerprinting (#714)
+        if (!$match && !$is_discovery_path
+            && ($entry->{user_agent} // '') =~ /(?:LangChain|CrewAI|AutoGPT|python-requests|python-httpx|aiohttp)/i
+            && ($entry->{status} || 0) >= 400)
+        {
+            my $al = $self->{_ai_retry_loop}{$entry->{ip}} ||= { paths => {}, last_ts => $now };
+            if (($now - ($al->{last_ts} || 0)) > 45) { $al->{paths} = {}; }
+            $al->{last_ts} = $now;
+            $al->{paths}{$norm_path_pre} = 1;
+            if (scalar(keys %{$al->{paths}}) >= 6) {
+                my $cnt = scalar(keys %{$al->{paths}});
+                delete $self->{_ai_retry_loop}{$entry->{ip}};
+                $is_burst = 1;
+                $match = { rule => "ai-agent-retry-loop:${cnt}/45s", type => 'ai_agent_retry', path => $norm_path_pre, verdict_detail => "AI agent automation client hit $cnt failing paths in 45s" };
+            }
+        }
+
         return undef unless $match;
     }
 
@@ -2326,6 +2478,7 @@ sub _gc_behavioral_maps {
         ['_idor_enum',      180,  5000],
         ['_cache_bust',     180,  5000],
         ['_ai_recon',       180,  5000],
+        ['_ai_retry_loop',   90,  3000],
         ['_swagger_hits',   120,  3000],
         ['_sourcemap_hits', 120,  3000],
         ['_paginate',       180,  3000],

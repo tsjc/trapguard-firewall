@@ -19,7 +19,7 @@ $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
        || strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https'
         ? 'https' : 'http';
 if ($scheme === 'https') {
-    header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+    header('Strict-Transport-Security: max-age=63072000; includeSubDomains; preload');
 }
 $rawHost = strtolower(trim((string)($_SERVER['HTTP_HOST'] ?? 'trapguardfirewall.com')));
 $rawHost = (string)preg_replace('/:\d+$/', '', $rawHost);
@@ -61,9 +61,9 @@ function getBearerToken(): string
     return '';
 }
 
-function isAdminAuthed(string $adminToken): array
+function isAdminAuthed(string $adminToken, string $peerIp = 'unknown'): array
 {
-    if (!empty($_COOKIE['tg_master_session']) && hash_equals($adminToken, (string)$_COOKIE['tg_master_session'])) {
+    if (!empty($_COOKIE['tg_master_session']) && Store::verifyAdminSessionCookie((string)$_COOKIE['tg_master_session'], $adminToken, $peerIp, 1800)) {
         return [true, 'cookie'];
     }
     if (!empty($_GET['token']) && hash_equals($adminToken, (string)$_GET['token'])) {
@@ -717,6 +717,49 @@ if ($path === '/benchmarks') {
     sendHtml(200, PortalViews::renderBenchmarksPage($store, $pubUrl, $siteName));
 }
 
+// Public zero-day exploit campaigns RSS feed (#1430)
+if ($path === '/feeds/campaigns.xml') {
+    $camps = $store->detectFleetCampaigns(2);
+    $esc = fn(string $s): string => htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+    $xml = '<?xml version="1.0" encoding="UTF-8"?>' . "\n<rss version=\"2.0\"><channel>\n"
+         . '<title>' . $esc("$siteName — Emerging Exploit Campaigns") . "</title>\n"
+         . '<link>' . $esc($pubUrl . '/status') . "</link>\n"
+         . "<description>Live distributed exploit waves observed across the TrapGuard fleet.</description>\n";
+    foreach (array_slice($camps, 0, 25) as $c) {
+        $r = (string)($c['rule'] ?? 'probe');
+        $n = (int)($c['ip_count'] ?? 0);
+        $xml .= '<item><title>' . $esc("Campaign: $r ($n attacker IPs)") . '</title>'
+              . '<link>' . $esc($pubUrl . '/status') . '</link>'
+              . '<guid>' . $esc($pubUrl . '/feeds/campaigns.xml#' . md5($r . ':' . $n)) . '</guid>'
+              . '<description>' . $esc("Active multi-server exploit wave targeting signature $r across $n unique IPs.") . "</description></item>\n";
+    }
+    $xml .= "</channel></rss>\n";
+    sendCachedBody('application/rss+xml; charset=utf-8', $xml, 120, true);
+}
+
+// Master self-diagnostics health API (#800) + read-only SOC/NOC scoped status (#762, #1374)
+if ($path === '/api/master-health') {
+    $diag = $store->masterSelfDiagnostics();
+    sendCachedBody('application/json; charset=utf-8', json_encode($diag, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", 30, true);
+}
+
+// Interactive Public API Playground endpoint (5 free test lookups/min, #938)
+if ($path === '/api/playground') {
+    $ipQ = trim((string)($_GET['ip'] ?? $peerIp));
+    $res = $store->lookupIp($ipQ, 10);
+    $res['playground'] = true;
+    $res['dwell'] = !empty($res['summary']) && is_array($res['summary']) ? Store::computeAttackerDwellScore($res['summary']) : null;
+    sendJson(200, $res, true);
+}
+
+// Webhook Integration Directory (#939) & Public Roadmap Board (#1496)
+if ($path === '/webhooks') {
+    sendHtml(200, PortalViews::renderWebhooksDirectoryPage($pubUrl, $siteName));
+}
+if ($path === '/roadmap') {
+    sendHtml(200, PortalViews::renderRoadmapPage($pubUrl, $siteName));
+}
+
 if ($path === '/api/cf-check') {
     $viaCf = !empty($_SERVER['HTTP_CF_CONNECTING_IP']) || !empty($_SERVER['HTTP_CF_RAY']);
     sendJson(200, [
@@ -1180,8 +1223,8 @@ if ($path === '/admin/login' && $method === 'POST') {
     if ($sub !== '' && hash_equals($adminToken, $sub)) {
         $store->clearLoginFailures($peerIp);
         $store->clearAdminLoginFailures($peerIp);
-        $store->appendAudit('admin_login', 'Authenticated admin session', $peerIp);
-        setAdminCookie($adminToken, 0, $scheme === 'https');
+        $store->appendAudit('admin_login', 'Authenticated admin session (IP-bound v2)', $peerIp);
+        setAdminCookie(Store::signAdminSessionCookie($adminToken, $peerIp), 0, $scheme === 'https');
         header('Location: /admin', true, 302);
         exit;
     }
@@ -1197,7 +1240,7 @@ if ($path === '/admin/login' && $method === 'POST') {
 if ($path === '/admin' || $path === '/admin/') {
     header('Cache-Control: no-store');
     header('X-Robots-Tag: noindex, nofollow');
-    [$authed, $src] = isAdminAuthed($adminToken);
+    [$authed, $src] = isAdminAuthed($adminToken, $peerIp);
     if (!$authed) {
         if (!empty($_GET['token'])) {
             $store->recordAdminLoginFailure($peerIp);
@@ -1208,8 +1251,9 @@ if ($path === '/admin' || $path === '/admin/') {
         echo AdminViews::renderLogin(!empty($_GET['token']) ? 'Invalid admin token.' : '');
         exit;
     }
-    if ($src === 'query') {
-        setAdminCookie($adminToken, 0, $scheme === 'https');
+    // Rolling 30-min idle renewal & IP-bound v2 cookie (#884, #885)
+    if ($src === 'query' || $src === 'cookie') {
+        setAdminCookie(Store::signAdminSessionCookie($adminToken, $peerIp), 0, $scheme === 'https');
     }
 
     if (($_GET['action'] ?? '') === 'export_backup') {

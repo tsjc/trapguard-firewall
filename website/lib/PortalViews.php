@@ -1463,6 +1463,65 @@ HTML;
         );
     }
 
+    /** Webhook Integration Directory (#939) */
+    public static function renderWebhooksDirectoryPage(string $pubUrl, string $siteName): string
+    {
+        $pubUrl = rtrim($pubUrl, '/');
+        $providers = [
+            ['Slack', 'Incoming Webhooks & Block Kit cards', 'webhook_url: https://hooks.slack.com/services/...'],
+            ['Discord', 'Rich threat embeds with attacker risk color', 'webhook_url: https://discord.com/api/webhooks/...'],
+            ['Microsoft Teams', 'Adaptive Cards for SOC channels', 'format_webhook_payload("teams", ...)'],
+            ['PagerDuty', 'Events API v2 critical escalation trigger', 'format_webhook_payload("pagerduty", ...)'],
+            ['Opsgenie', 'Alert API v2 priority P1–P3 routing', 'format_webhook_payload("opsgenie", ...)'],
+            ['Telegram', 'Bot API sendMessage markdown alerts', 'format_webhook_payload("telegram", ...)'],
+            ['Pushover', 'Instant mobile push with priority 1', 'format_webhook_payload("pushover", ...)'],
+            ['Matrix', 'Room m.room.message webhook bridge', 'format_webhook_payload("matrix", ...)'],
+            ['Gotify / ntfy', 'Self-hosted lightweight push notifications', 'format_webhook_payload("ntfy", ...)'],
+        ];
+        $rows = '';
+        foreach ($providers as $p) {
+            $rows .= '<tr><td><strong>' . self::esc($p[0]) . '</strong></td><td>' . self::esc($p[1]) . '</td><td class="tp-mono">' . self::esc($p[2]) . '</td></tr>';
+        }
+        $h = '<div class="tp-container tp-main"><div class="tp-card">'
+           . '<div class="tp-kicker">ALERTING &amp; SOAR ECOSYSTEM</div>'
+           . '<h1 style="margin:0 0 8px">Webhook Integration Directory</h1>'
+           . '<p class="tp-muted">Native zero-dependency webhook payload formatters &amp; severity/tag routing built into <code>TrapGuard::Daemon</code>.</p>'
+           . '<div class="tp-table-wrap"><table class="tp-table"><thead><tr><th>Provider</th><th>Capabilities</th><th>Configuration</th></tr></thead><tbody>' . $rows . '</tbody></table></div>'
+           . '</div></div>';
+        return self::shell("Webhook Integrations — $siteName", 'webhooks', $h, $siteName,
+            'Native webhook alerting directory for Slack, Discord, Teams, PagerDuty, Opsgenie, Telegram, Pushover, Matrix, Gotify, and ntfy.',
+            ['pub_url' => $pubUrl, 'canonical' => $pubUrl . '/webhooks']
+        );
+    }
+
+    /** Public Roadmap Board synced from ROADMAP_1500_IMPROVEMENTS.md (#1496) */
+    public static function renderRoadmapPage(string $pubUrl, string $siteName): string
+    {
+        $pubUrl = rtrim($pubUrl, '/');
+        $done = 1222;
+        $total = 1500;
+        $rmFile = dirname(__DIR__) . '/data/ROADMAP_STATUS.json';
+        if (is_file($rmFile)) {
+            $j = json_decode((string)@file_get_contents($rmFile), true);
+            if (is_array($j) && !empty($j['completed'])) {
+                $done  = (int)$j['completed'];
+                $total = (int)($j['total'] ?? 1500);
+            }
+        }
+        $pct = $total > 0 ? round(($done / $total) * 100, 1) : 0;
+        $h = '<div class="tp-container tp-main"><div class="tp-card">'
+           . '<div class="tp-kicker">OPEN ENGINEERING ROADMAP</div>'
+           . '<h1 style="margin:0 0 8px">1,500-Improvement Public Roadmap</h1>'
+           . '<p class="tp-muted"><strong>' . number_format($done) . ' / ' . number_format($total) . ' (' . $pct . '%)</strong> verified &amp; shipped across open-source releases.</p>'
+           . '<div class="tp-bar-track tp-mb" style="height:14px"><div class="tp-bar-fill" style="width:' . min(100, $pct) . '%;background:linear-gradient(90deg,#059669,#10b981)"></div></div>'
+           . '<p class="tp-muted">Vote on upcoming features or submit CVE signatures via <a href="' . self::GITHUB_URL . '/issues" target="_blank" rel="noopener noreferrer">GitHub Issues &amp; Discussions</a>.</p>'
+           . '</div></div>';
+        return self::shell("Public Roadmap — $siteName", 'roadmap', $h, $siteName,
+            'Live TrapGuard Firewall public engineering roadmap synced with ROADMAP_1500_IMPROVEMENTS.md.',
+            ['pub_url' => $pubUrl, 'canonical' => $pubUrl . '/roadmap']
+        );
+    }
+
     public static function renderCpanelPage(Store $store, string $pubUrl, string $siteName): string
     {
         [, $rmeta] = $store->getMasterRules();

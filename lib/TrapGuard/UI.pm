@@ -1292,6 +1292,61 @@ sub safety_shield_score {
     return $score > 100 ? 100 : $score;
 }
 
+# Built-in client-side rule-syntax highlighter & live linter snippet for panel editors (#1478)
+sub render_rule_linter_script {
+    return <<'HTML';
+<script>
+(function(){
+  var ta=document.querySelector('textarea[name="rules_text"]');if(!ta)return;
+  var bar=document.createElement('div');bar.setAttribute('role','status');bar.setAttribute('aria-live','polite');
+  bar.style.cssText='font-size:12px;margin:6px 0;padding:6px 10px;border-radius:6px;background:#0f172a;color:#94a3b8;';
+  ta.parentNode.insertBefore(bar,ta.nextSibling);
+  function lint(){
+    var lines=ta.value.split(/\r?\n/),errs=[],active=0;
+    for(var i=0;i<lines.length;i++){
+      var s=lines[i].trim();if(!s||s[0]==='#')continue;active++;
+      if(s.indexOf('regex:')===0){try{new RegExp(s.slice(6).split(/\s+#/)[0]);}catch(e){errs.push('Line '+(i+1)+': invalid regex');}}
+      else if(s==='/'||s==='/*'){errs.push('Line '+(i+1)+': overly broad catch-all rule');}
+    }
+    bar.textContent=errs.length?('Rule Linter ('+errs.length+' issue): '+errs.slice(0,3).join(' | ')):('Rule Linter: OK ('+active+' active rules)');
+    bar.style.color=errs.length?'#f87171':'#34d399';
+  }
+  ta.addEventListener('input',lint);lint();
+})();
+</script>
+HTML
+}
+
+# Visual firewall backend comparison & migration wizard widget (#391)
+sub render_firewall_comparison_html {
+    my ($active_driver) = @_;
+    $active_driver = lc($active_driver || 'auto');
+    my @rows = (
+        ['csf',       'cPanel/DA Native',  'High (ipset)',   'Auto-integrated with WHM/DA'],
+        ['nftables',  'Kernel Modern',     'Ultra (O(1))',   'Recommended for AlmaLinux 9 / Ubuntu 24.04'],
+        ['ipset',     'Kernel Hash Set',   'Very High',      'Ideal for 100k+ bans on legacy iptables'],
+        ['firewalld', 'RHEL/Rocky Native', 'High',           'Zero conflict with firewalld zones'],
+        ['ufw',       'Ubuntu/Debian',     'Medium',         'Simple VPS setups'],
+        ['iptables',  'Universal Linux',   'Medium',         'Universal fallback'],
+        ['pf',        'BSD / macOS',       'Ultra (tables)', 'FreeBSD / OpenBSD / pfSense'],
+    );
+    my $h = '<div class="tg-card"><h3>Firewall Backend Comparison &amp; Migration</h3><table class="tg-table"><thead><tr><th>Driver</th><th>Tier</th><th>Scale</th><th>Notes</th></tr></thead><tbody>';
+    for my $r (@rows) {
+        my $cur = ($r->[0] eq $active_driver) ? ' <strong>(Active)</strong>' : '';
+        $h .= '<tr><td><code>' . html_escape($r->[0]) . '</code>' . $cur . '</td><td>' . html_escape($r->[1]) . '</td><td>' . html_escape($r->[2]) . '</td><td>' . html_escape($r->[3]) . '</td></tr>';
+    }
+    $h .= '</tbody></table><p class="tg-muted">Switch safely with <code>trapguard-ctl set driver &lt;name&gt; &amp;&amp; trapguard-ctl reload</code>.</p></div>';
+    return $h;
+}
+
+# Custom favicon badge dot JS when critical incidents occur in Admin tab (#646)
+sub render_favicon_badge_js {
+    my ($critical_count) = @_;
+    my $cnt = int($critical_count || 0);
+    return '' if $cnt <= 0;
+    return "<script>(function(){var c=document.createElement('canvas');c.width=32;c.height=32;var x=c.getContext('2d');if(!x)return;x.fillStyle='#0f172a';x.fillRect(0,0,32,32);x.fillStyle='#ef4444';x.beginPath();x.arc(24,8,7,0,Math.PI*2);x.fill();var l=document.querySelector('link[rel*=\"icon\"]')||document.createElement('link');l.rel='icon';l.href=c.toDataURL();document.head.appendChild(l);})();</script>";
+}
+
 sub render_body {
     my ($st) = @_;
     my $cfg      = $st->{config};

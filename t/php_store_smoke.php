@@ -191,6 +191,51 @@ foreach (['multistage-chain-24:12/120s', 'zero-asset-scraper:25/60s'] as $v72Rul
     $assert($okV72 === true, "v7.2 Master verifies behavioral rule '$v72Rule' (err=" . ($errV72 ?? '') . ')');
 }
 
+// v7.3.0 Store & PortalViews smoke assertions
+$dw = $store->computeAttackerDwellScore(['first_seen' => gmdate('Y-m-d\TH:i:s\Z', time() - 86400 * 14), 'hits' => 25, 'server_count' => 3]);
+$assert(($dw['dwell_days'] ?? 0) >= 13 && ($dw['persistence_score'] ?? 0) >= 60, 'v7.3 computeAttackerDwellScore scores repeat attacker');
+
+$tagged = $store->filterServersByTag([['name' => 's1', 'tags' => ['env:prod', 'panel:cpanel']], ['name' => 's2', 'tags' => ['env:staging']]], 'env:prod');
+$assert(count($tagged) === 1 && $tagged[0]['name'] === 's1', 'v7.3 filterServersByTag filters fleet nodes');
+
+$hpAud = $store->auditHoneypotMarkerUniqueness(['s1' => 'm1', 's2' => 'm1', 's3' => 'm2']);
+$assert(($hpAud['ok'] ?? true) === false && count($hpAud['collisions'] ?? []) === 1, 'v7.3 auditHoneypotMarkerUniqueness catches duplicate markers');
+
+$eolOld = $store->checkOsEolAdvisory('CentOS 7.9');
+$eolOk  = $store->checkOsEolAdvisory('AlmaLinux 9.4');
+$assert(($eolOld['eol'] ?? false) === true && ($eolOk['eol'] ?? true) === false, 'v7.3 checkOsEolAdvisory detects EOL OS');
+
+$rbYes = $store->shouldAutoRollbackRules(10, 65);
+$rbNo  = $store->shouldAutoRollbackRules(10, 20);
+$assert(($rbYes['rollback'] ?? false) === true && ($rbNo['rollback'] ?? true) === false, 'v7.3 shouldAutoRollbackRules triggers on >500% spike');
+
+$mh = $store->masterSelfDiagnostics();
+$assert(($mh['ok'] ?? false) === true && ($mh['data_dir_writable'] ?? false) === true, 'v7.3 masterSelfDiagnostics returns healthy');
+
+$cookie = $store->signAdminSessionCookie('203.0.113.50', time());
+$assert($store->verifyAdminSessionCookie($cookie, '203.0.113.50', time()) === true, 'v7.3 IP-bound rolling admin cookie verifies for same IP');
+$assert($store->verifyAdminSessionCookie($cookie, '198.51.100.9', time()) === false, 'v7.3 IP-bound rolling admin cookie rejects stolen IP');
+$assert($store->verifyAdminSessionCookie($cookie, '203.0.113.50', time() + 2000) === false, 'v7.3 rolling admin cookie expires after 30m idle');
+
+$scOk = $store->verifyScopedApiToken('tok-ro', 'read:status', ['tok-ro' => ['scopes' => ['read:status'], 'expires_at' => time() + 300]]);
+$scNo = $store->verifyScopedApiToken('tok-ro', 'admin:write', ['tok-ro' => ['scopes' => ['read:status'], 'expires_at' => time() + 300]]);
+$assert($scOk === true && $scNo === false, 'v7.3 verifyScopedApiToken enforces RBAC scope & expiry');
+
+foreach (['ssr-middleware-bypass', 'ai-agent-retry-loop:6/45s'] as $v73Rule) {
+    [$okV73, $errV73] = $store->verifyEventEvidence([
+        'ip' => '45.60.1.5', 'rule' => $v73Rule, 'method' => 'GET', 'path' => '/_next/image', 'status' => 404,
+        'source' => 'logwatcher',
+        'log_excerpt' => '45.60.1.5 - - [16/Dec/2026:12:00:00 +0000] "GET /_next/image HTTP/1.1" 404 10 "-" "LangChain/0.3"',
+        'log_source_hash' => hash('sha256', 'v73'),
+    ], $auth, $settings);
+    $assert($okV73 === true, "v7.3 Master verifies behavioral rule '$v73Rule' (err=" . ($errV73 ?? '') . ')');
+}
+
+$whHtml = \TrapGuard\PortalViews::renderWebhooksDirectoryPage();
+$assert(strpos($whHtml, 'Webhook Integration Directory') !== false, 'v7.3 renderWebhooksDirectoryPage renders cleanly');
+$rmHtml = \TrapGuard\PortalViews::renderRoadmapPage($store);
+$assert(strpos($rmHtml, 'Public Engineering Roadmap') !== false, 'v7.3 renderRoadmapPage renders cleanly');
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }

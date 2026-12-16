@@ -1,5 +1,18 @@
 # Changelog
 
+## v7.3.0 — 2026-12-16 ("Zero-Trust Security, Enterprise Fleet Analytics, SSR/AI Detectors & Extended CI")
+
+### Security Hardening & Zero-Trust Auth
+- **IP-Bound Rolling Admin Sessions & HSTS Preload (`website/lib/Store.php`, `website/index.php`):** Upgraded admin session cookies to IP-bound v2 HMAC tokens with 30-minute rolling idle expiry (`signAdminSessionCookie` / `verifyAdminSessionCookie`), upgraded HSTS to `max-age=63072000; includeSubDomains; preload`, and added short-lived scoped RBAC API tokens (`verifyScopedApiToken`).
+- **Outbound Webhook SSRF Guard & PROXY v2 (`lib/TrapGuard/IP.pm`):** Added `validate_webhook_url_ssrf` blocking loopback/RFC1918/cloud-metadata webhook URLs, binary HAProxy `parse_proxy_protocol_v2`, binary-packed IPv4 CIDR cold-boot cache (`save_cidr_cache` / `load_cidr_cache`), and `verify_acme_validation_ip`.
+- **mTLS & NAT Egress Protection (`lib/TrapGuard/MasterClient.pm`, `lib/TrapGuard/RuleEngine.pm`):** Added `build_mtls_ssl_options`, Master-echoed `extract_nat_egress_ip`, and compiled rule metadata cache (`save_rule_cache` / `load_rule_cache`).
+
+### Detection, Fleet Analytics, Portal & CI
+- **2 New Behavioral Detectors + Kernel/C2 Audits (`lib/TrapGuard/Daemon.pm`, `bin/trapguard-ctl`):** Added `ssr-middleware-bypass` (Next.js/Nuxt/SvelteKit SSR smuggling) and `ai-agent-retry-loop` (LangChain/CrewAI/AutoGPT/httpx retry loops), plus `is_country_allowed`, `route_webhook_targets`, `format_opsgenie`/`format_pushover`/`format_matrix`, `payload_similarity_fingerprint`, `check_dmesg_conntrack_drops`, `correlate_dual_stack_attacker`, `detect_outbound_c2_beacons`, and CLI `safety-digest` + `c2-audit`.
+- **Master Analytics & New Portal Routes (`lib/TrapGuard/MasterStore.pm`, `website/lib/Store.php`, `website/index.php`, `website/lib/PortalViews.php`):** Added attacker dwell/persistence scoring, fleet server tag filtering, honeypot marker uniqueness audit, OS EOL advisory detection, >500% rule spike auto-rollback guard, `/api/master-health`, `/api/playground`, `/feeds/campaigns.xml`, `/webhooks`, `/roadmap`, plus `UI.pm` live rule linter, firewall backend comparison table, and critical-incident favicon badge.
+- **CI, Panels & Load Testing:** Added `.github/workflows/ci-extended.yml` (PHP 8.1–8.5 matrix, ShellCheck, differential parity, benign corpus, fuzz/chaos, AlmaLinux 9 / Ubuntu 24.04 / Debian 12 dry-run container tests), `scripts/soak-and-load-test.pl`, `integrations/panels/ispconfig-enhance-runcloud.sh`, `integrations/traefik/sync-traefik-blocklist.sh`, `integrations/hardware/tc-flower-offload.sh`, `integrations/nginx/trapguard-honeypot-inject.conf`, and `docs/ENTERPRISE_SLA_AND_PARTNERS.md`.
+- **50 Automated TAP Test Suites (2,110+ assertions passing); 1,280+ / 1,500 roadmap items completed.**
+
 ## v7.2.0 — 2026-12-15 ("CrowdSec LAPI Mirror, Botnet Clustering, Rule Effectiveness, ReDoS/FIPS Audits & Zero-FP Honeypot Packs")
 
 ### Detection, Performance & Hardening
