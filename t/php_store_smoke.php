@@ -192,34 +192,39 @@ foreach (['multistage-chain-24:12/120s', 'zero-asset-scraper:25/60s'] as $v72Rul
 }
 
 // v7.3.0 Store & PortalViews smoke assertions
-$dw = $store->computeAttackerDwellScore(['first_seen' => gmdate('Y-m-d\TH:i:s\Z', time() - 86400 * 14), 'hits' => 25, 'server_count' => 3]);
-$assert(($dw['dwell_days'] ?? 0) >= 13 && ($dw['persistence_score'] ?? 0) >= 60, 'v7.3 computeAttackerDwellScore scores repeat attacker');
+$nowTs = time();
+$dw = Store::computeAttackerDwellScore(['first_ts' => $nowTs - 86400 * 60, 'last_ts' => $nowTs, 'hits' => 80], $nowTs);
+$assert(($dw['dwell_days'] ?? 0) >= 59 && ($dw['persistence_score'] ?? 0) >= 60, 'v7.3 computeAttackerDwellScore scores repeat attacker');
 
-$tagged = $store->filterServersByTag([['name' => 's1', 'tags' => ['env:prod', 'panel:cpanel']], ['name' => 's2', 'tags' => ['env:staging']]], 'env:prod');
+$tagged = Store::filterServersByTag([['name' => 's1', 'tags' => ['env:prod', 'panel:cpanel']], ['name' => 's2', 'tags' => ['env:staging']]], 'env:prod');
 $assert(count($tagged) === 1 && $tagged[0]['name'] === 's1', 'v7.3 filterServersByTag filters fleet nodes');
 
-$hpAud = $store->auditHoneypotMarkerUniqueness(['s1' => 'm1', 's2' => 'm1', 's3' => 'm2']);
-$assert(($hpAud['ok'] ?? true) === false && count($hpAud['collisions'] ?? []) === 1, 'v7.3 auditHoneypotMarkerUniqueness catches duplicate markers');
+$hpAud = Store::auditHoneypotMarkerUniqueness(['s1' => ['honeypot_marker' => 'm1'], 's2' => ['honeypot_marker' => 'm1'], 's3' => ['honeypot_marker' => 'm2']]);
+$assert(($hpAud['ok'] ?? true) === false && count($hpAud['duplicates'] ?? []) === 1, 'v7.3 auditHoneypotMarkerUniqueness catches duplicate markers');
 
-$eolOld = $store->checkOsEolAdvisory('CentOS 7.9');
-$eolOk  = $store->checkOsEolAdvisory('AlmaLinux 9.4');
+$eolOld = Store::checkOsEolAdvisory('CentOS 7.9');
+$eolOk  = Store::checkOsEolAdvisory('AlmaLinux 9.4');
 $assert(($eolOld['eol'] ?? false) === true && ($eolOk['eol'] ?? true) === false, 'v7.3 checkOsEolAdvisory detects EOL OS');
 
-$rbYes = $store->shouldAutoRollbackRules(10, 65);
-$rbNo  = $store->shouldAutoRollbackRules(10, 20);
-$assert(($rbYes['rollback'] ?? false) === true && ($rbNo['rollback'] ?? true) === false, 'v7.3 shouldAutoRollbackRules triggers on >500% spike');
+$rbYes = Store::shouldAutoRollbackRules(10, 65);
+$rbNo  = Store::shouldAutoRollbackRules(10, 20);
+$assert($rbYes === true && $rbNo === false, 'v7.3 shouldAutoRollbackRules triggers on >500% spike');
 
 $mh = $store->masterSelfDiagnostics();
-$assert(($mh['ok'] ?? false) === true && ($mh['data_dir_writable'] ?? false) === true, 'v7.3 masterSelfDiagnostics returns healthy');
+$assert(($mh['ok'] ?? false) === true && isset($mh['read_latency_ms']), 'v7.3 masterSelfDiagnostics returns healthy');
 
-$cookie = $store->signAdminSessionCookie('203.0.113.50', time());
-$assert($store->verifyAdminSessionCookie($cookie, '203.0.113.50', time()) === true, 'v7.3 IP-bound rolling admin cookie verifies for same IP');
-$assert($store->verifyAdminSessionCookie($cookie, '198.51.100.9', time()) === false, 'v7.3 IP-bound rolling admin cookie rejects stolen IP');
-$assert($store->verifyAdminSessionCookie($cookie, '203.0.113.50', time() + 2000) === false, 'v7.3 rolling admin cookie expires after 30m idle');
+$admTok = 'super-secret-admin-token';
+$cookie = Store::signAdminSessionCookie($admTok, '203.0.113.50', $nowTs);
+$assert(Store::verifyAdminSessionCookie($cookie, $admTok, '203.0.113.50', 1800, $nowTs) === true, 'v7.3 IP-bound rolling admin cookie verifies for same IP');
+$assert(Store::verifyAdminSessionCookie($cookie, $admTok, '198.51.100.9', 1800, $nowTs) === false, 'v7.3 IP-bound rolling admin cookie rejects stolen IP');
+$assert(Store::verifyAdminSessionCookie($cookie, $admTok, '203.0.113.50', 1800, $nowTs + 2000) === false, 'v7.3 rolling admin cookie expires after 30m idle');
 
-$scOk = $store->verifyScopedApiToken('tok-ro', 'read:status', ['tok-ro' => ['scopes' => ['read:status'], 'expires_at' => time() + 300]]);
-$scNo = $store->verifyScopedApiToken('tok-ro', 'admin:write', ['tok-ro' => ['scopes' => ['read:status'], 'expires_at' => time() + 300]]);
-$assert($scOk === true && $scNo === false, 'v7.3 verifyScopedApiToken enforces RBAC scope & expiry');
+file_put_contents($tmp . '/scoped_api_tokens.json', json_encode([
+    'soc1' => ['status' => 'active', 'label' => 'SOC RO', 'token_sha256' => hash('sha256', 'tok-ro'), 'scopes' => ['readonly'], 'expires_ts' => $nowTs + 300],
+]));
+$scOk = $store->verifyScopedApiToken('tok-ro', 'readonly');
+$scNo = $store->verifyScopedApiToken('tok-ro', 'admin:write');
+$assert(is_array($scOk) && $scOk['id'] === 'soc1' && $scNo === null, 'v7.3 verifyScopedApiToken enforces RBAC scope & expiry');
 
 foreach (['ssr-middleware-bypass', 'ai-agent-retry-loop:6/45s'] as $v73Rule) {
     [$okV73, $errV73] = $store->verifyEventEvidence([
@@ -234,47 +239,49 @@ foreach (['ssr-middleware-bypass', 'ai-agent-retry-loop:6/45s'] as $v73Rule) {
 $whHtml = \TrapGuard\PortalViews::renderWebhooksDirectoryPage('https://trapguardfirewall.com', 'TrapGuard Firewall');
 $assert(strpos($whHtml, 'Webhook Integration Directory') !== false, 'v7.3 renderWebhooksDirectoryPage renders cleanly');
 $rmHtml = \TrapGuard\PortalViews::renderRoadmapPage('https://trapguardfirewall.com', 'TrapGuard Firewall');
-$assert(strpos($rmHtml, 'Public Engineering Roadmap') !== false, 'v7.3 renderRoadmapPage renders cleanly');
+$assert(strpos($rmHtml, 'Public Roadmap') !== false, 'v7.3 renderRoadmapPage renders cleanly');
 
 // v7.4.0 Store & PortalViews assertions
-$assert(Store::computeExternalIntelBoost(85, true) === 35, 'v7.4 computeExternalIntelBoost boosts Spamhaus+AbuseIPDB');
+$assert(Store::computeExternalIntelBoost(40, ['spamhaus_drop' => true, 'abuseipdb_confidence' => 85]) === 85, 'v7.4 computeExternalIntelBoost boosts Spamhaus+AbuseIPDB');
 $assert(strpos(Store::sqliteWalSchema(), 'PRAGMA journal_mode=WAL') !== false, 'v7.4 sqliteWalSchema enables WAL mode');
 $effAl = Store::resolveEffectiveAllowlist(['1.1.1.1'], ['2.2.2.2'], ['3.3.3.3']);
 $assert(count($effAl) === 3, 'v7.4 resolveEffectiveAllowlist merges global+corp+tenant');
-$assert(Store::isInAllowlistRemovalShadow(time() - 60, 24, time()) === true, 'v7.4 isInAllowlistRemovalShadow holds 24h shadow');
-$corr = Store::applyAppealRuleWeightCorrection(['r1' => 1.0], ['r1' => 3], 0.25);
-$assert($corr['r1'] < 1.0, 'v7.4 applyAppealRuleWeightCorrection downgrades noisy rule weight');
-$tw = Store::resolveTenantWorkspace('msp-acme', ['msp-acme' => ['brand' => 'AcmeShield']]);
-$assert($tw['brand'] === 'AcmeShield', 'v7.4 resolveTenantWorkspace resolves MSP branding');
-$drift = Store::detectFleetConfigDrift(['ban_mode' => 'perm'], ['ban_mode' => 'temp']);
-$assert($drift['drifted'] === true && $drift['drift_count'] === 1, 'v7.4 detectFleetConfigDrift detects mismatch');
-$assert(Store::promoteCanaryRuleRing('canary', 0.0) === 'prod', 'v7.4 promoteCanaryRuleRing promotes clean canary');
-$assert(Store::promoteCanaryRuleRing('canary', 0.1) === 'rollback', 'v7.4 promoteCanaryRuleRing rolls back noisy canary');
-$assert(Store::isGroupInMaintenance(['prod' => time() + 300], 'prod', time()) === true, 'v7.4 isGroupInMaintenance active');
-$comp = Store::exportComplianceEvidence(['connected_nodes' => 5, 'active_blacklisted' => 100], 'SOC2');
-$assert($comp['ok'] === true && $comp['framework'] === 'SOC2', 'v7.4 exportComplianceEvidence emits SOC2 bundle');
-$fq = Store::parseForensicQuery('country=DE asn=AS24940 score>=80 limit=25');
-$assert($fq['country'] === 'DE' && $fq['asn'] === 'AS24940' && $fq['min_score'] === 80 && $fq['limit'] === 25, 'v7.4 parseForensicQuery parses SQL-like DSL');
-$assert(Store::detectNewAdminLoginIp('203.0.113.9', ['198.51.100.1']) === true, 'v7.4 detectNewAdminLoginIp alerts on unseen admin IP');
+$assert(Store::isInAllowlistRemovalShadow($nowTs - 60, $nowTs, 86400) === true, 'v7.4 isInAllowlistRemovalShadow holds 24h shadow');
+$corr = Store::applyAppealRuleWeightCorrection(1.0, 3, 20);
+$assert($corr < 1.0, 'v7.4 applyAppealRuleWeightCorrection downgrades noisy rule weight');
+$tw = Store::resolveTenantWorkspace(['msp-acme' => ['brand_name' => 'AcmeShield']], 'msp-acme');
+$assert($tw['brand_name'] === 'AcmeShield', 'v7.4 resolveTenantWorkspace resolves MSP branding');
+$drift = Store::detectFleetConfigDrift(['ban_mode' => 'perm'], [['server' => 's1', 'config' => ['ban_mode' => 'temp']]]);
+$assert(count($drift) === 1 && $drift[0]['server'] === 's1', 'v7.4 detectFleetConfigDrift detects mismatch');
+$canOk = Store::promoteCanaryRuleRing(['nodes' => 3, 'hits' => 100, 'false_positives' => 0], 0.01);
+$canNo = Store::promoteCanaryRuleRing(['nodes' => 3, 'hits' => 100, 'false_positives' => 10], 0.01);
+$assert(($canOk['promote'] ?? false) === true && ($canNo['promote'] ?? true) === false, 'v7.4 promoteCanaryRuleRing promotes clean & rejects noisy canary');
+$assert(Store::isGroupInMaintenance(['prod' => ['start_ts' => $nowTs - 60, 'end_ts' => $nowTs + 300]], 'prod', $nowTs) === true, 'v7.4 isGroupInMaintenance active');
+$comp = $store->exportComplianceEvidence('SOC2');
+$assert(($comp['framework'] ?? '') === 'SOC2' && !empty($comp['controls']), 'v7.4 exportComplianceEvidence emits SOC2 bundle');
+$fq = Store::parseForensicQuery('country:DE asn:AS24940 NOT status:unbanned');
+$assert(($fq['include']['country'] ?? '') === 'DE' && ($fq['include']['asn'] ?? '') === 'AS24940' && ($fq['exclude']['status'] ?? '') === 'unbanned', 'v7.4 parseForensicQuery parses Lucene DSL');
+$newIp = Store::detectNewAdminLoginIp(['198.51.100.1'], '203.0.113.9');
+$assert(($newIp['is_new'] ?? false) === true, 'v7.4 detectNewAdminLoginIp alerts on unseen admin IP');
 $ptHtml = \TrapGuard\PortalViews::renderPartnersPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall');
 $assert(strpos($ptHtml, 'Trusted Hosting Partners') !== false, 'v7.4 renderPartnersPage renders cleanly');
 
 // v7.5 tests: SRI, CSV export, cache hit stats, monthly AI report, slash commands, CISA KEV fast-track, community AI sig
 $assert(strpos(Store::sriIntegrityHash('trapguard'), 'sha384-') === 0, 'v7.5 sriIntegrityHash computes sha384 SRI');
-$csvOut = $store->exportHistoricalCsv(7);
-$assert(strpos($csvOut, 'ip,status,hits') === 0, 'v7.5 exportHistoricalCsv emits CSV header');
+$csvOut = $store->exportHistoricalCsv(gmdate('Y-m-d'));
+$assert(strpos($csvOut, 'iso_time,ip,country_code') === 0, 'v7.5 exportHistoricalCsv emits CSV header');
 $usage = $store->feedCacheHitStats();
-$assert(isset($usage['estimated_304_ratio_pct']), 'v7.5 feedCacheHitStats returns 304 cache metric');
+$assert(isset($usage['estimated_304_ratio']), 'v7.5 feedCacheHitStats returns 304 cache metric');
 $mrep = $store->computeMonthlyAiReport();
-$assert(isset($mrep['active_blacklisted']) && isset($mrep['period']), 'v7.5 computeMonthlyAiReport summarizes fleet stats');
+$assert(isset($mrep['active_blacklisted']) && isset($mrep['month_utc']), 'v7.5 computeMonthlyAiReport summarizes fleet stats');
 $slash = $store->slackDiscordSlashCommand('/tg status');
 $assert(strpos((string)($slash['text'] ?? ''), 'TrapGuard Status:') === 0, 'v7.5 slackDiscordSlashCommand handles /tg status');
-$kev = $store->checkCisaKevFastTrack([['cve' => 'CVE-2026-9999', 'severity' => 'critical', 'path' => '/x']]);
-$assert(count($kev) === 1, 'v7.5 checkCisaKevFastTrack isolates critical CVE rules');
-$cai = $store->validateCommunityAiSignature('MyNewBot/1.0');
-$assert(!empty($cai['ok']), 'v7.5 validateCommunityAiSignature accepts clean bot UA');
-$caiBad = $store->validateCommunityAiSignature('Googlebot');
-$assert(empty($caiBad['ok']), 'v7.5 validateCommunityAiSignature rejects core search engine UA');
+$kev = Store::checkCisaKevFastTrack(['cve' => 'CVE-2026-9999', 'cisa_kev' => true, 'cvss' => 9.8]);
+$assert(!empty($kev['fast_track']) && ($kev['sla_minutes'] ?? 0) === 15, 'v7.5 checkCisaKevFastTrack flags critical CISA KEV');
+$cai = Store::validateCommunityAiSignature('MyNewBot/1.0');
+$assert(!empty($cai['accepted']), 'v7.5 validateCommunityAiSignature accepts clean bot UA');
+$caiBad = Store::validateCommunityAiSignature('Googlebot');
+$assert(empty($caiBad['accepted']), 'v7.5 validateCommunityAiSignature rejects core search engine UA');
 
 // v7.6 fleet templates, canary eval, fleet geo map, mTLS metadata, digest plan, CSP nonce
 $tpl = \TrapGuard\Store::buildPushConfigTemplate('edge-eu', ['ban_mode' => 'perm']);

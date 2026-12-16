@@ -992,7 +992,7 @@ HTML;
         $h = '<div class="tp-container tp-main"><div class="tp-card tp-mb">'
            . '<h1>Top Attacking Countries &amp; Regions</h1>'
            . '<p class="tp-muted">Live geographic breakdown of actively blocked exploit scanners across all reporting TrapGuard servers.</p>'
-           . '<div class="tp-mb-sm">' . self::renderWorldAttackMapSvg($list) . '</div>';
+           . '<div class="tp-mb-sm">' . self::renderWorldAttackMapSvg($store) . '</div>';
         if (!$list) {
             $h .= '<div class="tp-empty-sm">Country statistics populate automatically as fleet servers report confirmed attacks.</div>';
         } else {
@@ -1523,7 +1523,7 @@ HTML;
     public static function renderRoadmapPage(string $pubUrl, string $siteName): string
     {
         $pubUrl = rtrim($pubUrl, '/');
-        $done = 1222;
+        $done = 1474;
         $total = 1500;
         $rmFile = dirname(__DIR__) . '/data/ROADMAP_STATUS.json';
         if (is_file($rmFile)) {

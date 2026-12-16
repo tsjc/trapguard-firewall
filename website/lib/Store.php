@@ -4381,10 +4381,10 @@ final class Store
     }
 
     /** Rule effectiveness score & noisy-rule auto-flagging (#1145, #1233) */
-    public function computeRuleEffectiveness(): array
+    public function computeRuleEffectiveness(int $limit = 100): array
     {
         $bl = $this->readJsonHash($this->blacklistFile);
-        $appeals = $this->readJsonHash($this->appealsFile);
+        $appeals = $this->readJsonHash($this->dataDir . '/appeals.json');
         $caught = [];
         $appealed = [];
         foreach ($bl as $r) {
@@ -4412,8 +4412,10 @@ final class Store
                 'appeals'       => $ap,
                 'appeal_rate'   => $fpRate,
                 'score'         => $score,
+                'effectiveness' => $score,
                 'noisy_warning' => ($ap >= 3 && $fpRate >= 0.15),
             ];
+            if ($limit > 0 && count($out) >= $limit) break;
         }
         return $out;
     }
@@ -4454,7 +4456,7 @@ final class Store
     /** Public appeal & unban transparency log with requester PII redacted (#1419) */
     public function publicAppealTransparencyLog(int $limit = 50): array
     {
-        $appeals = $this->readJsonHash($this->appealsFile);
+        $appeals = $this->readJsonHash($this->dataDir . '/appeals.json');
         $rows = [];
         foreach ($appeals as $id => $a) {
             if (!is_array($a)) continue;
@@ -4819,7 +4821,7 @@ final class Store
     public function exportHistoricalCsv(string $date = ''): string
     {
         $day = $date !== '' ? $date : gmdate('Y-m-d');
-        $rows = $this->readDailyLog($day, '', 5000);
+        $rows = $this->readDay($day, ['limit' => 5000, 'public' => true]);
         $lines = ["iso_time,ip,country_code,asn,rule,method,status,action,driver,path"];
         foreach ($rows as $r) {
             $cols = [
@@ -4978,7 +4980,7 @@ final class Store
     /** Geographic fleet datacenter health & per-server trend rollup (#765, #766) */
     public function buildFleetGeoMap(): array
     {
-        $tokens = $this->readJson($this->tokensFile(), []);
+        $tokens = $this->readJsonHash($this->tokensFile);
         if (!is_array($tokens)) $tokens = [];
         $dc = [];
         $servers = [];

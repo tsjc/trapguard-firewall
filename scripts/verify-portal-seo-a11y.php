@@ -19,11 +19,11 @@ $nonce = bin2hex(random_bytes(16));
 PortalViews::setCspNonce($nonce);
 
 $pages = [
-    'home'       => PortalViews::renderHome($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall', []),
+    'home'       => PortalViews::renderHome($store, [], 'TrapGuard Firewall', 'https://trapguardfirewall.com'),
     'status'     => PortalViews::renderStatusPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall'),
-    'demo'       => PortalViews::renderDemoPage('https://trapguardfirewall.com', 'TrapGuard Firewall'),
-    'benchmarks' => PortalViews::renderBenchmarksPage('https://trapguardfirewall.com', 'TrapGuard Firewall'),
-    'partners'   => PortalViews::renderPartnersPage('https://trapguardfirewall.com', 'TrapGuard Firewall'),
+    'demo'       => PortalViews::renderDemoPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall'),
+    'benchmarks' => PortalViews::renderBenchmarksPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall'),
+    'partners'   => PortalViews::renderPartnersPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall'),
     'webhooks'   => PortalViews::renderWebhooksDirectoryPage('https://trapguardfirewall.com', 'TrapGuard Firewall'),
     'roadmap'    => PortalViews::renderRoadmapPage('https://trapguardfirewall.com', 'TrapGuard Firewall'),
 ];
