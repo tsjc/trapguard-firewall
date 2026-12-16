@@ -1350,6 +1350,50 @@ sub export_account_compliance_csv {
     return join("\n", @out) . "\n";
 }
 
+# DirectAdmin interactive per-user attack breakdown table (#590)
+sub render_da_user_attack_table_html {
+    my ($rows, $domain_to_user) = @_;
+    $domain_to_user ||= {};
+    my %by_user;
+    for my $r (@{$rows || []}) {
+        next unless ref($r) eq 'HASH';
+        my $d = lc($r->{domain} // '');
+        my $u = $r->{user} || $domain_to_user->{$d} || 'unassigned';
+        $by_user{$u}{blocks}++;
+        $by_user{$u}{domains}{$d} = 1 if $d ne '';
+    }
+    my $h = '<div class="tg-card"><h3>Per-User Attack Breakdown (DirectAdmin)</h3><div class="tg-table-wrap"><table class="tg-table"><thead><tr><th>User</th><th>Blocked Hits</th><th>Domains Targeted</th></tr></thead><tbody>';
+    for my $u (sort { $by_user{$b}{blocks} <=> $by_user{$a}{blocks} || $a cmp $b } keys %by_user) {
+        $h .= '<tr><td><strong>' . html_escape($u) . '</strong></td><td>' . int($by_user{$u}{blocks}) . '</td><td>' . scalar(keys %{$by_user{$u}{domains}}) . '</td></tr>';
+    }
+    $h .= '</tbody></table></div></div>';
+    return $h;
+}
+
+# Zero-downtime WHM plugin self-updater card (#595)
+sub render_whm_self_update_card_html {
+    my ($current_ver, $latest_ver, $channel) = @_;
+    $channel ||= 'stable';
+    my $up = (defined $latest_ver && $latest_ver ne '' && $latest_ver ne ($current_ver // '')) ? 1 : 0;
+    return '<div class="tg-card"><h3>Zero-Downtime Self-Updater</h3>'
+        . '<p>Installed: <strong>v' . html_escape($current_ver || $TrapGuard::Config::VERSION) . '</strong>'
+        . ($up ? ' &rarr; Available: <strong>v' . html_escape($latest_ver) . '</strong>' : ' (Up to date)') . ' | Channel: <code>' . html_escape($channel) . '</code></p>'
+        . '<p>Run <code>trapguard-ctl upgrade --channel ' . html_escape($channel) . '</code> for SHA-256 verified zero-downtime upgrade.</p></div>';
+}
+
+# Historical 30-day / 90-day / 1-year trend toggle bar (#295)
+sub render_30_90_365_trend_toggle_html {
+    my ($active_days) = @_;
+    $active_days = int($active_days || 30);
+    my $h = '<div class="tg-trend-toggle" role="group" aria-label="Historical trend range">';
+    for my $d (30, 90, 365) {
+        my $cls = $d == $active_days ? 'tg-chip tg-chip-active' : 'tg-chip';
+        my $lbl = $d == 365 ? '1 Year' : "${d} Days";
+        $h .= '<a class="' . $cls . '" href="?range=' . $d . '">' . $lbl . '</a> ';
+    }
+    return $h . '</div>';
+}
+
 # Built-in client-side rule-syntax highlighter & live linter snippet for panel editors (#1478)
 sub render_rule_linter_script {
     return <<'HTML';

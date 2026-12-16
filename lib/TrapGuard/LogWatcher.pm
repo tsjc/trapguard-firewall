@@ -465,4 +465,32 @@ sub close_all {
     return 1;
 }
 
+# Detect optional kernel event-driven wakeup backend (Linux::Inotify2 / IO::KQueue) with poll fallback (#76, #699, #1017, #1018)
+sub detect_event_backend {
+    if ($^O eq 'linux' && eval { require Linux::Inotify2; 1 }) {
+        return { backend => 'inotify', module => 'Linux::Inotify2', zero_poll => 1 };
+    }
+    if (($^O eq 'darwin' || $^O =~ /bsd/i) && eval { require IO::KQueue; 1 }) {
+        return { backend => 'kqueue', module => 'IO::KQueue', zero_poll => 1 };
+    }
+    return { backend => 'stat_poll', module => 'core', zero_poll => 0 };
+}
+
+# Deterministic multi-worker path sharding for 10,000+ vhost shared-hosting nodes (#92, #674)
+sub shard_paths {
+    my ($paths, $worker_idx, $worker_total) = @_;
+    $paths ||= [];
+    my $tot = int($worker_total || 1);
+    $tot = 1 if $tot < 1;
+    my $idx = int($worker_idx || 0) % $tot;
+    return [ @{$paths} ] if $tot == 1;
+    my @out;
+    for my $p (@{$paths}) {
+        my $h = 0;
+        for my $ch (split //, ($p // '')) { $h = ($h * 31 + ord($ch)) & 0x7fffffff; }
+        push @out, $p if ($h % $tot) == $idx;
+    }
+    return \@out;
+}
+
 1;

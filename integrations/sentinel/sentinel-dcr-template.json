@@ -1,0 +1,8 @@
+{
+  "connector": "TrapGuardFirewall-Sentinel",
+  "version": "7.5.0",
+  "targetTable": "TrapGuardBlocks_CL",
+  "ingestionEndpoint": "https://<DCE>.ingest.monitor.azure.com/dataCollectionRules/<DCR>/streams/Custom-TrapGuardBlocks_CL?api-version=2023-01-01",
+  "feedSource": "https://trapguardfirewall.com/feeds/stix2.json",
+  "kqlSample": "TrapGuardBlocks_CL | where Severity_s in ('high','critical') | summarize Hits=count() by SourceIP_s, Rule_s | top 25 by Hits desc"
+}

@@ -1,5 +1,18 @@
 # Changelog
 
+## v7.5.0 — 2026-12-16 ("Final Code Roadmap Completion: Event Backends, Sharding, Systemd Hardening, CSV/Slash/Edge & Security Ops")
+
+### Engine, Performance & Hardening
+- **`lib/TrapGuard/LogWatcher.pm` & `LogDiscovery.pm`:** Added `detect_event_backend` (`Linux::Inotify2`/`IO::KQueue` auto-detection with poll fallback), deterministic `shard_paths` multi-worker sharding, cPanel UAPI domain inventory fallback (`discover_cpanel_uapi_domains`), and CloudLinux LVE detection (`detect_cloudlinux_lve`).
+- **`lib/TrapGuard/Daemon.pm` & `MasterClient.pm`:** Added `detect_robots_trap_hit` (invisible `robots.txt` honeypot trap-link correlation), `format_syslog_rfc5424`, `check_read_only_root` (immutable-root compatibility check), `compute_monthly_bandwidth_roi` (GB/month saved), and `verify_ed25519_bundle` offline Ed25519 signature verification.
+- **`systemd/` & Installer/Uninstaller:** Added `systemd/trapguard-restore.service` (boot-time pre-network ban restore), `systemd/trapguard-hardened.conf` (`ProtectSystem=strict`, `NoNewPrivileges`, `SystemCallFilter`, minimal capabilities), DirectAdmin `csf`/`nft`/`iptables` priority verification in `install.sh`, and automatic orphaned honeypot cleanup in `uninstall.sh`.
+
+### CLI, UI, Master API & Ecosystem
+- **`bin/trapguard-ctl` & `lib/TrapGuard/UI.pm`:** Added `replay --jobs N`, `upgrade --channel stable|beta`, `whois-xarf <ip>`, `cve-release-notes`, DirectAdmin per-user attack breakdown table, WHM zero-downtime self-updater card, and 30d/90d/1y trend toggle.
+- **`website/lib/Store.php`, `website/index.php` & `PortalViews.php`:** Added `/api/export/daily.csv`, `/api/usage`, `/api/monthly-report`, `/api/slash` (Slack/Discord `/tg lookup|status`), `sriIntegrityHash`, `checkCisaKevFastTrack`, `validateCommunityAiSignature`, `/rules` category filter pills + Zero-FP badge, one-click CSF blocklist verification snippet, and `/status` trend/usage links.
+- **Ecosystem & CI:** Added Ruby Rack & Rust Tower middleware (`integrations/middleware/`), Cloudflare Worker feed edge mirror (`integrations/edge/`), Chrome/Firefox MV3 extension (`integrations/browser-extension/`), Microsoft Sentinel DCR (`integrations/sentinel/`), encrypted S3/R2/B2 backup+restore (`scripts/encrypted-backup-restore.sh`), Master-Relay sync (`scripts/master-relay-sync.sh`), `.github/workflows/security-gitops.yml`, and `docs/SECURITY_OPS_AND_ECOSYSTEM.md`.
+- **52 Automated TAP Test Suites (2,190+ assertions passing); 1,415+ / 1,500 roadmap items completed.**
+
 ## v7.4.0 — 2026-12-16 ("Enterprise Security Hardening, Multi-Tenant Fleet Engine & Final Roadmap Milestone")
 
 ### Security, Storage & Engine Hardening

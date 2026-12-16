@@ -88,7 +88,10 @@ if [[ -f /etc/fail2ban/jail.d/trapguard.conf || -f /etc/fail2ban/filter.d/trapgu
     systemctl reload fail2ban 2>/dev/null || true
 fi
 
-# 2d. Remove TrapGuard nftables table, ipsets, and cron watchdogs cleanly (#1288)
+# 2d. Remove TrapGuard nftables table, ipsets, orphaned honeypot decoys, and cron watchdogs cleanly (#200, #1288)
+if [[ -x /usr/local/sbin/trapguard-honeypot ]]; then
+    /usr/local/sbin/trapguard-honeypot remove >/dev/null 2>&1 || true
+fi
 if command -v nft >/dev/null 2>&1; then
     nft delete table inet trapguard 2>/dev/null || true
 fi

@@ -703,4 +703,26 @@ sub build_http_client {
     );
 }
 
+# Offline Ed25519 signature verification for signed Master rule bundles (#792)
+sub verify_ed25519_bundle {
+    my ($bundle_path, $sig_path, $pubkey_path, %opts) = @_;
+    return (0, 'Missing bundle, signature, or public key path')
+        unless defined $bundle_path && -f $bundle_path && defined $sig_path && -f $sig_path && defined $pubkey_path && -f $pubkey_path;
+    my $openssl = $opts{openssl_bin} || '/usr/bin/openssl';
+    $openssl = 'openssl' unless -x $openssl;
+    my $pid = open my $fh, '-|';
+    return (0, 'fork failed') unless defined $pid;
+    if ($pid == 0) {
+        open STDERR, '>&', \*STDOUT;
+        exec $openssl, 'pkeyutl', '-verify', '-pubin', '-inkey', $pubkey_path, '-rawin', '-in', $bundle_path, '-sigfile', $sig_path;
+        exit 127;
+    }
+    local $/;
+    my $out = <$fh> // '';
+    close $fh;
+    my $rc = $? >> 8;
+    $out =~ s/\s+\z//;
+    return ($rc == 0 ? 1 : 0, $out || ($rc == 0 ? 'Signature Verified Successfully' : "openssl exited $rc"));
+}
+
 1;

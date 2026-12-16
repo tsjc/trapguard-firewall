@@ -1,0 +1,13 @@
+[Unit]
+Description=TrapGuard Firewall Pre-Network Ban Set Restore
+DefaultDependencies=no
+Before=network-pre.target nginx.service httpd.service apache2.service lsws.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/trapguard-ctl sync-all
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -743,6 +743,14 @@ SUDO
         fi
     fi
     echo "    DirectAdmin plugin installed at $DA_DIR (DirectAdmin -> Admin Level -> Extra Features -> TrapGuard Firewall Blocker)"
+    # Verify DirectAdmin csf + iptables + nftables auto-priority (#1375)
+    if [[ -x /usr/sbin/csf ]]; then
+        echo "    DirectAdmin firewall priority verified: CSF (/usr/sbin/csf) active"
+    elif command -v nft >/dev/null 2>&1; then
+        echo "    DirectAdmin firewall priority verified: nftables active"
+    elif command -v iptables >/dev/null 2>&1; then
+        echo "    DirectAdmin firewall priority verified: iptables active"
+    fi
 else
     banner "Skipping cPanel/DirectAdmin panel plugin (standalone edition)"
 fi

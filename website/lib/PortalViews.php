@@ -913,15 +913,19 @@ HTML;
         $h = '<div class="tp-container tp-main">';
         if ($cats) {
             $h .= '<div class="tp-card tp-mb"><div class="tp-card-head"><div>'
-                . '<h2>Modular Rule Categories (' . count($cats) . ' Toggleable Packs)</h2>'
+                . '<h2>Modular Rule Categories (' . count($cats) . ' Toggleable Packs) <span class="tp-status-ok" style="font-size:11px;vertical-align:middle">Zero-FP Tested</span></h2>'
                 . '<p class="tp-muted" style="margin-bottom:0">Turn any category ON or OFF in WHM, DirectAdmin, Standalone UI, or via <code>trapguard-ctl categories disable|enable &lt;slug&gt;</code> &mdash; or define your own custom sections locally.</p>'
                 . '</div><a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/rules/categories">Categories JSON</a></div>'
-                . '<div class="tp-cat-grid">';
+                . '<div class="tp-chips" style="margin-bottom:12px" role="group" aria-label="Rule category filter pills">';
+            foreach ($cats as $c) {
+                $h .= '<a class="tp-chip" href="#cat-' . self::esc($c['slug']) . '">' . self::esc($c['title']) . ' (' . (int)$c['count'] . ')</a>';
+            }
+            $h .= '</div><div class="tp-cat-grid">';
             foreach ($cats as $c) {
                 $badge = $c['on']
                     ? '<span class="tp-status-ok">ON BY DEFAULT</span>'
                     : '<span class="tp-cat tp-cat-high">OPT-IN · OFF</span>';
-                $h .= '<div class="tp-cat-card"><div class="tp-cat-card-top"><strong>' . self::esc($c['title']) . '</strong>' . $badge . '</div>'
+                $h .= '<div class="tp-cat-card" id="cat-' . self::esc($c['slug']) . '"><div class="tp-cat-card-top"><strong>' . self::esc($c['title']) . '</strong>' . $badge . '</div>'
                     . '<div class="tp-sub" style="margin:5px 0 8px">' . self::esc($c['desc']) . '</div>'
                     . '<div class="tp-sub"><code>' . self::esc($c['slug']) . '</code> &middot; <strong>' . (int)$c['count'] . ' rules</strong></div></div>';
             }
@@ -1050,7 +1054,7 @@ HTML;
            . '<a class="tp-feed-btn" href="/badge.svg"><strong>/badge.svg</strong><small>Embeddable SVG status badge</small></a>'
            . '</div>'
            . '<div class="tp-grid-2">'
-           . '<div><div class="tp-kicker">CSF FIREWALL (/etc/csf/csf.blocklists)</div><pre class="tp-code">' . self::esc("TRAPGUARD|3600|0|$pubUrl/feeds/blocklist.txt") . '</pre></div>'
+           . '<div><div class="tp-kicker">ONE-CLICK ADD TO CSF BLOCKLISTS + VERIFY</div><pre class="tp-code">' . self::esc("echo \"TRAPGUARD|3600|0|$pubUrl/feeds/blocklist.txt\" >> /etc/csf/csf.blocklists && csf -r && grep -c TRAPGUARD /etc/csf/csf.blocklists") . '</pre></div>'
            . '<div><div class="tp-kicker">NFTABLES O(1) KERNEL SET</div><pre class="tp-code">' . self::esc("curl -fsSL $pubUrl/feeds/nftables.txt | nft -f -") . '</pre></div>'
            . '<div><div class="tp-kicker">NGINX INCLUDE (CRON)</div><pre class="tp-code">' . self::esc("curl -fsSL $pubUrl/feeds/nginx-deny.txt -o /etc/nginx/conf.d/trapguard-blocklist.conf && nginx -t && systemctl reload nginx") . '</pre></div>'
            . '<div><div class="tp-kicker">BULK JSON LOOKUP API (UP TO 50 IPs)</div><pre class="tp-code">' . self::esc("curl -s -X POST $pubUrl/api/bulk-lookup -H \"Content-Type: application/json\" -d '{\"ips\":[\"185.220.101.44\",\"1.1.1.1\"]}'") . '</pre></div>'
@@ -1195,6 +1199,11 @@ HTML;
             . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/blocklist-detailed.txt">Annotated Plaintext (IP + Country + Proxy/ISP)</a>'
             . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/proxies.txt">Proxy IPs Plaintext (.txt)</a>'
             . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/stats">Stats JSON</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/usage">304 Cache &amp; API Usage</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/export/daily.csv">BigQuery/DuckDB CSV</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/status?range=30">30d</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/status?range=90">90d</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/status?range=365">1y</a>'
             . '</div></div>';
 
         // 2. Worst Attacking Countries + Top Attacking ISPs

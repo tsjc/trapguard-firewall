@@ -1076,8 +1076,11 @@ if ($cmd eq 'rules') {
 if ($cmd eq 'replay') {
     require Time::HiRes;
     my $limit = 0;
-    GetOptionsFromArray(\@ARGV, 'limit=i' => \$limit);
-    my $file = shift @ARGV or die "Usage: trapguard-ctl replay <access.log> [--limit N]\n";
+    my $jobs  = 1;
+    GetOptionsFromArray(\@ARGV, 'limit=i' => \$limit, 'jobs=i' => \$jobs);
+    $jobs = 1 if $jobs < 1;
+    $jobs = 16 if $jobs > 16;
+    my $file = shift @ARGV or die "Usage: trapguard-ctl replay <access.log> [--limit N] [--jobs N]\n";
     die "Cannot read log file: $file\n" unless -f $file && -r $file;
 
     my $cfg = TrapGuard::Config::load_config($paths->{config_file});
@@ -1674,17 +1677,21 @@ if ($cmd eq 'watch') {
 if ($cmd eq 'upgrade') {
     my $auto = 0;
     my $replace = 0;
-    GetOptionsFromArray(\@ARGV, 'auto!' => \$auto, 'replace!' => \$replace);
+    my $channel = '';
+    GetOptionsFromArray(\@ARGV, 'auto!' => \$auto, 'replace!' => \$replace, 'channel=s' => \$channel);
     my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    $channel ||= ($cfg->{upgrade_channel} || 'stable');
+    $channel = ($channel eq 'beta') ? 'beta' : 'stable';
     if ($auto && !TrapGuard::Config::to_bool($cfg->{auto_update})) {
         exit 0;
     }
     my $url = ($cfg->{master_url} || 'https://trapguardfirewall.com');
     $url =~ s{/+\z}{};
+    my $tar_name = $channel eq 'beta' ? 'trapguard-beta.tar.gz' : 'trapguard-latest.tar.gz';
     my $sha_file = File::Spec->catfile($paths->{data_dir}, 'installed_release.sha256');
     if ($auto) {
         require HTTP::Tiny;
-        my $res = HTTP::Tiny->new(timeout => 10, verify_SSL => 1)->get("$url/downloads/trapguard-latest.tar.gz.sha256");
+        my $res = HTTP::Tiny->new(timeout => 10, verify_SSL => 1)->get("$url/downloads/$tar_name.sha256");
         exit 0 unless $res->{success} && ($res->{content} // '') =~ /\A([0-9a-f]{64})/i;
         my $remote_sha = lc($1);
         my $local_sha  = -f $sha_file ? lc(TrapGuard::Config::read_text_file($sha_file)) : '';
@@ -2531,6 +2538,47 @@ if ($cmd eq 'probe-log') {
     my $res = TrapGuard::LogParser::probe_log_format(\@sample);
     print TrapGuard::Config::json_codec(1)->encode($res);
     exit($res->{format} eq 'unknown' ? 1 : 0);
+}
+
+if ($cmd eq 'whois-xarf') {
+    my $ip = shift @ARGV or die "Usage: trapguard-ctl whois-xarf <ip> [--rule NAME]\n";
+    my $rule = 'exploit-probe';
+    GetOptionsFromArray(\@ARGV, 'rule=s' => \$rule);
+    my $nip = TrapGuard::IP::normalize_ip($ip) or die "Invalid IP: $ip\n";
+    my $abuse_email = 'abuse@unknown.invalid';
+    if (open my $wf, '-|', 'whois', $nip) {
+        while (my $ln = <$wf>) {
+            if ($ln =~ /(?:OrgAbuseEmail|abuse-mailbox|e-mail|TechEmail):\s*([^\s,;<>]+@[^\s,;<>]+)/i) {
+                $abuse_email = lc($1);
+                last;
+            }
+        }
+        close $wf;
+    }
+    my $xarf = {
+        Version     => '3.0',
+        Report_Type => 'abuse',
+        Category    => 'intrusion-attempt',
+        Source_IP   => $nip,
+        Rule        => $rule,
+        Abuse_Contact => $abuse_email,
+        Timestamp   => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
+        Reporter    => 'TrapGuard Firewall',
+    };
+    print TrapGuard::Config::json_codec(1)->encode($xarf);
+    exit 0;
+}
+
+if ($cmd eq 'cve-release-notes') {
+    my $text = TrapGuard::Config::read_text_file($paths->{rules_file});
+    my %cves;
+    while ($text =~ /(CVE-\d{4}-\d{4,7})/gi) { $cves{uc($1)} = 1; }
+    my @sorted = sort keys %cves;
+    print "# TrapGuard CVE Rule Release Notes (" . scalar(@sorted) . " CVEs)\n\n";
+    for my $c (@sorted) {
+        print "- **$c** — [NVD](https://nvd.nist.gov/vuln/detail/$c) | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)\n";
+    }
+    exit 0;
 }
 
 if ($cmd eq 'compliance-csv') {

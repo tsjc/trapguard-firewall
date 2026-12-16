@@ -1,0 +1,32 @@
+name: Security, Secrets & GitOps Rules Gate
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  secret-and-slsa-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Secret pattern scan (no keys/tokens committed) (#896)
+        run: |
+          if grep -rnE '(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|-----BEGIN (RSA|EC|OPENSSH) PRIVATE KEY-----)' bin/ lib/ website/ scripts/ config/; then
+            echo "Potential hardcoded secret detected!" >&2
+            exit 1
+          fi
+          echo "Zero hardcoded secrets detected."
+      - name: GitOps Rules Audit & Zero-FP Benign Corpus Gate (#830, #901, #945)
+        run: |
+          perl -Ilib bin/trapguard-ctl audit-rules config/rules.conf
+          perl -Ilib scripts/verify-benign-corpus.pl
+      - name: Reproducible Release & SLSA Provenance Check (#859)
+        run: |
+          perl scripts/verify-release.pl .
+          sha256sum website/downloads/trapguard-latest.tar.gz > provenance.sha256
+          cat provenance.sha256
+      - name: Performance Regression Gate (>= 20,000 lines/sec) (#978)
+        run: |
+          perl -Ilib scripts/benchmark.pl

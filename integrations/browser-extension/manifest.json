@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "TrapGuard IP Reputation Lookup",
+  "version": "7.5.0",
+  "description": "Instant right-click TrapGuard Firewall threat reputation lookup for any IP address on screen (#916).",
+  "permissions": ["contextMenus"],
+  "host_permissions": ["https://trapguardfirewall.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

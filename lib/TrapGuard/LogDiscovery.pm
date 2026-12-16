@@ -186,4 +186,44 @@ sub is_network_or_virtual_fs {
     return ($best_fs =~ /\A(?:nfs|nfs4|cifs|smb3|smbfs|fuse(?:\..*)?|autofs|sshfs|glusterfs|ceph)\z/) ? 1 : 0;
 }
 
+# cPanel API2 / UAPI domain inventory fallback when userdata files are customized (#592)
+sub discover_cpanel_uapi_domains {
+    my (%opts) = @_;
+    my $raw = $opts{json_output};
+    if (!defined $raw && -x '/usr/sbin/whmapi1') {
+        if (open my $fh, '-|', '/usr/sbin/whmapi1', '--output=json', 'get_domain_info') {
+            local $/;
+            $raw = <$fh>;
+            close $fh;
+        }
+    }
+    return [] unless defined $raw && $raw ne '';
+    my ($data) = TrapGuard::Config::decode_json_safe($raw, max_bytes => 4_194_304);
+    return [] unless ref($data) eq 'HASH' && ref($data->{data}) eq 'HASH' && ref($data->{data}{domains}) eq 'ARRAY';
+    my @out;
+    for my $d (@{$data->{data}{domains}}) {
+        next unless ref($d) eq 'HASH' && ($d->{domain} // '') ne '';
+        push @out, {
+            domain  => lc($d->{domain}),
+            user    => ($d->{user} // ''),
+            docroot => ($d->{docroot} // ''),
+        };
+    }
+    return \@out;
+}
+
+# CloudLinux LVE resource-isolation awareness (#586)
+sub detect_cloudlinux_lve {
+    my (%opts) = @_;
+    my $lve_proc = defined $opts{lve_proc} ? $opts{lve_proc} : '/proc/lve/list';
+    my $cagefs   = defined $opts{cagefs_bin} ? $opts{cagefs_bin} : '/usr/sbin/cagefsctl';
+    my $has_lve  = (-r $lve_proc) ? 1 : 0;
+    my $has_cage = (-x $cagefs) ? 1 : 0;
+    return {
+        cloudlinux_lve => $has_lve,
+        cagefs_enabled => $has_cage,
+        advice         => ($has_lve ? 'Run trapguardd outside LVE limits (root/systemd slice) so tenant CPU caps never throttle log tailing' : 'Standard Linux kernel'),
+    };
+}
+
 1;

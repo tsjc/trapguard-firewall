@@ -798,6 +798,28 @@ if ($path === '/api/compliance') {
     sendJson(200, Store::exportComplianceEvidence($stats, $fw), true);
 }
 
+// Historical Daily CSV export for BigQuery / Snowflake / DuckDB (#798)
+if ($path === '/api/export/daily.csv') {
+    $day = preg_replace('/[^0-9\-]/', '', (string)($_GET['date'] ?? gmdate('Y-m-d')));
+    sendCachedBody('text/csv; charset=utf-8', $store->exportHistoricalCsv($day), 120, true);
+}
+
+// Feed 304 Not Modified Bandwidth Savings & API Usage Analytics (#645, #799)
+if ($path === '/api/usage') {
+    sendJson(200, ['ok' => true, 'feed_cache' => $store->feedCacheHitStats()], true);
+}
+
+// Monthly State of Web Exploit & AI Scanning Report (#917, #1322)
+if ($path === '/api/monthly-report') {
+    sendJson(200, ['ok' => true, 'report' => $store->computeMonthlyAiReport()], true);
+}
+
+// Slack & Discord interactive /tg slash command responder (#779)
+if ($path === '/api/slash') {
+    $cmdText = (string)($_POST['text'] ?? $_GET['text'] ?? 'status');
+    sendJson(200, $store->slackDiscordSlashCommand($cmdText), true);
+}
+
 if ($path === '/api/cf-check') {
     $viaCf = !empty($_SERVER['HTTP_CF_CONNECTING_IP']) || !empty($_SERVER['HTTP_CF_RAY']);
     sendJson(200, [

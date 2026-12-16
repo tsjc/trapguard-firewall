@@ -259,6 +259,23 @@ $assert(Store::detectNewAdminLoginIp('203.0.113.9', ['198.51.100.1']) === true, 
 $ptHtml = \TrapGuard\PortalViews::renderPartnersPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall');
 $assert(strpos($ptHtml, 'Trusted Hosting Partners') !== false, 'v7.4 renderPartnersPage renders cleanly');
 
+// v7.5 tests: SRI, CSV export, cache hit stats, monthly AI report, slash commands, CISA KEV fast-track, community AI sig
+$assert(strpos(Store::sriIntegrityHash('trapguard'), 'sha384-') === 0, 'v7.5 sriIntegrityHash computes sha384 SRI');
+$csvOut = $store->exportHistoricalCsv(7);
+$assert(strpos($csvOut, 'ip,status,hits') === 0, 'v7.5 exportHistoricalCsv emits CSV header');
+$usage = $store->feedCacheHitStats();
+$assert(isset($usage['estimated_304_ratio_pct']), 'v7.5 feedCacheHitStats returns 304 cache metric');
+$mrep = $store->computeMonthlyAiReport();
+$assert(isset($mrep['active_blacklisted']) && isset($mrep['period']), 'v7.5 computeMonthlyAiReport summarizes fleet stats');
+$slash = $store->slackDiscordSlashCommand('/tg status');
+$assert(strpos((string)($slash['text'] ?? ''), 'TrapGuard Status:') === 0, 'v7.5 slackDiscordSlashCommand handles /tg status');
+$kev = $store->checkCisaKevFastTrack([['cve' => 'CVE-2026-9999', 'severity' => 'critical', 'path' => '/x']]);
+$assert(count($kev) === 1, 'v7.5 checkCisaKevFastTrack isolates critical CVE rules');
+$cai = $store->validateCommunityAiSignature('MyNewBot/1.0');
+$assert(!empty($cai['ok']), 'v7.5 validateCommunityAiSignature accepts clean bot UA');
+$caiBad = $store->validateCommunityAiSignature('Googlebot');
+$assert(empty($caiBad['ok']), 'v7.5 validateCommunityAiSignature rejects core search engine UA');
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }

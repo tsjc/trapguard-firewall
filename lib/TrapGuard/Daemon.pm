@@ -289,6 +289,58 @@ sub estimate_category_savings {
     return { counts => \%cats, estimated_mb_saved => \%mb };
 }
 
+# Honeypot robots.txt invisible trap-link correlation (#1191)
+sub detect_robots_trap_hit {
+    my ($path, $trap_path) = @_;
+    return 0 unless defined $path && defined $trap_path && $trap_path ne '';
+    my $np = lc($path);
+    my $tp = lc($trap_path);
+    return ($np eq $tp || index($np, $tp) == 0) ? 1 : 0;
+}
+
+# RFC 5424 structured syslog formatter for rsyslog/journald forwarding (#833)
+sub format_syslog_rfc5424 {
+    my (%ev) = @_;
+    my $pri  = int($ev{pri} || 132);    # local0.warning
+    my $ts   = $ev{iso_time} || strftime('%Y-%m-%dT%H:%M:%SZ', gmtime($ev{ts} || CORE::time()));
+    my $host = $ev{host}     || 'localhost';
+    my $ip   = $ev{ip}       || '-';
+    my $rule = $ev{rule}     || '-';
+    my $dom  = $ev{domain}   || '-';
+    return "<$pri>1 $ts $host trapguardd $$ BLOCK [trapguard\@32473 ip=\"$ip\" rule=\"$rule\" domain=\"$dom\"] Blocked $ip via $rule";
+}
+
+# Zero-write / immutable-root compatibility audit (#1088)
+sub check_read_only_root {
+    my ($paths) = @_;
+    $paths ||= TrapGuard::Config::default_paths();
+    my $data_dir = $paths->{data_dir} || '/var/lib/trapguard';
+    my @mutable  = grep { defined $_ && $_ ne '' } (
+        $paths->{history_file}, $paths->{status_file}, $paths->{master_queue_file},
+        $paths->{master_rules_file}, $paths->{crawler_file}, $paths->{cloudflare_file},
+    );
+    my @outside = grep { index($_, $data_dir) != 0 } @mutable;
+    return {
+        immutable_root_ready => (@outside ? 0 : 1),
+        data_dir             => $data_dir,
+        outside_paths        => \@outside,
+    };
+}
+
+# Packet-drop ROI metric ('GB of malicious bandwidth saved this month', #693)
+sub compute_monthly_bandwidth_roi {
+    my ($blocks_count, %opts) = @_;
+    my $n        = int($blocks_count || 0);
+    my $req_per  = $opts{requests_per_ip} || 180;
+    my $kb_per   = $opts{kb_per_request}  || 4.5;
+    my $gb_saved = sprintf('%.3f', ($n * $req_per * $kb_per) / (1024 * 1024)) + 0;
+    return {
+        blocks_count       => $n,
+        estimated_requests => $n * $req_per,
+        gb_saved_month     => $gb_saved,
+    };
+}
+
 # Per-country safety override (#1226)
 sub is_country_allowed {
     my ($country, $allowed_list) = @_;

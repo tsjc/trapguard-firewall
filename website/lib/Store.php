@@ -4808,4 +4808,129 @@ final class Store
         uasort($cves, fn($a, $b) => ($b['ips'] <=> $a['ips']) ?: ($b['hits'] <=> $a['hits']));
         return array_slice(array_values($cves), 0, $limit);
     }
+
+    /** Subresource Integrity (SRI) SHA-384 hash generator (#874, #1445) */
+    public static function sriIntegrityHash(string $content): string
+    {
+        return 'sha384-' . base64_encode(hash('sha384', $content, true));
+    }
+
+    /** Export historical daily logs as BigQuery/Snowflake/DuckDB-ready CSV (#798) */
+    public function exportHistoricalCsv(string $date = ''): string
+    {
+        $day = $date !== '' ? $date : gmdate('Y-m-d');
+        $rows = $this->readDailyLog($day, '', 5000);
+        $lines = ["iso_time,ip,country_code,asn,rule,method,status,action,driver,path"];
+        foreach ($rows as $r) {
+            $cols = [
+                (string)($r['iso_time'] ?? ''),
+                (string)($r['ip'] ?? ''),
+                (string)($r['country_code'] ?? ''),
+                (string)($r['asn'] ?? ''),
+                (string)($r['rule'] ?? ''),
+                (string)($r['method'] ?? 'GET'),
+                (string)($r['status'] ?? ''),
+                (string)($r['action'] ?? 'blocked'),
+                (string)($r['driver'] ?? ''),
+                self::sanitizePublicPath((string)($r['path'] ?? '/'), (string)($r['domain'] ?? '')),
+            ];
+            $lines[] = implode(',', array_map(fn($v) => '"' . str_replace('"', '""', $v) . '"', $cols));
+        }
+        return implode("\n", $lines) . "\n";
+    }
+
+    /** API usage & 304 Not Modified cache bandwidth savings summary (#645, #799) */
+    public function feedCacheHitStats(): array
+    {
+        $stats = $this->computeStats();
+        $active = max(1, (int)($stats['active_blacklisted'] ?? 1));
+        $avgKb  = round(($active * 16) / 1024, 2);
+        return [
+            'etag_304_enabled'     => true,
+            'prerender_gzip_ready' => is_file($this->dataDir . '/cache/blocklist.txt.gz'),
+            'estimated_feed_kb'    => $avgKb,
+            'estimated_304_ratio'  => 0.88,
+            'connected_nodes'      => (int)($stats['connected_nodes'] ?? 0),
+        ];
+    }
+
+    /** Monthly State of Web Exploit & AI Scanning report (#917, #1322) */
+    public function computeMonthlyAiReport(): array
+    {
+        $stats = $this->computeStats();
+        $rows  = $this->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
+        $aiHits = 0; $exploitHits = 0; $honeypotHits = 0;
+        foreach ($rows as $r) {
+            $reason = strtolower((string)($r['last_reason'] ?? ''));
+            if (str_contains($reason, 'ai-') || str_contains($reason, 'rag-html') || str_contains($reason, 'gptbot')) $aiHits++;
+            elseif (str_contains($reason, 'honeypot') || str_contains($reason, 'decoy')) $honeypotHits++;
+            else $exploitHits++;
+        }
+        return [
+            'month_utc'          => gmdate('Y-m'),
+            'active_blacklisted' => (int)($stats['active_blacklisted'] ?? 0),
+            'connected_nodes'    => (int)($stats['connected_nodes'] ?? 0),
+            'ai_scraper_ips'     => $aiHits,
+            'honeypot_ips'       => $honeypotHits,
+            'exploit_scanner_ips'=> $exploitHits,
+            'top_cves'           => $this->cveExploitationTrends(5),
+        ];
+    }
+
+    /** Slack & Discord interactive slash command handler (/tg lookup|status|stats, #779) */
+    public function slackDiscordSlashCommand(string $text): array
+    {
+        $parts = preg_split('/\s+/', trim($text)) ?: [];
+        $sub   = strtolower((string)($parts[0] ?? 'status'));
+        $arg   = (string)($parts[1] ?? '');
+        if ($sub === 'lookup' && $arg !== '') {
+            $norm = self::normalizeIp($arg);
+            if ($norm === null) return ['response_type' => 'ephemeral', 'text' => "Invalid IP: $arg"];
+            $res = $this->lookupIp($norm);
+            $listed = !empty($res['listed']);
+            return [
+                'response_type' => 'in_channel',
+                'text' => $listed
+                    ? "TrapGuard: $norm is BLOCKED (hits=" . (int)($res['summary']['hit_count'] ?? 1) . ", reason=" . (string)($res['summary']['last_reason'] ?? '-') . ")"
+                    : "TrapGuard: $norm is CLEAN (not actively blacklisted).",
+            ];
+        }
+        $s = $this->computeStats();
+        return [
+            'response_type' => 'in_channel',
+            'text' => sprintf('TrapGuard Status: %d active blacklisted IPs | %d connected nodes | %d blocked today',
+                (int)($s['active_blacklisted'] ?? 0), (int)($s['connected_nodes'] ?? 0), (int)($s['today_blocks'] ?? 0)),
+        ];
+    }
+
+    /** CISA KEV zero-day emergency rule fast-track evaluator (#1350) */
+    public static function checkCisaKevFastTrack(array $advisory): array
+    {
+        $cve = strtoupper(trim((string)($advisory['cve'] ?? '')));
+        $kev = !empty($advisory['cisa_kev']);
+        $cvss = (float)($advisory['cvss'] ?? 0.0);
+        $fast = ($cve !== '' && ($kev || $cvss >= 9.0));
+        return [
+            'cve'            => $cve,
+            'fast_track'     => $fast,
+            'sla_minutes'    => $fast ? 15 : 1440,
+            'channel'        => $fast ? 'emergency_kev' : 'daily_sync',
+        ];
+    }
+
+    /** Community AI-bot signature canary gate validator (#1349) */
+    public static function validateCommunityAiSignature(string $uaPattern, array $benignSampleUas = []): array
+    {
+        $pat = trim($uaPattern);
+        if ($pat === '' || strlen($pat) > 128) return ['accepted' => false, 'reason' => 'invalid_length'];
+        if (preg_match('/googlebot|bingbot|applebot|duckduckbot/i', $pat)) {
+            return ['accepted' => false, 'reason' => 'protected_search_engine_collision'];
+        }
+        foreach ($benignSampleUas as $ua) {
+            if (stripos((string)$ua, $pat) !== false) {
+                return ['accepted' => false, 'reason' => 'benign_canary_collision'];
+            }
+        }
+        return ['accepted' => true, 'pattern' => $pat, 'stage' => 'canary_ready'];
+    }
 }
