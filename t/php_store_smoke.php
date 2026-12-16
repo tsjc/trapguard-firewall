@@ -298,6 +298,35 @@ $assert(($dig['cadence'] ?? '') === 'weekly' && ($dig['cron'] ?? '') === '0 7 * 
 $hpHtml = \TrapGuard\PortalViews::renderHome($store, [], 'TrapGuard');
 $assert(strpos($hpHtml, 'nonce="testnonce1234567890abcdef"') !== false, 'v7.6 PortalViews injects cryptographic CSP nonce onto inline scripts');
 
+// Live Proxies list, filtering, raw feed formatting & PortalViews page
+$lpData = [
+    'meta' => [
+        'last_run_at'      => gmdate('Y-m-d\TH:i:s\Z'),
+        'total_live'       => 3,
+        'by_protocol'      => ['socks5' => 1, 'http' => 1, 'https' => 1],
+        'ips_probed'       => 50,
+        'total_probed_ips' => 50,
+    ],
+    'proxies' => [
+        ['ip' => '45.9.20.11', 'port' => 1080, 'protocol' => 'socks5', 'uri' => 'socks5://45.9.20.11:1080', 'endpoint' => '45.9.20.11:1080', 'udp' => true, 'latency_ms' => 120, 'country' => 'NL', 'isp' => 'Hostinger', 'attack_count' => 14, 'last_verified_at' => gmdate('Y-m-d\TH:i:s\Z')],
+        ['ip' => '45.9.20.12', 'port' => 8080, 'protocol' => 'http', 'uri' => 'http://45.9.20.12:8080', 'endpoint' => '45.9.20.12:8080', 'udp' => false, 'latency_ms' => 240, 'country' => 'DE', 'isp' => 'Hetzner', 'attack_count' => 7, 'last_verified_at' => gmdate('Y-m-d\TH:i:s\Z')],
+        ['ip' => '45.9.20.13', 'port' => 3128, 'protocol' => 'https', 'uri' => 'https://45.9.20.13:3128', 'endpoint' => '45.9.20.13:3128', 'udp' => false, 'latency_ms' => 190, 'country' => 'US', 'isp' => 'DigitalOcean', 'attack_count' => 22, 'last_verified_at' => gmdate('Y-m-d\TH:i:s\Z')],
+    ],
+];
+file_put_contents($tmp . '/live_proxies.json', json_encode($lpData));
+$lpAll = $store->getLiveProxies();
+$assert(count($lpAll['proxies'] ?? []) === 3 && ($lpAll['meta']['total_live'] ?? 0) === 3, 'Live Proxies getLiveProxies returns all 3 entries');
+$lpS5 = $store->getLiveProxies('socks5');
+$assert(count($lpS5['proxies'] ?? []) === 1 && ($lpS5['proxies'][0]['port'] ?? 0) === 1080, 'Live Proxies protocol filter returns only SOCKS5');
+$rawAll = $store->formatLiveProxiesRaw(null, 'ip_port');
+$assert(trim($rawAll) === "45.9.20.11:1080\n45.9.20.12:8080\n45.9.20.13:3128", 'Live Proxies raw host:port feed emits exact clean IP:PORT lines');
+$rawUri = $store->formatLiveProxiesRaw(null, 'uri');
+$assert(strpos($rawUri, 'socks5://45.9.20.11:1080') !== false && strpos($rawUri, 'https://45.9.20.13:3128') !== false, 'Live Proxies raw URI feed emits protocol://IP:PORT lines');
+$rawHttps = $store->formatLiveProxiesRaw('https', 'ip_port');
+$assert(trim($rawHttps) === '45.9.20.13:3128', 'Live Proxies raw HTTPS feed filters accurately');
+$lpHtml = \TrapGuard\PortalViews::renderLiveProxiesPage($store, 'https://trapguardfirewall.com', 'all');
+$assert(strpos($lpHtml, 'Live Proxies') !== false && strpos($lpHtml, '45.9.20.11:1080') !== false && strpos($lpHtml, '/feeds/live-proxies.txt') !== false, 'PortalViews renderLiveProxiesPage renders live table and raw feed URLs');
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }

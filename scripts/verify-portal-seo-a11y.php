@@ -26,6 +26,7 @@ $pages = [
     'partners'   => PortalViews::renderPartnersPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall'),
     'webhooks'   => PortalViews::renderWebhooksDirectoryPage('https://trapguardfirewall.com', 'TrapGuard Firewall'),
     'roadmap'    => PortalViews::renderRoadmapPage('https://trapguardfirewall.com', 'TrapGuard Firewall'),
+    'liveproxies'=> PortalViews::renderLiveProxiesPage($store, 'https://trapguardfirewall.com', 'all', 'TrapGuard Firewall'),
 ];
 
 $errs = [];

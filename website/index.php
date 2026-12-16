@@ -465,6 +465,45 @@ if ($path === '/feeds/open-proxies.txt') {
     sendCachedBody('text/plain; charset=utf-8', $body, 60);
 }
 
+// Verified Live Proxies raw feeds (pure IP:PORT or protocol://IP:PORT — zero comment lines)
+if ($path === '/feeds/live-proxies.txt'
+    || $path === '/feeds/live-proxies-socks5.txt'
+    || $path === '/feeds/live-proxies-http.txt'
+    || $path === '/feeds/live-proxies-https.txt'
+    || $path === '/feeds/live-proxies-uri.txt')
+{
+    $proto = null;
+    if ($path === '/feeds/live-proxies-socks5.txt') $proto = 'socks5';
+    elseif ($path === '/feeds/live-proxies-http.txt') $proto = 'http';
+    elseif ($path === '/feeds/live-proxies-https.txt') $proto = 'https';
+    elseif (isset($_GET['proto']) && in_array(strtolower((string)$_GET['proto']), ['socks5', 'http', 'https'], true)) {
+        $proto = strtolower((string)$_GET['proto']);
+    }
+    $fmt = ($path === '/feeds/live-proxies-uri.txt' || (string)($_GET['format'] ?? '') === 'uri') ? 'uri' : 'ip_port';
+    $body = $store->formatLiveProxiesRaw($proto, $fmt);
+    sendCachedBody('text/plain; charset=utf-8', $body, 60, true);
+}
+
+if ($path === '/feeds/live-proxies.json' || $path === '/api/live-proxies') {
+    $proto = isset($_GET['proto']) && in_array(strtolower((string)$_GET['proto']), ['socks5', 'http', 'https'], true)
+        ? strtolower((string)$_GET['proto']) : null;
+    $lp = $store->getLiveProxies($proto);
+    sendJson(200, [
+        'ok'          => true,
+        'protocol'    => $proto ?? 'all',
+        'count'       => count($lp['proxies']),
+        'meta'        => $lp['meta'],
+        'raw_feeds'   => [
+            'all_ip_port' => $pubUrl . '/feeds/live-proxies.txt',
+            'all_uri'     => $pubUrl . '/feeds/live-proxies-uri.txt',
+            'socks5'      => $pubUrl . '/feeds/live-proxies-socks5.txt',
+            'http'        => $pubUrl . '/feeds/live-proxies-http.txt',
+            'https'       => $pubUrl . '/feeds/live-proxies-https.txt',
+        ],
+        'proxies'     => $lp['proxies'],
+    ], true);
+}
+
 if (preg_match('#^/feeds/country/([A-Za-z]{2})\.txt$#', $path, $cm)) {
     $cc   = strtoupper($cm[1]);
     $rows = $store->queryBlacklist(['status' => 'blocked', 'country' => $cc, 'limit' => 50000]);
@@ -977,6 +1016,11 @@ if ($path === '/openapi.json') {
             '/feeds/daily/{date}.json'  => ['get' => ['summary' => 'Privacy-sanitized daily UTC attack log (YYYY-MM-DD)']],
             '/feeds/rules.txt'          => ['get' => ['summary' => 'Daily Master Rules plaintext feed']],
             '/feeds/whitelisted-bots.txt' => ['get' => ['summary' => 'Official Search, AI Bot & Cloudflare whitelist CIDRs']],
+            '/feeds/live-proxies.txt'   => ['get' => ['summary' => 'Raw IP:PORT feed of verified live SOCKS5/HTTP/HTTPS proxies from attacking IPs']],
+            '/feeds/live-proxies-socks5.txt' => ['get' => ['summary' => 'Raw IP:PORT feed of verified live SOCKS5 proxies']],
+            '/feeds/live-proxies-http.txt'   => ['get' => ['summary' => 'Raw IP:PORT feed of verified live HTTP proxies']],
+            '/feeds/live-proxies-https.txt'  => ['get' => ['summary' => 'Raw IP:PORT feed of verified live HTTPS CONNECT proxies']],
+            '/feeds/live-proxies.json'  => ['get' => ['summary' => 'JSON feed of verified live proxies with latency, protocol & ASN']],
             '/metrics'                  => ['get' => ['summary' => 'Prometheus metrics exposition']],
         ],
     ];
@@ -1063,6 +1107,7 @@ if ($path === '/sitemap.xml') {
         ['/cpanel-plugin',  'weekly',  '0.9'],
         ['/rules',   'daily',   '0.9'],
         ['/feeds',   'daily',   '0.8'],
+        ['/live-proxies', 'hourly', '0.9'],
         ['/countries','hourly', '0.8'],
         ['/stats',   'hourly',  '0.8'],
         ['/docs/api','weekly',  '0.8'],
@@ -1085,6 +1130,16 @@ if ($path === '/sitemap.xml') {
         echo '<url><loc>' . $esc($pubUrl . '/ip/' . rawurlencode($ip)) . "</loc><lastmod>$today</lastmod><changefreq>daily</changefreq><priority>0.5</priority></url>\n";
     }
     echo "</urlset>\n";
+    exit;
+}
+
+// Tiny plain-text proxy verification echo used by TrapGuard Live Proxy Scanner (zero-FP proof)
+if ($path === '/api/proxy-check') {
+    http_response_code(200);
+    header('Content-Type: text/plain; charset=utf-8');
+    header('Cache-Control: no-store');
+    header('X-TrapGuard-Proxy-Check: ok');
+    echo "TRAPGUARD-PROXY-PROBE-OK:$peerIp\n";
     exit;
 }
 
@@ -1700,6 +1755,12 @@ if (preg_match('#^/cidr/([0-9a-fA-F:.]+)/(\d{1,3})$#', $path, $cm)) {
           . '</div></div>';
     echo PortalViews::shell("CIDR $cidr — $siteName", 'home', $body, $siteName);
     exit;
+}
+
+if ($path === '/live-proxies' || $path === '/proxies') {
+    $proto = isset($_GET['proto']) && in_array(strtolower((string)$_GET['proto']), ['socks5', 'http', 'https'], true)
+        ? strtolower((string)$_GET['proto']) : null;
+    sendHtml(200, PortalViews::renderLiveProxiesPage($store, $pubUrl, $siteName, $proto));
 }
 
 http_response_code(404);

@@ -5031,4 +5031,576 @@ final class Store
             'format'    => 'html',
         ];
     }
+
+    // =========================================================================
+    // Live Proxies Scanner & Verified Raw Feed (from confirmed attacking IPs)
+    // =========================================================================
+
+    public const LIVE_PROXY_SOCKS5_PORTS = [1080, 1081, 1085, 4145, 4153, 5678, 7890, 9050, 10808, 10809, 2080, 10800];
+    public const LIVE_PROXY_HTTP_PORTS   = [80, 8080, 3128, 8888, 8000, 8081, 8118, 8008, 3129, 8443, 3130, 7890, 9999];
+
+    /**
+     * Fast non-blocking parallel TCP port pre-screen across (ip, port) pairs.
+     * Returns only pairs where the remote TCP socket actually connected.
+     */
+    public static function asyncTcpPreScreen(array $targets, float $timeout = 1.0, int $concurrency = 240): array
+    {
+        $open = [];
+        foreach (array_chunk($targets, max(1, $concurrency)) as $batch) {
+            $sockets = [];
+            $meta    = [];
+            foreach ($batch as $idx => $t) {
+                $ip   = (string)($t['ip'] ?? '');
+                $port = (int)($t['port'] ?? 0);
+                if ($ip === '' || $port <= 0) continue;
+                $host = str_contains($ip, ':') ? "[$ip]" : $ip;
+                $errno = 0; $errstr = '';
+                $fp = @stream_socket_client(
+                    "tcp://$host:$port",
+                    $errno,
+                    $errstr,
+                    0,
+                    STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT
+                );
+                if (!$fp) continue;
+                stream_set_blocking($fp, false);
+                $k = (int)$fp;
+                $sockets[$k] = $fp;
+                $meta[$k]    = $t;
+            }
+
+            $deadline = microtime(true) + max(0.2, $timeout);
+            while (!empty($sockets)) {
+                $rem = $deadline - microtime(true);
+                if ($rem <= 0) break;
+                $sec  = (int)floor($rem);
+                $usec = (int)(($rem - $sec) * 1000000);
+                $r = null;
+                $w = array_values($sockets);
+                $e = array_values($sockets);
+                $n = @stream_select($r, $w, $e, $sec, $usec);
+                if ($n === false || $n === 0) break;
+                foreach ($w as $sock) {
+                    $k = (int)$sock;
+                    if (!isset($sockets[$k])) continue;
+                    // Verify TCP connection actually succeeded (not ECONNREFUSED)
+                    $peer = @stream_socket_get_name($sock, true);
+                    if ($peer !== false && $peer !== '') {
+                        $open[] = $meta[$k];
+                    }
+                    @fclose($sock);
+                    unset($sockets[$k], $meta[$k]);
+                }
+                foreach ($e as $sock) {
+                    $k = (int)$sock;
+                    if (!isset($sockets[$k])) continue;
+                    @fclose($sock);
+                    unset($sockets[$k], $meta[$k]);
+                }
+            }
+            foreach ($sockets as $sock) {
+                @fclose($sock);
+            }
+        }
+        return $open;
+    }
+
+    /**
+     * Actively verify a live open SOCKS5 proxy (RFC 1928) with zero false positives:
+     * 1) No-auth greeting (0x05 0x01 0x00 -> 0x05 0x00)
+     * 2) End-to-end TLS relay proof: CONNECT $verifyHost:443 -> verified TLS -> GET /api/proxy-check -> TRAPGUARD-PROXY-PROBE-OK:
+     *    (fallback: CONNECT captive.apple.com:80 -> GET /hotspot-detect.html -> exact Apple Success HTML)
+     * 3) RFC 1928 UDP ASSOCIATE probe
+     */
+    public static function verifySocks5Proxy(string $ip, int $port, float $timeout = 2.5, string $verifyHost = 'trapguardfirewall.com'): ?array
+    {
+        $t0   = microtime(true);
+        $host = str_contains($ip, ':') ? "[$ip]" : $ip;
+        $sec  = (int)max(1, ceil($timeout));
+        $errno = 0; $errstr = '';
+
+        $ok = false;
+        $ctx = stream_context_create([
+            'ssl' => [
+                'peer_name'        => $verifyHost,
+                'verify_peer'      => true,
+                'verify_peer_name' => true,
+                'SNI_enabled'      => true,
+            ],
+        ]);
+        $fp = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT, $ctx);
+        if (!$fp) return null;
+        stream_set_timeout($fp, $sec, 0);
+
+        // 1. RFC 1928 Greeting: version 5, 1 method, 0x00 (no-auth)
+        if (@fwrite($fp, "\x05\x01\x00") !== 3) { @fclose($fp); return null; }
+        $resp = @fread($fp, 2);
+        if (!is_string($resp) || strlen($resp) !== 2 || ord($resp[0]) !== 0x05 || ord($resp[1]) !== 0x00) {
+            @fclose($fp);
+            return null;
+        }
+
+        // 2. End-to-end TLS CONNECT relay to our own server ($verifyHost:443/api/proxy-check)
+        $hlen = strlen($verifyHost);
+        $req  = "\x05\x01\x00\x03" . chr($hlen) . $verifyHost . pack('n', 443);
+        if (@fwrite($fp, $req) === strlen($req)) {
+            $rep = @fread($fp, 4);
+            if (is_string($rep) && strlen($rep) >= 4 && ord($rep[0]) === 0x05 && ord($rep[1]) === 0x00) {
+                $atyp = ord($rep[3]);
+                if ($atyp === 0x01) { @fread($fp, 6); }
+                elseif ($atyp === 0x04) { @fread($fp, 18); }
+                elseif ($atyp === 0x03) {
+                    $bl = @fread($fp, 1);
+                    if (is_string($bl) && strlen($bl) === 1) { @fread($fp, ord($bl[0]) + 2); }
+                }
+                if (@stream_socket_enable_crypto($fp, true, STREAM_CRYPTO_METHOD_TLS_CLIENT) === true) {
+                    $http = "GET /api/proxy-check HTTP/1.1\r\nHost: $verifyHost\r\nUser-Agent: TrapGuard-LiveProxyCheck/1.0\r\nConnection: close\r\n\r\n";
+                    @fwrite($fp, $http);
+                    $body = (string)@fread($fp, 1024);
+                    if (preg_match('/^HTTP\/1\.[01]\s+200\b/i', $body) && str_contains($body, 'TRAPGUARD-PROXY-PROBE-OK:')) {
+                        $ok = true;
+                    }
+                }
+            }
+        }
+        @fclose($fp);
+
+        // Fallback for SOCKS5 proxies that allow port 80 HTTP but block 443
+        if (!$ok) {
+            $fp2 = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT);
+            if ($fp2) {
+                stream_set_timeout($fp2, $sec, 0);
+                if (@fwrite($fp2, "\x05\x01\x00") === 3 && @fread($fp2, 2) === "\x05\x00") {
+                    $h2 = 'captive.apple.com';
+                    $r2 = "\x05\x01\x00\x03" . chr(strlen($h2)) . $h2 . pack('n', 80);
+                    if (@fwrite($fp2, $r2) === strlen($r2)) {
+                        $rep2 = @fread($fp2, 4);
+                        if (is_string($rep2) && strlen($rep2) >= 4 && ord($rep2[0]) === 0x05 && ord($rep2[1]) === 0x00) {
+                            $atyp = ord($rep2[3]);
+                            if ($atyp === 0x01) { @fread($fp2, 6); }
+                            elseif ($atyp === 0x04) { @fread($fp2, 18); }
+                            elseif ($atyp === 0x03) {
+                                $bl = @fread($fp2, 1);
+                                if (is_string($bl) && strlen($bl) === 1) { @fread($fp2, ord($bl[0]) + 2); }
+                            }
+                            @fwrite($fp2, "GET /hotspot-detect.html HTTP/1.1\r\nHost: captive.apple.com\r\nConnection: close\r\n\r\n");
+                            $b2 = (string)@fread($fp2, 1024);
+                            if (preg_match('/^HTTP\/1\.[01]\s+200\b/i', $b2)
+                                && str_contains($b2, '<TITLE>Success</TITLE>')
+                                && str_contains($b2, '<BODY>Success</BODY>')) {
+                                $ok = true;
+                            }
+                        }
+                    }
+                }
+                @fclose($fp2);
+            }
+        }
+        if (!$ok) return null;
+        $latencyMs = (int)round((microtime(true) - $t0) * 1000);
+
+        // 3. Quick RFC 1928 UDP ASSOCIATE probe
+        $udp = false;
+        $fpU = @stream_socket_client("tcp://$host:$port", $errno, $errstr, min(1.5, $timeout), STREAM_CLIENT_CONNECT);
+        if ($fpU) {
+            stream_set_timeout($fpU, 1, 500000);
+            @fwrite($fpU, "\x05\x01\x00");
+            $rU = @fread($fpU, 2);
+            if (is_string($rU) && strlen($rU) === 2 && ord($rU[0]) === 0x05 && ord($rU[1]) === 0x00) {
+                @fwrite($fpU, "\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00");
+                $rA = @fread($fpU, 10);
+                if (is_string($rA) && strlen($rA) >= 4 && ord($rA[0]) === 0x05 && ord($rA[1]) === 0x00) {
+                    $udp = true;
+                }
+            }
+            @fclose($fpU);
+        }
+
+        return [
+            'ip'          => $ip,
+            'port'        => $port,
+            'protocol'    => 'socks5',
+            'endpoint'    => str_contains($ip, ':') ? "[$ip]:$port" : "$ip:$port",
+            'uri'         => 'socks5://' . (str_contains($ip, ':') ? "[$ip]:$port" : "$ip:$port"),
+            'latency_ms'  => max(1, $latencyMs),
+            'udp_support' => $udp,
+        ];
+    }
+
+    /**
+     * Actively verify a live open HTTP forward proxy and/or HTTPS CONNECT tunnel with zero false positives:
+     * - HTTPS: CONNECT $verifyHost:443 -> 200 -> verified TLS -> GET /api/proxy-check -> TRAPGUARD-PROXY-PROBE-OK:
+     * - HTTP:  GET http://captive.apple.com/hotspot-detect.html -> 200 + exact Apple Success HTML (immune to plain port-80 web servers)
+     */
+    public static function verifyHttpProxy(string $ip, int $port, float $timeout = 2.5, string $verifyHost = 'trapguardfirewall.com'): array
+    {
+        $verified = [];
+        $host = str_contains($ip, ':') ? "[$ip]" : $ip;
+        $sec  = (int)max(1, ceil($timeout));
+
+        // 1. HTTPS CONNECT tunnel verification (requires verified TLS cert + unique /api/proxy-check token)
+        $t0 = microtime(true);
+        $ctx = stream_context_create([
+            'ssl' => [
+                'peer_name'        => $verifyHost,
+                'verify_peer'      => true,
+                'verify_peer_name' => true,
+                'SNI_enabled'      => true,
+            ],
+        ]);
+        $errno = 0; $errstr = '';
+        $fp = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT, $ctx);
+        if ($fp) {
+            stream_set_timeout($fp, $sec, 0);
+            $req = "CONNECT $verifyHost:443 HTTP/1.1\r\nHost: $verifyHost:443\r\nUser-Agent: TrapGuard-LiveProxyCheck/1.0\r\nConnection: close\r\n\r\n";
+            @fwrite($fp, $req);
+            $head = '';
+            while (!feof($fp) && strlen($head) < 2048) {
+                $chunk = @fread($fp, 512);
+                if ($chunk === false || $chunk === '') break;
+                $head .= $chunk;
+                if (str_contains($head, "\r\n\r\n")) break;
+            }
+            if (preg_match('/^HTTP\/1\.[01]\s+200\b/i', $head)) {
+                $tlsOk = @stream_socket_enable_crypto($fp, true, STREAM_CRYPTO_METHOD_TLS_CLIENT);
+                if ($tlsOk === true) {
+                    @fwrite($fp, "GET /api/proxy-check HTTP/1.1\r\nHost: $verifyHost\r\nUser-Agent: TrapGuard-LiveProxyCheck/1.0\r\nConnection: close\r\n\r\n");
+                    $tlsBody = (string)@fread($fp, 1024);
+                    if (preg_match('/^HTTP\/1\.[01]\s+200\b/i', $tlsBody) && str_contains($tlsBody, 'TRAPGUARD-PROXY-PROBE-OK:')) {
+                        $verified[] = [
+                            'ip'          => $ip,
+                            'port'        => $port,
+                            'protocol'    => 'https',
+                            'endpoint'    => str_contains($ip, ':') ? "[$ip]:$port" : "$ip:$port",
+                            'uri'         => 'https://' . (str_contains($ip, ':') ? "[$ip]:$port" : "$ip:$port"),
+                            'latency_ms'  => max(1, (int)round((microtime(true) - $t0) * 1000)),
+                            'udp_support' => false,
+                        ];
+                    }
+                }
+            }
+            @fclose($fp);
+        }
+
+        // 2. Plain HTTP forward proxy verification (exact Apple captive-portal response prevents port-80 web server FPs)
+        $t1 = microtime(true);
+        $fp2 = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT);
+        if ($fp2) {
+            stream_set_timeout($fp2, $sec, 0);
+            $greq = "GET http://captive.apple.com/hotspot-detect.html HTTP/1.1\r\nHost: captive.apple.com\r\nUser-Agent: TrapGuard-LiveProxyCheck/1.0\r\nConnection: close\r\n\r\n";
+            @fwrite($fp2, $greq);
+            $resp = '';
+            while (!feof($fp2) && strlen($resp) < 2048) {
+                $chunk = @fread($fp2, 1024);
+                if ($chunk === false || $chunk === '') break;
+                $resp .= $chunk;
+            }
+            @fclose($fp2);
+            if (preg_match('/^HTTP\/1\.[01]\s+200\b/i', $resp)
+                && str_contains($resp, '<TITLE>Success</TITLE>')
+                && str_contains($resp, '<BODY>Success</BODY>')) {
+                $verified[] = [
+                    'ip'          => $ip,
+                    'port'        => $port,
+                    'protocol'    => 'http',
+                    'endpoint'    => str_contains($ip, ':') ? "[$ip]:$port" : "$ip:$port",
+                    'uri'         => 'http://' . (str_contains($ip, ':') ? "[$ip]:$port" : "$ip:$port"),
+                    'latency_ms'  => max(1, (int)round((microtime(true) - $t1) * 1000)),
+                    'udp_support' => false,
+                ];
+            }
+        }
+
+        return $verified;
+    }
+
+    /**
+     * Scan attacking IPs from Master blacklist for live working SOCKS5, HTTP & HTTPS proxies,
+     * re-verify existing live proxies, prune dead ones, and persist live_proxies.json.
+     */
+    public function scanLiveProxiesFromAttacks(
+        int $maxIps = 300,
+        float $tcpTimeout = 1.2,
+        float $verifyTimeout = 2.5,
+        string $verifyHost = 'trapguardfirewall.com'
+    ): array {
+        $t0        = microtime(true);
+        $now       = time();
+        $iso       = gmdate('Y-m-d\TH:i:s\Z', $now);
+        $liveFile  = $this->dataDir . '/live_proxies.json';
+        $intelFile = $this->dataDir . '/ip_intel.json';
+
+        $bl    = $this->readJsonHash($this->blacklistFile);
+        $intel = $this->readJsonHash($intelFile);
+        $prev  = $this->readJsonHash($liveFile);
+        $existing = is_array($prev['proxies'] ?? null) ? $prev['proxies'] : [];
+        $probeTs  = is_array($prev['ip_probed_ts'] ?? null) ? $prev['ip_probed_ts'] : [];
+
+        // Index existing live proxies by "proto://ip:port"
+        $liveMap = [];
+        foreach ($existing as $row) {
+            if (!is_array($row) || empty($row['ip']) || empty($row['port']) || empty($row['protocol'])) continue;
+            $k = strtolower((string)$row['protocol']) . '://' . (string)$row['ip'] . ':' . (int)$row['port'];
+            $liveMap[$k] = $row;
+        }
+
+        // Step 1: Re-verify all previously live proxies so dead ones are pruned promptly
+        $rechecked = 0;
+        $pruned    = 0;
+        foreach ($liveMap as $k => $row) {
+            $ip    = (string)$row['ip'];
+            $port  = (int)$row['port'];
+            $proto = strtolower((string)$row['protocol']);
+            $rechecked++;
+            $hit = null;
+            if ($proto === 'socks5') {
+                $hit = self::verifySocks5Proxy($ip, $port, $verifyTimeout, $verifyHost);
+            } else {
+                foreach (self::verifyHttpProxy($ip, $port, $verifyTimeout, $verifyHost) as $hv) {
+                    if ($hv['protocol'] === $proto) { $hit = $hv; break; }
+                }
+            }
+            if ($hit !== null) {
+                $row['latency_ms']       = $hit['latency_ms'];
+                $row['udp_support']      = $hit['udp_support'];
+                $row['last_verified_at'] = $iso;
+                $row['verified_ts']      = $now;
+                $row['fails']            = 0;
+                $row['checks_passed']    = (int)($row['checks_passed'] ?? 1) + 1;
+                $liveMap[$k]             = $row;
+            } else {
+                $fails = (int)($row['fails'] ?? 0) + 1;
+                $age   = $now - (int)($row['verified_ts'] ?? 0);
+                if ($fails >= 2 || $age > 86400) {
+                    unset($liveMap[$k]);
+                    $pruned++;
+                } else {
+                    $row['fails'] = $fails;
+                    $liveMap[$k]  = $row;
+                }
+            }
+        }
+
+        // Step 2: Select attacking IPs from BOTH master_blacklist.json AND last 14 days of daily/*.jsonl
+        $candidates = [];
+        $seen = [];
+        foreach ($bl as $ip => $r) {
+            if (!is_array($r)) continue;
+            if (($r['status'] ?? '') !== 'blocked' && ($now - (int)($r['last_ts'] ?? 0)) > 14 * 86400) continue;
+            $norm = self::normalizeIp((string)$ip);
+            if ($norm === null || str_contains($norm, ':')) continue;
+            $seen[$norm] = true;
+            [$prot] = $this->isProtectedIp($norm, '', null, true);
+            if ($prot) continue;
+            $lastProbe = (int)($probeTs[$norm] ?? 0);
+            if (($now - $lastProbe) < 4 * 3600) continue; // re-probe every 4h
+            $in = is_array($intel[$norm] ?? null) ? $intel[$norm] : [];
+            $prio = (!empty($in['is_proxy_intel']) || ($in['conn_slug'] ?? '') === 'vpn_proxy') ? 2 : 0;
+            if ($lastProbe === 0) $prio += 1;
+            $candidates[] = [
+                'ip'        => $norm,
+                'prio'      => $prio,
+                'last_ts'   => (int)($r['last_ts'] ?? 0),
+                'probed_ts' => $lastProbe,
+            ];
+        }
+        $dailyFiles = glob($this->dataDir . '/daily/*.jsonl') ?: [];
+        rsort($dailyFiles);
+        foreach (array_slice($dailyFiles, 0, 14) as $df) {
+            $lines = @file($df, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            if (!is_array($lines)) continue;
+            foreach ($lines as $ln) {
+                $ev = json_decode($ln, true);
+                $rawIp = is_array($ev) ? (string)($ev['ip'] ?? '') : '';
+                if ($rawIp === '') continue;
+                $norm = self::normalizeIp($rawIp);
+                if ($norm === null || isset($seen[$norm]) || str_contains($norm, ':')) continue;
+                $seen[$norm] = true;
+                [$prot] = $this->isProtectedIp($norm, '', null, true);
+                if ($prot) continue;
+                $lastProbe = (int)($probeTs[$norm] ?? 0);
+                if (($now - $lastProbe) < 4 * 3600) continue;
+                $in = is_array($intel[$norm] ?? null) ? $intel[$norm] : [];
+                $prio = (!empty($in['is_proxy_intel']) || ($in['conn_slug'] ?? '') === 'vpn_proxy') ? 2 : 0;
+                if ($lastProbe === 0) $prio += 1;
+                $candidates[] = [
+                    'ip'        => $norm,
+                    'prio'      => $prio,
+                    'last_ts'   => (int)($ev['ts'] ?? $now),
+                    'probed_ts' => $lastProbe,
+                ];
+            }
+        }
+        usort($candidates, function ($a, $b) {
+            if ($b['prio'] !== $a['prio']) return $b['prio'] <=> $a['prio'];
+            if ($a['probed_ts'] !== $b['probed_ts']) return $a['probed_ts'] <=> $b['probed_ts'];
+            return $b['last_ts'] <=> $a['last_ts'];
+        });
+        $selected = array_slice($candidates, 0, max(1, $maxIps));
+
+        // Step 3: Build (ip, port, family) matrix & run fast parallel async TCP pre-screen
+        $targets = [];
+        foreach ($selected as $c) {
+            $ip = $c['ip'];
+            $probeTs[$ip] = $now;
+            foreach (self::LIVE_PROXY_SOCKS5_PORTS as $p) {
+                $targets[] = ['ip' => $ip, 'port' => $p, 'family' => 'socks5'];
+            }
+            foreach (self::LIVE_PROXY_HTTP_PORTS as $p) {
+                $targets[] = ['ip' => $ip, 'port' => $p, 'family' => 'http'];
+            }
+        }
+        $openTargets = self::asyncTcpPreScreen($targets, $tcpTimeout, 240);
+
+        // Step 4: Full live protocol verification on every open port found
+        $newlyFound = 0;
+        $intelDirty = false;
+        foreach ($openTargets as $ot) {
+            $ip     = (string)$ot['ip'];
+            $port   = (int)$ot['port'];
+            $family = (string)$ot['family'];
+            $hits   = [];
+            if ($family === 'socks5') {
+                $h = self::verifySocks5Proxy($ip, $port, $verifyTimeout, $verifyHost);
+                if ($h !== null) $hits[] = $h;
+            } else {
+                $hits = self::verifyHttpProxy($ip, $port, $verifyTimeout, $verifyHost);
+            }
+            foreach ($hits as $hit) {
+                $k   = $hit['protocol'] . '://' . $ip . ':' . $port;
+                $blR = is_array($bl[$ip] ?? null) ? $bl[$ip] : [];
+                $inR = is_array($intel[$ip] ?? null) ? $intel[$ip] : [];
+                $old = $liveMap[$k] ?? null;
+                if ($old === null) $newlyFound++;
+
+                $liveMap[$k] = [
+                    'ip'                => $ip,
+                    'port'              => $port,
+                    'protocol'          => $hit['protocol'],
+                    'endpoint'          => $hit['endpoint'],
+                    'uri'               => $hit['uri'],
+                    'latency_ms'        => $hit['latency_ms'],
+                    'udp_support'       => $hit['udp_support'],
+                    'country_code'      => (string)($inR['country_code'] ?? ($blR['country_code'] ?? '')),
+                    'country'           => (string)($inR['country'] ?? ($blR['country'] ?? '')),
+                    'isp'               => (string)($inR['isp'] ?? ($inR['org'] ?? '')),
+                    'asn'               => (string)($inR['asn'] ?? ''),
+                    'attack_count'      => (int)($blR['count'] ?? 1),
+                    'last_rule'         => (string)($blR['last_rule'] ?? ''),
+                    'first_verified_at' => is_array($old) ? (string)($old['first_verified_at'] ?? $iso) : $iso,
+                    'last_verified_at'  => $iso,
+                    'verified_ts'       => $now,
+                    'fails'             => 0,
+                    'checks_passed'     => is_array($old) ? ((int)($old['checks_passed'] ?? 1) + 1) : 1,
+                ];
+
+                // Back-sync verified live proxy into ip_intel.json so /ip/<IP> dossiers reflect it too
+                $curIn = is_array($intel[$ip] ?? null) ? $intel[$ip] : ['ip' => $ip];
+                $curOpen = is_array($curIn['open_proxies'] ?? null) ? $curIn['open_proxies'] : [];
+                $label = strtoupper($hit['protocol']) . " :$port (Open)";
+                $existsLabel = false;
+                foreach ($curOpen as $co) {
+                    if (($co['label'] ?? '') === $label) { $existsLabel = true; break; }
+                }
+                if (!$existsLabel) {
+                    $curOpen[] = ['type' => strtoupper($hit['protocol']), 'port' => $port, 'open' => true, 'label' => $label];
+                }
+                $protos = is_array($curIn['proxy_protocols'] ?? null) ? $curIn['proxy_protocols'] : [];
+                $up = strtoupper($hit['protocol']);
+                if (!in_array($up, $protos, true)) $protos[] = $up;
+                $curIn['open_proxies']     = $curOpen;
+                $curIn['proxy_protocols']  = $protos;
+                $curIn['has_open_proxy']   = true;
+                $curIn['has_any_proxy']    = true;
+                $curIn['is_proxy_intel']   = true;
+                $curIn['connection_type']  = 'VPN / Proxy';
+                $curIn['conn_slug']        = 'vpn_proxy';
+                $curIn['proxy_checked_ts'] = $now;
+                $curIn['proxy_checked_at'] = $iso;
+                $intel[$ip]                = $curIn;
+                $intelDirty                = true;
+            }
+        }
+
+        // Sort live proxies by latency_ms ascending, then attack_count desc
+        $list = array_values($liveMap);
+        usort($list, function ($a, $b) {
+            $la = (int)($a['latency_ms'] ?? 9999);
+            $lb = (int)($b['latency_ms'] ?? 9999);
+            if ($la !== $lb) return $la <=> $lb;
+            return (int)($b['attack_count'] ?? 0) <=> (int)($a['attack_count'] ?? 0);
+        });
+
+        $byProto = ['socks5' => 0, 'http' => 0, 'https' => 0];
+        foreach ($list as $row) {
+            $p = strtolower((string)($row['protocol'] ?? ''));
+            if (isset($byProto[$p])) $byProto[$p]++;
+        }
+
+        // Bound probeTs map to active/recent 25,000 IPs
+        if (count($probeTs) > 25000) {
+            arsort($probeTs);
+            $probeTs = array_slice($probeTs, 0, 25000, true);
+        }
+
+        $meta = [
+            'last_run_at'      => $iso,
+            'last_run_ts'      => $now,
+            'total_live'       => count($list),
+            'by_protocol'      => $byProto,
+            'ips_probed'       => count($selected),
+            'total_probed_ips' => count($probeTs),
+            'open_ports_found' => count($openTargets),
+            'rechecked'        => $rechecked,
+            'newly_found'      => $newlyFound,
+            'pruned'           => $pruned,
+            'elapsed_sec'      => round(microtime(true) - $t0, 2),
+        ];
+
+        $this->writeJsonHash($liveFile, [
+            'meta'         => $meta,
+            'proxies'      => $list,
+            'ip_probed_ts' => $probeTs,
+        ]);
+        if ($intelDirty) {
+            $this->writeJsonHash($intelFile, $intel);
+        }
+        return $meta;
+    }
+
+    /** Retrieve verified live proxies (optionally filtered by socks5|http|https) */
+    public function getLiveProxies(?string $protocol = null): array
+    {
+        $raw  = $this->readJsonHash($this->dataDir . '/live_proxies.json');
+        $list = is_array($raw['proxies'] ?? null) ? $raw['proxies'] : [];
+        $meta = is_array($raw['meta'] ?? null) ? $raw['meta'] : [
+            'last_run_at'      => '',
+            'total_live'       => count($list),
+            'by_protocol'      => ['socks5' => 0, 'http' => 0, 'https' => 0],
+            'ips_probed'       => 0,
+            'total_probed_ips' => 0,
+        ];
+        $want = $protocol !== null ? strtolower(trim($protocol)) : '';
+        if ($want !== '' && in_array($want, ['socks5', 'http', 'https'], true)) {
+            $list = array_values(array_filter($list, fn($r) => strtolower((string)($r['protocol'] ?? '')) === $want));
+        }
+        return ['meta' => $meta, 'proxies' => $list];
+    }
+
+    /** Format verified live proxies as pure raw IP:PORT (or protocol://IP:PORT) feed */
+    public function formatLiveProxiesRaw(?string $protocol = null, string $format = 'ip_port'): string
+    {
+        $data = $this->getLiveProxies($protocol);
+        $seen = [];
+        $lines = [];
+        foreach ($data['proxies'] as $row) {
+            $ep  = (string)($row['endpoint'] ?? '');
+            $uri = (string)($row['uri'] ?? '');
+            $val = ($format === 'uri') ? $uri : $ep;
+            if ($val === '' || isset($seen[$val])) continue;
+            $seen[$val] = true;
+            $lines[] = $val;
+        }
+        return $lines ? implode("\n", $lines) . "\n" : '';
+    }
 }
