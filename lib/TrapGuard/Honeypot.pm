@@ -1179,4 +1179,16 @@ sub render_js_fingerprint_snippet {
     return q{<script>(function(){try{var f={wd:!!navigator.webdriver,pl:(navigator.plugins||[]).length,ln:(navigator.languages||[]).length,hl:/HeadlessChrome|PhantomJS|Playwright/i.test(navigator.userAgent||'')};var i=document.createElement('input');i.type='hidden';i.name='_tg_fp';i.value=JSON.stringify(f);var fm=document.querySelector('form');if(fm)fm.appendChild(i);}catch(e){}})();</script>};
 }
 
+# Automatic detection of cPanel mod_lsapi and ea-php handlers for decoy compatibility (#593)
+sub detect_cpanel_php_handler {
+    my (%opts) = @_;
+    my $conf = $opts{php_conf} || '/etc/cpanel/ea4/php.conf';
+    return { handler => 'unknown', mod_lsapi => 0, ea_php => 0, decoy_static_safe => 1 } unless -f $conf;
+    my $txt = TrapGuard::Config::read_text_file($conf);
+    my $is_lsapi  = ($txt =~ /\blsapi\b/i) ? 1 : 0;
+    my $is_eaphp  = ($txt =~ /\bea-php\d+\b/i) ? 1 : 0;
+    my $handler   = $is_lsapi ? 'mod_lsapi' : ($txt =~ /\bfpm\b/i ? 'php-fpm' : ($txt =~ /\bcgi\b/i ? 'cgi' : 'ea-php'));
+    return { handler => $handler, mod_lsapi => $is_lsapi, ea_php => $is_eaphp, decoy_static_safe => 1 };
+}
+
 1;

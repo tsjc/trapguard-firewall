@@ -231,10 +231,33 @@ foreach (['ssr-middleware-bypass', 'ai-agent-retry-loop:6/45s'] as $v73Rule) {
     $assert($okV73 === true, "v7.3 Master verifies behavioral rule '$v73Rule' (err=" . ($errV73 ?? '') . ')');
 }
 
-$whHtml = \TrapGuard\PortalViews::renderWebhooksDirectoryPage();
+$whHtml = \TrapGuard\PortalViews::renderWebhooksDirectoryPage('https://trapguardfirewall.com', 'TrapGuard Firewall');
 $assert(strpos($whHtml, 'Webhook Integration Directory') !== false, 'v7.3 renderWebhooksDirectoryPage renders cleanly');
-$rmHtml = \TrapGuard\PortalViews::renderRoadmapPage($store);
+$rmHtml = \TrapGuard\PortalViews::renderRoadmapPage('https://trapguardfirewall.com', 'TrapGuard Firewall');
 $assert(strpos($rmHtml, 'Public Engineering Roadmap') !== false, 'v7.3 renderRoadmapPage renders cleanly');
+
+// v7.4.0 Store & PortalViews assertions
+$assert(Store::computeExternalIntelBoost(85, true) === 35, 'v7.4 computeExternalIntelBoost boosts Spamhaus+AbuseIPDB');
+$assert(strpos(Store::sqliteWalSchema(), 'PRAGMA journal_mode=WAL') !== false, 'v7.4 sqliteWalSchema enables WAL mode');
+$effAl = Store::resolveEffectiveAllowlist(['1.1.1.1'], ['2.2.2.2'], ['3.3.3.3']);
+$assert(count($effAl) === 3, 'v7.4 resolveEffectiveAllowlist merges global+corp+tenant');
+$assert(Store::isInAllowlistRemovalShadow(time() - 60, 24, time()) === true, 'v7.4 isInAllowlistRemovalShadow holds 24h shadow');
+$corr = Store::applyAppealRuleWeightCorrection(['r1' => 1.0], ['r1' => 3], 0.25);
+$assert($corr['r1'] < 1.0, 'v7.4 applyAppealRuleWeightCorrection downgrades noisy rule weight');
+$tw = Store::resolveTenantWorkspace('msp-acme', ['msp-acme' => ['brand' => 'AcmeShield']]);
+$assert($tw['brand'] === 'AcmeShield', 'v7.4 resolveTenantWorkspace resolves MSP branding');
+$drift = Store::detectFleetConfigDrift(['ban_mode' => 'perm'], ['ban_mode' => 'temp']);
+$assert($drift['drifted'] === true && $drift['drift_count'] === 1, 'v7.4 detectFleetConfigDrift detects mismatch');
+$assert(Store::promoteCanaryRuleRing('canary', 0.0) === 'prod', 'v7.4 promoteCanaryRuleRing promotes clean canary');
+$assert(Store::promoteCanaryRuleRing('canary', 0.1) === 'rollback', 'v7.4 promoteCanaryRuleRing rolls back noisy canary');
+$assert(Store::isGroupInMaintenance(['prod' => time() + 300], 'prod', time()) === true, 'v7.4 isGroupInMaintenance active');
+$comp = Store::exportComplianceEvidence(['connected_nodes' => 5, 'active_blacklisted' => 100], 'SOC2');
+$assert($comp['ok'] === true && $comp['framework'] === 'SOC2', 'v7.4 exportComplianceEvidence emits SOC2 bundle');
+$fq = Store::parseForensicQuery('country=DE asn=AS24940 score>=80 limit=25');
+$assert($fq['country'] === 'DE' && $fq['asn'] === 'AS24940' && $fq['min_score'] === 80 && $fq['limit'] === 25, 'v7.4 parseForensicQuery parses SQL-like DSL');
+$assert(Store::detectNewAdminLoginIp('203.0.113.9', ['198.51.100.1']) === true, 'v7.4 detectNewAdminLoginIp alerts on unseen admin IP');
+$ptHtml = \TrapGuard\PortalViews::renderPartnersPage($store, 'https://trapguardfirewall.com', 'TrapGuard Firewall');
+$assert(strpos($ptHtml, 'Trusted Hosting Partners') !== false, 'v7.4 renderPartnersPage renders cleanly');
 
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);

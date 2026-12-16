@@ -104,6 +104,7 @@ function sendCachedBody(string $contentType, string $body, int $maxAge = 60, boo
         header('Cross-Origin-Resource-Policy: cross-origin');
     }
     header('Cache-Control: public, max-age=' . $maxAge);
+    header('Vary: Accept-Encoding');
     header('ETag: ' . $tag);
     header('Content-Length: ' . strlen($body));
     $inm = trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''));
@@ -752,12 +753,49 @@ if ($path === '/api/playground') {
     sendJson(200, $res, true);
 }
 
-// Webhook Integration Directory (#939) & Public Roadmap Board (#1496)
+// Webhook Integration Directory (#939), Public Roadmap Board (#1496) & Partners (#650, #928)
 if ($path === '/webhooks') {
     sendHtml(200, PortalViews::renderWebhooksDirectoryPage($pubUrl, $siteName));
 }
 if ($path === '/roadmap') {
     sendHtml(200, PortalViews::renderRoadmapPage($pubUrl, $siteName));
+}
+if ($path === '/partners') {
+    sendHtml(200, PortalViews::renderPartnersPage($store, $pubUrl, $siteName));
+}
+
+// CVE-to-Exploitation-Wave Trends (#737)
+if ($path === '/api/cve-trends') {
+    sendJson(200, ['ok' => true, 'trends' => $store->cveExploitationTrends(25)], true);
+}
+
+// SQL-like Forensic Query Endpoint (#796, #797)
+if ($path === '/api/forensic') {
+    $q = trim((string)($_GET['q'] ?? ''));
+    $parsed = Store::parseForensicQuery($q);
+    $res = $store->queryBlacklist([
+        'status'   => 'blocked',
+        'country'  => $parsed['country'] ?? '',
+        'category' => $parsed['category'] ?? '',
+        'limit'    => $parsed['limit'],
+    ]);
+    $rows = $res['items'] ?? [];
+    if (!empty($parsed['asn'])) {
+        $wantAsn = strtoupper($parsed['asn']);
+        $rows = array_values(array_filter($rows, fn($r) => strtoupper((string)($r['asn'] ?? '')) === $wantAsn));
+    }
+    if (!empty($parsed['min_score'])) {
+        $ms = (int)$parsed['min_score'];
+        $rows = array_values(array_filter($rows, fn($r) => (int)($r['risk_score'] ?? 0) >= $ms));
+    }
+    sendJson(200, ['ok' => true, 'query' => $q, 'parsed' => $parsed, 'count' => count($rows), 'items' => $rows], true);
+}
+
+// Fleet Compliance Control Evidence Export (#776)
+if ($path === '/api/compliance') {
+    $fw = (string)($_GET['framework'] ?? 'SOC2');
+    $stats = $store->computeStats();
+    sendJson(200, Store::exportComplianceEvidence($stats, $fw), true);
 }
 
 if ($path === '/api/cf-check') {

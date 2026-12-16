@@ -3501,4 +3501,72 @@ sub verify_master_hmac_signature {
     return $diff == 0 ? 1 : 0;
 }
 
+# Decoy submission rate spike alert helper (>=$threshold hits within $window_sec, #193)
+sub check_decoy_spike {
+    my ($timestamps, $now, $window_sec, $threshold) = @_;
+    return { spiked => 0, count => 0 } unless ref($timestamps) eq 'ARRAY';
+    $now        ||= CORE::time();
+    $window_sec ||= 300;
+    $threshold  ||= 25;
+    my $cnt = scalar grep { ($now - $_) <= $window_sec } @{$timestamps};
+    return { spiked => ($cnt >= $threshold ? 1 : 0), count => $cnt, threshold => $threshold };
+}
+
+# Buffered single-writer blocks.jsonl flush helper (#1030)
+sub flush_block_buffer {
+    my ($file, $buf_ref) = @_;
+    return 0 unless defined $file && $file ne '' && ref($buf_ref) eq 'ARRAY' && @{$buf_ref};
+    my $chunk = join('', @{$buf_ref});
+    @{$buf_ref} = ();
+    TrapGuard::Config::append_line_locked($file, $chunk, 0640);
+    return length($chunk);
+}
+
+# Compact 1-second resolution telemetry ring buffer for CPU/RAM/EPS sparklines (#1041)
+sub record_telemetry_sample {
+    my ($ring_ref, $sample, $max_len) = @_;
+    return 0 unless ref($ring_ref) eq 'ARRAY' && ref($sample) eq 'HASH';
+    $max_len ||= 300;
+    push @{$ring_ref}, [
+        int($sample->{ts} || CORE::time()),
+        int($sample->{rss_kb} || 0),
+        int($sample->{eps} || 0),
+    ];
+    shift @{$ring_ref} while @{$ring_ref} > $max_len;
+    return scalar(@{$ring_ref});
+}
+
+# Post-install 24h auto-shadow window check (#1062)
+sub is_auto_shadow_active {
+    my ($cfg, $now) = @_;
+    return 0 unless ref($cfg) eq 'HASH';
+    my $until = int($cfg->{auto_shadow_until} || 0);
+    return ($until > 0 && ($now || CORE::time()) < $until) ? 1 : 0;
+}
+
+# Dynamic per-vhost decoy endpoint rotation slug (#1192)
+sub vhost_decoy_slug {
+    my ($domain, $secret, $week_num) = @_;
+    require Digest::SHA;
+    $domain   = lc($domain // 'default');
+    $secret ||= 'trapguard';
+    $week_num = int(CORE::time() / 604800) unless defined $week_num;
+    my $h = substr(Digest::SHA::hmac_sha256_hex("$domain|$week_num", $secret), 0, 10);
+    return "/portal-auth-$h.html";
+}
+
+# Periodic hash-bucket shrink check after DDoS bursts subside (#1032)
+sub shrink_behavioral_hashes {
+    my ($self) = @_;
+    my $reclaimed = 0;
+    for my $k (qw(_burst_errors _burst_404 _subnet_burst _verb_fuzz _rag_scrape _zero_asset _multistage _ai_retry)) {
+        next unless ref($self->{$k}) eq 'HASH';
+        if (scalar(keys %{$self->{$k}}) == 0) {
+            $self->{$k} = {};
+            $reclaimed++;
+        }
+    }
+    return $reclaimed;
+}
+
 1;

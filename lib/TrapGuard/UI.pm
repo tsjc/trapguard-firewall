@@ -1292,6 +1292,64 @@ sub safety_shield_score {
     return $score > 100 ? 100 : $score;
 }
 
+# Interactive live-tailing log viewer snippet for Admin Panel (#375)
+sub render_live_log_viewer_html {
+    my ($endpoint_url) = @_;
+    $endpoint_url ||= '/api/blocks?limit=25';
+    my $eu = html_escape($endpoint_url);
+    return '<div class="tg-card" role="region" aria-label="Live Attack Stream">'
+         . '<h3>Live Attack Tail <span id="tg-live-dot" style="color:#10b981">&bull; live</span></h3>'
+         . '<pre id="tg-live-tail" class="tg-terminal" aria-live="polite">Connecting to ' . $eu . '...</pre>'
+         . '<script>(function(){var el=document.getElementById("tg-live-tail");if(!el||!window.fetch)return;'
+         . 'function poll(){fetch("' . $eu . '").then(function(r){return r.text();}).then(function(t){el.textContent=t.slice(0,4000);}).catch(function(){});}'
+         . 'poll();setInterval(poll,5000);})();</script></div>';
+}
+
+# Alerting rules UI card (trigger webhook when bans > threshold/hour or rule fires, #397)
+sub render_alert_rules_card_html {
+    my ($cfg) = @_;
+    my $thresh = int(($cfg && $cfg->{burst_ban_alert_threshold}) || 50);
+    return '<div class="tg-card" role="region" aria-label="Alerting Rules">'
+         . '<h3>Automated Alerting Rules</h3>'
+         . '<p>Trigger Slack, Discord, Teams, PagerDuty, or Opsgenie webhooks when hourly bans exceed <strong>' . $thresh . '/hr</strong> or a critical honeypot/CVE rule fires.</p>'
+         . '<label>Hourly Ban Spike Threshold: <input type="number" name="burst_ban_alert_threshold" value="' . $thresh . '" min="5" max="10000" class="tg-input" style="width:100px"></label>'
+         . '</div>';
+}
+
+# Multi-server fleet overview table widget (#380)
+sub render_fleet_overview_html {
+    my ($servers) = @_;
+    my $h = '<div class="tg-card" role="region" aria-label="Multi-Server Fleet Overview"><h3>Fleet Overview</h3>'
+          . '<div class="tg-table-wrap"><table class="tg-table"><thead><tr><th>Server</th><th>Version</th><th>Status</th><th>Last Seen</th></tr></thead><tbody>';
+    for my $s (@{$servers || []}) {
+        next unless ref($s) eq 'HASH';
+        $h .= '<tr><td><strong>' . html_escape($s->{server_name} || $s->{name} || '-') . '</strong></td>'
+            . '<td>' . html_escape($s->{version} || '-') . '</td>'
+            . '<td>' . html_escape($s->{status} || 'active') . '</td>'
+            . '<td>' . html_escape($s->{last_seen} || '-') . '</td></tr>';
+    }
+    $h .= '</tbody></table></div></div>';
+    return $h;
+}
+
+# Exportable per-account WHM CSV compliance report (#597)
+sub export_account_compliance_csv {
+    my ($account, $domains, $rows) = @_;
+    my %dom = map { lc($_) => 1 } @{$domains || []};
+    my @out = ("account,timestamp,ip,domain,rule,action,path");
+    for my $r (@{$rows || []}) {
+        next unless ref($r) eq 'HASH';
+        my $d = lc($r->{domain} // '');
+        next if %dom && !$dom{$d};
+        my @cols = map { my $v = $_ // ''; $v =~ s/"/""/g; qq{"$v"} } (
+            $account // 'all', $r->{iso_time} // '', $r->{ip} // '', $d,
+            $r->{rule} // '', $r->{action} // 'blocked', $r->{path} // '',
+        );
+        push @out, join(',', @cols);
+    }
+    return join("\n", @out) . "\n";
+}
+
 # Built-in client-side rule-syntax highlighter & live linter snippet for panel editors (#1478)
 sub render_rule_linter_script {
     return <<'HTML';
@@ -3118,6 +3176,11 @@ sub _styles {
 .tg-dark .tg-table tbody tr:hover { background: #1e293b !important; }
 .tg-dark .tg-input, .tg-dark .tg-select { background: #0b1120 !important; border-color: #334155 !important; color: #f8fafc !important; }
 .tg-dark .tg-chip { background: #1e293b !important; border-color: #334155 !important; color: #cbd5e1 !important; }
+/* DirectAdmin Evolution skin CSS variable inheritance (#567) & WHM Jupiter dark auto-detection (#596) */
+@media (prefers-color-scheme: dark) {
+  .tg-auto-theme { background: var(--da-bg, #0b1120); color: var(--da-text, #e2e8f0); }
+  .tg-auto-theme .tg-card { background: var(--da-surface, #0f172a); border-color: var(--da-border, #1e293b); }
+}
 </style>
 CSS
 }

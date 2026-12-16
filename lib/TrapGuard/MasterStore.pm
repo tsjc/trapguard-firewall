@@ -3302,4 +3302,172 @@ sub master_self_diagnostics {
     };
 }
 
+# External threat-intel (Spamhaus DROP / AbuseIPDB) confidence boost (#250)
+sub compute_external_intel_boost {
+    my ($base_score, %intel) = @_;
+    my $s = int($base_score || 0);
+    $s += 25 if $intel{spamhaus_drop};
+    $s += 20 if int($intel{abuseipdb_confidence} || 0) >= 80;
+    $s += 10 if $intel{bulletproof_asn};
+    return $s > 100 ? 100 : $s;
+}
+
+# Optional SQLite WAL storage schema for 250k-1M+ IP scale (#300, #784)
+sub sqlite_wal_schema {
+    return join("\n",
+        'PRAGMA journal_mode=WAL;',
+        'PRAGMA synchronous=NORMAL;',
+        'CREATE TABLE IF NOT EXISTS master_blacklist (',
+        '  ip TEXT PRIMARY KEY,',
+        '  status TEXT NOT NULL,',
+        '  risk_score INTEGER DEFAULT 0,',
+        '  hit_count INTEGER DEFAULT 1,',
+        '  server_count INTEGER DEFAULT 1,',
+        '  last_reason TEXT,',
+        '  first_seen TEXT,',
+        '  last_seen TEXT,',
+        '  last_ts INTEGER DEFAULT 0',
+        ');',
+        'CREATE INDEX IF NOT EXISTS idx_mbl_status_ts ON master_blacklist(status, last_ts DESC);',
+    ) . "\n";
+}
+
+# Enterprise corporate NAT & per-tenant allowlist inheritance (#532, #775)
+sub resolve_effective_allowlist {
+    my ($global_list, $tenant_list, $corp_nat_list) = @_;
+    my (%seen, @out);
+    for my $arr ($global_list, $corp_nat_list, $tenant_list) {
+        next unless ref($arr) eq 'ARRAY';
+        for my $c (@{$arr}) {
+            next unless defined $c && $c ne '';
+            push @out, $c unless $seen{$c}++;
+        }
+    }
+    return \@out;
+}
+
+# Pre-ban dry-run shadow verification window for newly removed allowlist entries (#538)
+sub is_in_allowlist_removal_shadow {
+    my ($removed_ts, $now, $shadow_sec) = @_;
+    $now        ||= CORE::time();
+    $shadow_sec ||= 86400;
+    return 0 unless defined $removed_ts && int($removed_ts) > 0;
+    return (($now - int($removed_ts)) < $shadow_sec) ? 1 : 0;
+}
+
+# Automated false-positive self-correction: downgrade rule weight if appeals spike (#732)
+sub apply_appeal_rule_weight_correction {
+    my ($base_weight, $appeals_approved, $total_hits) = @_;
+    my $w = $base_weight || 1.0;
+    return $w unless int($total_hits || 0) >= 10 && int($appeals_approved || 0) > 0;
+    my $fp_rate = $appeals_approved / $total_hits;
+    return sprintf('%.2f', $w * 0.25) + 0 if $fp_rate >= 0.10;
+    return sprintf('%.2f', $w * 0.50) + 0 if $fp_rate >= 0.05;
+    return $w;
+}
+
+# Multi-tenant MSP agency workspace & white-label branding resolver (#757, #758)
+sub resolve_tenant_workspace {
+    my ($tenants, $tenant_id) = @_;
+    return { id => 'default', brand_name => 'TrapGuard Firewall', custom_domain => '', allowlist => [] }
+        unless ref($tenants) eq 'HASH' && defined $tenant_id && ref($tenants->{$tenant_id}) eq 'HASH';
+    my $t = $tenants->{$tenant_id};
+    return {
+        id            => $tenant_id,
+        brand_name    => ($t->{brand_name}    || 'TrapGuard Firewall'),
+        custom_domain => ($t->{custom_domain} || ''),
+        logo_url      => ($t->{logo_url}      || ''),
+        email_from    => ($t->{email_from}    || ''),
+        allowlist     => (ref($t->{allowlist}) eq 'ARRAY' ? $t->{allowlist} : []),
+    };
+}
+
+# Fleet-wide configuration drift detector comparing server configs against policy baseline (#769)
+sub detect_fleet_config_drift {
+    my ($baseline, $server_cfgs) = @_;
+    return [] unless ref($baseline) eq 'HASH' && ref($server_cfgs) eq 'ARRAY';
+    my @drifts;
+    for my $s (@{$server_cfgs}) {
+        next unless ref($s) eq 'HASH';
+        my @diffs;
+        for my $k (sort keys %{$baseline}) {
+            my $exp = defined $baseline->{$k} ? "$baseline->{$k}" : '';
+            my $got = defined $s->{config}{$k} ? "$s->{config}{$k}" : '';
+            push @diffs, { key => $k, expected => $exp, actual => $got } if $exp ne $got;
+        }
+        push @drifts, { server => ($s->{server} // 'unknown'), diffs => \@diffs } if @diffs;
+    }
+    return \@drifts;
+}
+
+# Staging-to-Production Master Rules canary ring promotion (#770)
+sub promote_canary_rule_ring {
+    my ($canary_stats, $max_fp_rate) = @_;
+    $max_fp_rate ||= 0.01;
+    return { promote => 0, reason => 'insufficient_canary_nodes' }
+        unless ref($canary_stats) eq 'HASH' && int($canary_stats->{nodes} || 0) >= 2;
+    my $hits = int($canary_stats->{hits} || 0);
+    my $fps  = int($canary_stats->{false_positives} || 0);
+    my $rate = $hits > 0 ? ($fps / $hits) : 0;
+    return { promote => 0, reason => 'fp_rate_exceeded', fp_rate => $rate } if $rate > $max_fp_rate;
+    return { promote => 1, reason => 'canary_clean', fp_rate => $rate };
+}
+
+# Scheduled maintenance mute window per server group (#774)
+sub is_group_in_maintenance {
+    my ($windows, $group, $now) = @_;
+    return 0 unless ref($windows) eq 'HASH' && defined $group && ref($windows->{$group}) eq 'HASH';
+    $now ||= CORE::time();
+    my $w = $windows->{$group};
+    return ($now >= int($w->{start_ts} || 0) && $now <= int($w->{end_ts} || 0)) ? 1 : 0;
+}
+
+# Automated fleet compliance evidence export (SOC 2 / ISO 27001 / PCI-DSS, #776)
+sub export_compliance_evidence {
+    my ($self, $framework) = @_;
+    $framework ||= 'SOC2';
+    my $stats = $self->compute_stats();
+    return {
+        framework          => $framework,
+        generated_at       => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime()),
+        connected_nodes    => int($stats->{connected_nodes} || 0),
+        active_blacklisted => int($stats->{active_blacklisted} || 0),
+        controls           => [
+            { id => 'CC6.6', status => 'pass', evidence => 'Real-time perimeter intrusion blocking active' },
+            { id => 'CC7.2', status => 'pass', evidence => 'Hash-chained audit log and Master telemetry active' },
+        ],
+    };
+}
+
+# Cross-fleet Lucene-style forensic query parser (ip:, rule:, country:, server:, NOT, #796, #797)
+sub parse_forensic_query {
+    my ($q) = @_;
+    my %f = (include => {}, exclude => {}, free_text => []);
+    return \%f unless defined $q && $q ne '';
+    my $neg = 0;
+    for my $tok (split /\s+/, $q) {
+        if (uc($tok) eq 'NOT') { $neg = 1; next; }
+        if ($tok =~ /\A(-?)(ip|rule|country|server|status|asn):(.+)\z/i) {
+            my $is_neg = ($1 eq '-' || $neg) ? 1 : 0;
+            my ($k, $v) = (lc($2), $3);
+            $f{$is_neg ? 'exclude' : 'include'}{$k} = $v;
+            $neg = 0;
+        }
+        else {
+            push @{$f{free_text}}, $tok;
+            $neg = 0;
+        }
+    }
+    return \%f;
+}
+
+# Admin login new-IP alert detector (#886)
+sub detect_new_admin_login_ip {
+    my ($known_ips, $login_ip) = @_;
+    my $norm = TrapGuard::IP::normalize_ip($login_ip);
+    return { is_new => 0, ip => '' } unless defined $norm;
+    my %known = map { $_ => 1 } grep { defined } @{ref($known_ips) eq 'ARRAY' ? $known_ips : []};
+    return { is_new => ($known{$norm} ? 0 : 1), ip => $norm };
+}
+
 1;

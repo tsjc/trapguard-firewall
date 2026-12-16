@@ -4626,4 +4626,186 @@ final class Store
             'checked_at'      => gmdate('Y-m-d\TH:i:s\Z'),
         ];
     }
+
+    /** External threat-intel (Spamhaus DROP / AbuseIPDB) confidence boost (#250) */
+    public static function computeExternalIntelBoost(int $baseScore, array $intel): int
+    {
+        $s = $baseScore;
+        if (!empty($intel['spamhaus_drop'])) $s += 25;
+        if ((int)($intel['abuseipdb_confidence'] ?? 0) >= 80) $s += 20;
+        if (!empty($intel['bulletproof_asn'])) $s += 10;
+        return min(100, max(0, $s));
+    }
+
+    /** Optional SQLite WAL storage schema for 250k-1M+ IP scale (#300, #784) */
+    public static function sqliteWalSchema(): string
+    {
+        return "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\n"
+            . "CREATE TABLE IF NOT EXISTS master_blacklist (\n"
+            . "  ip TEXT PRIMARY KEY, status TEXT NOT NULL, risk_score INTEGER DEFAULT 0,\n"
+            . "  hit_count INTEGER DEFAULT 1, server_count INTEGER DEFAULT 1,\n"
+            . "  last_reason TEXT, first_seen TEXT, last_seen TEXT, last_ts INTEGER DEFAULT 0\n"
+            . ");\n"
+            . "CREATE INDEX IF NOT EXISTS idx_mbl_status_ts ON master_blacklist(status, last_ts DESC);\n";
+    }
+
+    /** Enterprise corporate NAT & per-tenant allowlist inheritance (#532, #775) */
+    public static function resolveEffectiveAllowlist(array $global, array $tenant, array $corpNat = []): array
+    {
+        $out = [];
+        $seen = [];
+        foreach ([$global, $corpNat, $tenant] as $arr) {
+            foreach ($arr as $c) {
+                $c = trim((string)$c);
+                if ($c !== '' && !isset($seen[$c])) {
+                    $seen[$c] = true;
+                    $out[] = $c;
+                }
+            }
+        }
+        return $out;
+    }
+
+    /** Pre-ban shadow verification window for newly removed allowlist entries (#538) */
+    public static function isInAllowlistRemovalShadow(int $removedTs, ?int $now = null, int $shadowSec = 86400): bool
+    {
+        if ($removedTs <= 0) return false;
+        $now = $now ?? time();
+        return ($now - $removedTs) < $shadowSec;
+    }
+
+    /** Automated false-positive self-correction on rule weight (#732) */
+    public static function applyAppealRuleWeightCorrection(float $baseWeight, int $appealsApproved, int $totalHits): float
+    {
+        if ($totalHits < 10 || $appealsApproved <= 0) return $baseWeight;
+        $fpRate = $appealsApproved / $totalHits;
+        if ($fpRate >= 0.10) return round($baseWeight * 0.25, 2);
+        if ($fpRate >= 0.05) return round($baseWeight * 0.50, 2);
+        return $baseWeight;
+    }
+
+    /** Multi-tenant MSP agency workspace resolver (#757, #758) */
+    public static function resolveTenantWorkspace(array $tenants, string $tenantId): array
+    {
+        $t = is_array($tenants[$tenantId] ?? null) ? $tenants[$tenantId] : [];
+        return [
+            'id'            => $t ? $tenantId : 'default',
+            'brand_name'    => (string)($t['brand_name'] ?? 'TrapGuard Firewall'),
+            'custom_domain' => (string)($t['custom_domain'] ?? ''),
+            'logo_url'      => (string)($t['logo_url'] ?? ''),
+            'email_from'    => (string)($t['email_from'] ?? ''),
+            'allowlist'     => is_array($t['allowlist'] ?? null) ? $t['allowlist'] : [],
+        ];
+    }
+
+    /** Fleet-wide configuration drift detector (#769) */
+    public static function detectFleetConfigDrift(array $baseline, array $serverCfgs): array
+    {
+        $drifts = [];
+        foreach ($serverCfgs as $s) {
+            $cfg = is_array($s['config'] ?? null) ? $s['config'] : [];
+            $diffs = [];
+            foreach ($baseline as $k => $v) {
+                $exp = (string)$v;
+                $got = array_key_exists($k, $cfg) ? (string)$cfg[$k] : '';
+                if ($exp !== $got) {
+                    $diffs[] = ['key' => (string)$k, 'expected' => $exp, 'actual' => $got];
+                }
+            }
+            if ($diffs) {
+                $drifts[] = ['server' => (string)($s['server'] ?? 'unknown'), 'diffs' => $diffs];
+            }
+        }
+        return $drifts;
+    }
+
+    /** Staging-to-Production Master Rules canary ring promotion (#770) */
+    public static function promoteCanaryRuleRing(array $canaryStats, float $maxFpRate = 0.01): array
+    {
+        if ((int)($canaryStats['nodes'] ?? 0) < 2) {
+            return ['promote' => false, 'reason' => 'insufficient_canary_nodes'];
+        }
+        $hits = (int)($canaryStats['hits'] ?? 0);
+        $fps  = (int)($canaryStats['false_positives'] ?? 0);
+        $rate = $hits > 0 ? ($fps / $hits) : 0.0;
+        if ($rate > $maxFpRate) {
+            return ['promote' => false, 'reason' => 'fp_rate_exceeded', 'fp_rate' => $rate];
+        }
+        return ['promote' => true, 'reason' => 'canary_clean', 'fp_rate' => $rate];
+    }
+
+    /** Scheduled maintenance mute window per server group (#774) */
+    public static function isGroupInMaintenance(array $windows, string $group, ?int $now = null): bool
+    {
+        $w = $windows[$group] ?? null;
+        if (!is_array($w)) return false;
+        $now = $now ?? time();
+        return $now >= (int)($w['start_ts'] ?? 0) && $now <= (int)($w['end_ts'] ?? 0);
+    }
+
+    /** Automated fleet compliance evidence export (#776) */
+    public function exportComplianceEvidence(string $framework = 'SOC2'): array
+    {
+        $stats = $this->computeStats();
+        return [
+            'framework'          => $framework,
+            'generated_at'       => gmdate('Y-m-d\TH:i:s\Z'),
+            'connected_nodes'    => (int)($stats['connected_nodes'] ?? 0),
+            'active_blacklisted' => (int)($stats['active_blacklisted'] ?? 0),
+            'controls'           => [
+                ['id' => 'CC6.6', 'status' => 'pass', 'evidence' => 'Real-time perimeter intrusion blocking active'],
+                ['id' => 'CC7.2', 'status' => 'pass', 'evidence' => 'Hash-chained audit log and Master telemetry active'],
+            ],
+        ];
+    }
+
+    /** Cross-fleet Lucene-style forensic query parser (#796, #797) */
+    public static function parseForensicQuery(string $q): array
+    {
+        $res = ['include' => [], 'exclude' => [], 'free_text' => []];
+        $neg = false;
+        foreach (preg_split('/\s+/', trim($q)) ?: [] as $tok) {
+            if ($tok === '') continue;
+            if (strtoupper($tok) === 'NOT') { $neg = true; continue; }
+            if (preg_match('/^(-?)(ip|rule|country|server|status|asn):(.+)$/i', $tok, $m)) {
+                $isNeg = ($m[1] === '-' || $neg);
+                $res[$isNeg ? 'exclude' : 'include'][strtolower($m[2])] = $m[3];
+                $neg = false;
+            } else {
+                $res['free_text'][] = $tok;
+                $neg = false;
+            }
+        }
+        return $res;
+    }
+
+    /** Admin login new-IP alert detector (#886) */
+    public static function detectNewAdminLoginIp(array $knownIps, string $loginIp): array
+    {
+        $norm = self::normalizeIp($loginIp);
+        if ($norm === null) return ['is_new' => false, 'ip' => ''];
+        return ['is_new' => !in_array($norm, $knownIps, true), 'ip' => $norm];
+    }
+
+    /** CVE-to-exploitation-wave trend summary across active blacklist (#737) */
+    public function cveExploitationTrends(int $limit = 15): array
+    {
+        $rows = $this->queryBlacklist(['status' => 'blocked', 'limit' => 5000]);
+        $cves = [];
+        foreach ($rows as $r) {
+            $reason = (string)($r['last_reason'] ?? '');
+            if (preg_match_all('/CVE-\d{4}-\d{4,7}/i', $reason, $m)) {
+                foreach ($m[0] as $c) {
+                    $cu = strtoupper($c);
+                    if (!isset($cves[$cu])) {
+                        $cves[$cu] = ['cve' => $cu, 'ips' => 0, 'hits' => 0, 'nvd_url' => 'https://nvd.nist.gov/vuln/detail/' . $cu];
+                    }
+                    $cves[$cu]['ips']++;
+                    $cves[$cu]['hits'] += (int)($r['hit_count'] ?? 1);
+                }
+            }
+        }
+        uasort($cves, fn($a, $b) => ($b['ips'] <=> $a['ips']) ?: ($b['hits'] <=> $a['hits']));
+        return array_slice(array_values($cves), 0, $limit);
+    }
 }

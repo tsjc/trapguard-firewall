@@ -1,0 +1,18 @@
+{
+  "sso_enabled": false,
+  "provider": "oidc",
+  "supported_idps": ["Okta", "Google Workspace", "Microsoft Entra ID", "Auth0", "Keycloak"],
+  "oidc": {
+    "issuer": "https://your-idp.example.com",
+    "client_id": "trapguard-master-admin",
+    "client_secret_ref": "cred:TRAPGUARD_OIDC_SECRET",
+    "redirect_uri": "https://trapguardfirewall.com/admin/oidc/callback",
+    "scopes": ["openid", "email", "profile"],
+    "allowed_groups": ["security-admins", "noc-readonly"]
+  },
+  "saml2": {
+    "entity_id": "https://trapguardfirewall.com/admin/saml/metadata",
+    "acs_url": "https://trapguardfirewall.com/admin/saml/acs",
+    "idp_metadata_url": "https://your-idp.example.com/app/metadata"
+  }
+}

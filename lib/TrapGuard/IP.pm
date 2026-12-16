@@ -1834,4 +1834,30 @@ sub discover_billing_panel_ips {
     return \@ips;
 }
 
+# Hostile bulletproof-hoster ASN flagging helper (#144)
+my %BULLETPROOF_ASNS = map { $_ => 1 } qw(
+    AS44477 AS202425 AS49505 AS213035 AS197695 AS209588 AS210558 AS208091 AS57523 AS200019
+);
+
+sub is_bulletproof_asn {
+    my ($asn) = @_;
+    return 0 unless defined $asn && $asn ne '';
+    my $n = uc($asn);
+    $n =~ s/\A\s+|\s+\z//g;
+    $n = "AS$n" if $n =~ /\A\d+\z/;
+    return $BULLETPROOF_ASNS{$n} ? 1 : 0;
+}
+
+# Offline GeoIP country lookup from optional local CIDR->CC map or cache (#143)
+sub lookup_country_from_map {
+    my ($ip, $cidr_cc_map) = @_;
+    my $norm = normalize_ip($ip);
+    return '' unless defined $norm && ref($cidr_cc_map) eq 'HASH';
+    for my $cidr (keys %{$cidr_cc_map}) {
+        my $p = parse_cidr($cidr) or next;
+        return uc($cidr_cc_map->{$cidr}) if ip_in_cidr($norm, $p);
+    }
+    return '';
+}
+
 1;

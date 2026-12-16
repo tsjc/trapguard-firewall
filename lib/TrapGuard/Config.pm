@@ -9,7 +9,7 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '7.3.0';
+our $VERSION = '7.4.0';
 
 # Strict JSON decode guard enforcing max payload size, control-char hygiene & max nesting depth (#873, #888)
 sub decode_json_safe {
@@ -844,6 +844,106 @@ sub to_bool {
     return 0 if JSON::PP::is_bool($val) && !$val;
     return 1 if $val =~ /\A(?:1|true|yes|on)\z/i;
     return 0;
+}
+
+# Resolve systemd LoadCredential= (cred:<name>) or environment (env:<VAR>) secret references (#866)
+sub resolve_secret_value {
+    my ($raw, %opts) = @_;
+    return '' unless defined $raw && !ref($raw);
+    if ($raw =~ /\Acred:([A-Za-z0-9._\-]{1,64})\z/) {
+        my $name = $1;
+        my $dir  = $opts{credentials_dir} // $ENV{CREDENTIALS_DIRECTORY} // '';
+        return '' if $dir eq '' || !-d $dir;
+        my $p = File::Spec->catfile($dir, $name);
+        return '' unless -f $p && !-l $p;
+        my $v = read_text_file($p);
+        $v =~ s/\r?\n\z//;
+        return $v;
+    }
+    if ($raw =~ /\Aenv:([A-Za-z_][A-Za-z0-9_]{0,63})\z/) {
+        return defined $ENV{$1} ? $ENV{$1} : '';
+    }
+    return $raw;
+}
+
+# Authenticated encryption-at-rest helper (SHA-256 stream + HMAC-SHA256 tag, zero external XS deps, #865)
+sub encrypt_at_rest {
+    my ($plaintext, $key_material) = @_;
+    return undef unless defined $plaintext && defined $key_material && $key_material ne '';
+    require Digest::SHA;
+    my $nonce = '';
+    if (open my $ur, '<', '/dev/urandom') {
+        binmode($ur);
+        read($ur, $nonce, 16);
+        close $ur;
+    }
+    $nonce = substr(Digest::SHA::sha256($$ . time() . rand()), 0, 16) if length($nonce) < 16;
+    my $enc_key = Digest::SHA::sha256("tg-enc-v1\0" . $key_material);
+    my $mac_key = Digest::SHA::sha256("tg-mac-v1\0" . $key_material);
+    my $len = length($plaintext);
+    my $ct  = '';
+    my $ctr = 0;
+    while (length($ct) < $len) {
+        my $ks = Digest::SHA::sha256($enc_key . $nonce . pack('N', $ctr++));
+        my $chunk = substr($plaintext, length($ct), 32);
+        $ct .= ($chunk ^ substr($ks, 0, length($chunk)));
+    }
+    my $tag = Digest::SHA::hmac_sha256($nonce . $ct, $mac_key);
+    return 'TGENC1:' . unpack('H*', $nonce) . ':' . unpack('H*', $tag) . ':' . unpack('H*', $ct);
+}
+
+sub decrypt_at_rest {
+    my ($blob, $key_material) = @_;
+    return undef unless defined $blob && defined $key_material && $key_material ne '';
+    return undef unless $blob =~ /\ATGENC1:([0-9a-f]{32}):([0-9a-f]{64}):([0-9a-f]*)\z/i;
+    require Digest::SHA;
+    my ($nonce, $tag_hex, $ct) = (pack('H*', $1), lc($2), pack('H*', $3));
+    my $enc_key  = Digest::SHA::sha256("tg-enc-v1\0" . $key_material);
+    my $mac_key  = Digest::SHA::sha256("tg-mac-v1\0" . $key_material);
+    my $expected = lc(Digest::SHA::hmac_sha256_hex($nonce . $ct, $mac_key));
+    # Constant-time tag compare
+    my $diff = 0;
+    for my $i (0 .. 63) {
+        $diff |= ord(substr($tag_hex, $i, 1)) ^ ord(substr($expected, $i, 1));
+    }
+    return undef if $diff != 0;
+    my $pt  = '';
+    my $ctr = 0;
+    while (length($pt) < length($ct)) {
+        my $ks = Digest::SHA::sha256($enc_key . $nonce . pack('N', $ctr++));
+        my $chunk = substr($ct, length($pt), 32);
+        $pt .= ($chunk ^ substr($ks, 0, length($chunk)));
+    }
+    return $pt;
+}
+
+# Safe symlink-jail path resolver (RESOLVE_BENEATH semantics preventing docroot escape, #894)
+sub resolve_safe_beneath {
+    my ($base_dir, $rel_path) = @_;
+    return (0, undef, 'Missing base_dir or rel_path')
+        unless defined $base_dir && $base_dir ne '' && defined $rel_path && $rel_path ne '';
+    require Cwd;
+    my $real_base = eval { Cwd::realpath($base_dir) };
+    return (0, undef, 'Base directory does not exist') unless defined $real_base && -d $real_base;
+    return (0, undef, 'Absolute path rejected') if $rel_path =~ m{\A/};
+    return (0, undef, 'Null byte rejected') if index($rel_path, "\0") >= 0;
+    my @parts = grep { $_ ne '' && $_ ne '.' } split m{/+}, $rel_path;
+    return (0, undef, 'Empty relative path') unless @parts;
+    my $cur = $real_base;
+    for my $part (@parts) {
+        return (0, undef, 'Parent traversal rejected') if $part eq '..';
+        $cur = File::Spec->catfile($cur, $part);
+        return (0, undef, "Symlink rejected at $part") if -l $cur;
+    }
+    my $parent = dirname($cur);
+    if (-d $parent) {
+        my $real_parent = eval { Cwd::realpath($parent) };
+        my $prefix = $real_base eq '/' ? '/' : "$real_base/";
+        if (!defined $real_parent || ($real_parent ne $real_base && index($real_parent, $prefix) != 0)) {
+            return (0, undef, 'Resolved path escapes base_dir');
+        }
+    }
+    return (1, $cur, 'ok');
 }
 
 1;

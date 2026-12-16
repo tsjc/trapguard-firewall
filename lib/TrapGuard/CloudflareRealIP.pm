@@ -806,4 +806,32 @@ sub render_cdn_realip_snippet {
     return join("\n", @lines) . "\n";
 }
 
+# Automatic detection of cpanel-nginx reverse proxy X-Real-IP headers (#594)
+sub detect_cpanel_nginx_realip {
+    my (%opts) = @_;
+    my $paths = $opts{config_paths} || ['/etc/nginx/conf.d/ea-nginx.conf', '/etc/nginx/ea-nginx/settings.json', '/etc/nginx/nginx.conf'];
+    for my $p (@{$paths}) {
+        next unless -f $p;
+        my $txt = TrapGuard::Config::read_text_file($p);
+        if ($txt =~ /X-Real-IP|ea-nginx|cpanel/i) {
+            my $has_realip = ($txt =~ /set_real_ip_from|real_ip_header|X-Real-IP/i) ? 1 : 0;
+            return { detected => 1, config_path => $p, realip_configured => $has_realip };
+        }
+    }
+    return { detected => 0, config_path => '', realip_configured => 0 };
+}
+
+# LiteSpeed WebADC / LSCache real-client-IP header verification (#584)
+sub check_litespeed_realip {
+    my (%opts) = @_;
+    my $paths = $opts{config_paths} || ['/usr/local/lsws/conf/httpd_config.xml', '/usr/local/lsws/conf/httpd_config.conf'];
+    for my $p (@{$paths}) {
+        next unless -f $p;
+        my $txt = TrapGuard::Config::read_text_file($p);
+        my $use_ip = ($txt =~ /<useIpInProxyHeader>\s*[123]\s*<\/useIpInProxyHeader>|useIpInProxyHeader\s+[123]/i) ? 1 : 0;
+        return { detected => 1, config_path => $p, use_ip_in_proxy_header => $use_ip };
+    }
+    return { detected => 0, config_path => '', use_ip_in_proxy_header => 0 };
+}
+
 1;

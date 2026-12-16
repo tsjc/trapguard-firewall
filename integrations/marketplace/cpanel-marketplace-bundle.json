@@ -1,0 +1,15 @@
+{
+  "name": "TrapGuard Firewall",
+  "slug": "trapguard-firewall",
+  "version": "7.4.0",
+  "category": "Security",
+  "vendor": "TrapGuard Project",
+  "homepage": "https://trapguardfirewall.com",
+  "cpanel_page": "https://trapguardfirewall.com/cpanel-plugin",
+  "appconfig": "whm/trapguard.conf",
+  "min_cpanel_version": "108.0",
+  "supported_os": ["AlmaLinux 8", "AlmaLinux 9", "Rocky Linux 8", "Rocky Linux 9", "CloudLinux 8", "CloudLinux 9", "Ubuntu 22.04", "Ubuntu 24.04"],
+  "install_command": "curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash",
+  "uninstall_command": "/usr/local/trapguard/uninstall.sh --purge",
+  "zero_dependencies": true
+}

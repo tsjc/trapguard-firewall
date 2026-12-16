@@ -2133,4 +2133,54 @@ sub check_fips_crypto_audit {
     };
 }
 
+# Per-driver command timeout jitter & zombie cleanup helper (#1091)
+sub driver_timeout_with_jitter {
+    my ($base_sec, $jitter_pct) = @_;
+    $base_sec   = int($base_sec || 15);
+    $jitter_pct = 0.20 unless defined $jitter_pct;
+    my $span = $base_sec * $jitter_pct;
+    my $out  = $base_sec + (rand($span * 2) - $span);
+    return $out < 3 ? 3 : int($out + 0.5);
+}
+
+# Per-interface WAN binding rule formatter ignoring private management NICs (#678)
+sub format_iface_firewall_rule {
+    my ($driver, $iface, $ip) = @_;
+    return undef unless defined $iface && $iface =~ /\A[a-zA-Z0-9._\-]{1,15}\z/;
+    my $norm = TrapGuard::IP::normalize_ip($ip);
+    return undef unless defined $norm;
+    my $is_v6 = index($norm, ':') >= 0 ? 1 : 0;
+    if (lc($driver || 'nftables') eq 'nftables') {
+        my $fam = $is_v6 ? 'ip6' : 'ip';
+        return ['nft', 'add', 'rule', 'inet', 'trapguard', 'input', 'iifname', "\"$iface\"", $fam, 'saddr', $norm, 'drop'];
+    }
+    return [($is_v6 ? 'ip6tables' : 'iptables'), '-I', 'INPUT', '1', '-i', $iface, '-s', $norm, '-j', 'DROP'];
+}
+
+# Per-VLAN / multi-tenant virtual router network namespace command wrapper (#689)
+sub wrap_netns_command {
+    my ($netns, @cmd) = @_;
+    return \@cmd unless defined $netns && $netns =~ /\A[A-Za-z0-9._\-]{1,64}\z/;
+    return ['ip', 'netns', 'exec', $netns, @cmd];
+}
+
+# Optional local SQLite WAL history schema for sub-ms queries on 1M+ bans (#834)
+sub sqlite_history_schema {
+    return join("\n",
+        'PRAGMA journal_mode=WAL;',
+        'PRAGMA synchronous=NORMAL;',
+        'CREATE TABLE IF NOT EXISTS blocks (',
+        '  id INTEGER PRIMARY KEY AUTOINCREMENT,',
+        '  ts INTEGER NOT NULL,',
+        '  ip TEXT NOT NULL,',
+        '  action TEXT NOT NULL,',
+        '  rule TEXT NOT NULL,',
+        '  domain TEXT,',
+        '  threat_score INTEGER DEFAULT 0',
+        ');',
+        'CREATE INDEX IF NOT EXISTS idx_blocks_ip_ts ON blocks(ip, ts DESC);',
+        'CREATE INDEX IF NOT EXISTS idx_blocks_ts ON blocks(ts DESC);',
+    ) . "\n";
+}
+
 1;

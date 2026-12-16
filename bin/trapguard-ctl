@@ -2521,6 +2521,26 @@ if ($cmd eq 'fleet') {
     exit($fail ? 1 : 0);
 }
 
+if ($cmd eq 'probe-log') {
+    my $file = shift @ARGV or die "Usage: trapguard-ctl probe-log <logfile>\n";
+    require TrapGuard::LogParser;
+    open my $fh, '<', $file or die "Cannot open $file: $!\n";
+    my @sample;
+    while (my $l = <$fh>) { push @sample, $l; last if @sample >= 50; }
+    close $fh;
+    my $res = TrapGuard::LogParser::probe_log_format(\@sample);
+    print TrapGuard::Config::json_codec(1)->encode($res);
+    exit($res->{format} eq 'unknown' ? 1 : 0);
+}
+
+if ($cmd eq 'compliance-csv') {
+    my $acct = shift @ARGV || 'all';
+    require TrapGuard::CSF;
+    my $rows = TrapGuard::CSF::read_history($paths->{history_file}, limit => 5000);
+    print TrapGuard::UI::export_account_compliance_csv($acct, [], $rows);
+    exit 0;
+}
+
 if ($cmd eq 'sync-cdn') {
     my ($ok, $msg) = TrapGuard::IP::sync_cdn_ips(cache_file => File::Spec->catfile($paths->{data_dir}, 'cdn_ips.conf'));
     print "$msg\n";

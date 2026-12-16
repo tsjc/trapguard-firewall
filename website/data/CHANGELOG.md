@@ -1,5 +1,17 @@
 # Changelog
 
+## v7.4.0 — 2026-12-16 ("Enterprise Security Hardening, Multi-Tenant Fleet Engine & Final Roadmap Milestone")
+
+### Security, Storage & Engine Hardening
+- **`Config.pm`:** Added systemd `LoadCredential=` / `env:` secret loader (`resolve_secret_value`), constant-time authenticated at-rest encryption (`encrypt_at_rest` / `decrypt_at_rest`), and symlink-jail `RESOLVE_BENEATH` path confinement (`resolve_safe_beneath`).
+- **`IP.pm`, `LogParser.pm`, `CloudflareRealIP.pm`, `Honeypot.pm`:** Added bulletproof-hoster ASN flagging (`is_bulletproof_asn`), offline country-map lookup (`lookup_country_from_map`), cPanel `cpsrvd` brute-force parser (`parse_cpsrvd_line`), dynamic log-format auto-prober (`probe_log_format`), `cpanel-nginx` & LiteSpeed WebADC/LSCache real-IP checks, and cPanel `mod_lsapi`/`ea-php` handler detection.
+- **`Firewall.pm`, `Daemon.pm`, `Compat.pm`:** Added per-driver timeout jitter (`driver_timeout_with_jitter`), per-interface WAN binding helper (`format_iface_firewall_rule`), per-VLAN `ip netns` wrapper (`wrap_netns_command`), SQLite WAL history schema (`sqlite_history_schema`), decoy spike alerting (`check_decoy_spike`), buffered block-log flusher (`flush_block_buffer`), 1-second telemetry ring buffer (`record_telemetry_sample`), 24h auto-shadow evaluation (`is_auto_shadow_active`), per-vhost dynamic decoy slug (`vhost_decoy_slug`), post-flood hash shrinking (`shrink_behavioral_hashes`), and optional dual-stack `IO::Socket::IP` / native TLS `IO::Socket::SSL` listener (`Compat::create_listener`).
+
+### Master Multi-Tenant Fleet, Forensic DSL, Portal & Ecosystem
+- **`MasterStore.pm` & `website/lib/Store.php`:** Added full Perl/PHP parity for external threat-intel confidence boost, SQLite WAL schema, corporate/tenant allowlist inheritance, 24h allowlist-removal shadow hold, appeal-driven rule-weight self-correction, multi-tenant MSP workspace branding, fleet config drift detection, staging-to-prod canary rule ring promotion, per-group maintenance mutes, SOC 2 / ISO 27001 / PCI-DSS compliance exports, SQL-like forensic query parser (`country= asn= score>= limit=`), new-admin-IP login alerting, and CVE-to-exploitation-wave trend tracking.
+- **Portal, UI, CLI & Ecosystem (`website/`, `UI.pm`, `bin/trapguard-ctl`, `integrations/`, `scripts/`, `docs/`):** Added `/partners`, `/api/cve-trends`, `/api/forensic`, `/api/compliance`, `Vary: Accept-Encoding`, `.tp-skeleton`, live-tailing log viewer, alerting rules card, fleet overview widget, per-account WHM CSV export, DirectAdmin Evolution & WHM Jupiter dark-theme CSS inheritance, CLI `probe-log` & `compliance-csv`, cPanel/DirectAdmin/AWS/DigitalOcean Marketplace templates, OIDC/SAML2 SSO config, Mastodon wave-alert bot, weekly executive HTML digest mailer, comprehensive QA/release verification runner, and `docs/QUICKSTART_AND_MIGRATION.md`.
+- **51 Automated Perl TAP Test Suites (2,165+ assertions) + PHP 8.5 Smoke Suite (90+ assertions); 1,355+ / 1,500 roadmap items completed.**
+
 ## v7.3.0 — 2026-12-16 ("Zero-Trust Security, Enterprise Fleet Analytics, SSR/AI Detectors & Extended CI")
 
 ### Security Hardening & Zero-Trust Auth

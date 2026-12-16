@@ -148,6 +148,51 @@ sub imunify_ignore_remove {
     return ($rc == 0 ? 1 : 0, $out || ($rc == 0 ? "Removed from $product ignore list" : "exited $rc"));
 }
 
+# Optional dual-stack IPv4+IPv6 (IO::Socket::IP) and native TLS (IO::Socket::SSL) server listener (#339, #340)
+sub create_listener {
+    my (%opts) = @_;
+    my $host      = $opts{host} || '127.0.0.1';
+    my $port      = int($opts{port} // 0);
+    my $tls_cert  = $opts{tls_cert} // '';
+    my $tls_key   = $opts{tls_key}  // '';
+    my $listen    = int($opts{listen} || 64);
+
+    if ($tls_cert ne '' && $tls_key ne '') {
+        my $has_ssl = eval { require IO::Socket::SSL; 1 };
+        die "Native TLS requested but IO::Socket::SSL is not installed\n" unless $has_ssl;
+        my $sock = IO::Socket::SSL->new(
+            LocalAddr     => $host,
+            LocalPort     => $port,
+            Listen        => $listen,
+            ReuseAddr     => 1,
+            SSL_cert_file => $tls_cert,
+            SSL_key_file  => $tls_key,
+        );
+        return ($sock, 'tls');
+    }
+
+    my $has_ip = eval { require IO::Socket::IP; 1 };
+    if ($has_ip && ($host eq '::' || $host =~ /:/)) {
+        my $sock = IO::Socket::IP->new(
+            LocalHost => $host,
+            LocalPort => $port,
+            Listen    => $listen,
+            ReuseAddr => 1,
+            V6Only    => 0,
+        );
+        return ($sock, 'dual-stack') if $sock;
+    }
+
+    my $sock = IO::Socket::INET->new(
+        LocalAddr => $host,
+        LocalPort => $port,
+        Proto     => 'tcp',
+        Listen    => $listen,
+        ReuseAddr => 1,
+    );
+    return ($sock, 'ipv4');
+}
+
 sub _run_quiet {
     my ($bin, @args) = @_;
     pipe(my $rfh, my $wfh) or return (1, "pipe failed: $!");

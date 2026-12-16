@@ -1522,6 +1522,29 @@ HTML;
         );
     }
 
+    /** Verified Partner Hosting Provider Directory (#650, #928) */
+    public static function renderPartnersPage(Store $store, string $pubUrl, string $siteName): string
+    {
+        $pubUrl = rtrim($pubUrl, '/');
+        $stats  = $store->computeStats();
+        $h = '<div class="tp-container tp-main">'
+           . '<div class="tp-card tp-mb">'
+           . '<div class="tp-kicker">VERIFIED HOSTING PROVIDER PARTNER PROGRAM</div>'
+           . '<h1 style="margin:0 0 8px">Trusted Hosting Partners &amp; Managed Fleet Providers</h1>'
+           . '<p class="tp-muted">Hosting companies and MSPs protecting customer fleets with TrapGuard Firewall earn priority quorum trust, bulk enrollment keys, white-label panel branding, and SOC 2 / PCI-DSS compliance exports.</p>'
+           . '<div class="tp-grid-3 tp-mb">'
+           . '<div class="tp-cat-card"><strong>Active Protected Nodes</strong><div style="font-size:24px;font-weight:800;margin-top:4px">' . number_format((int)($stats['connected_nodes'] ?? 0)) . '+</div></div>'
+           . '<div class="tp-cat-card"><strong>Active Global Threats Blocked</strong><div style="font-size:24px;font-weight:800;margin-top:4px">' . number_format((int)($stats['active_blacklisted'] ?? 0)) . '</div></div>'
+           . '<div class="tp-cat-card"><strong>Partner Benefits</strong><div class="tp-muted" style="margin-top:4px">Bulk token minting, tenant workspaces, priority SLA &amp; directory badge</div></div>'
+           . '</div>'
+           . '<p class="tp-muted">Deploy TrapGuard on 5+ servers and open a partner verification request on <a href="' . self::GITHUB_URL . '/discussions" target="_blank" rel="noopener noreferrer">GitHub Discussions</a>.</p>'
+           . '</div></div>';
+        return self::shell("Hosting Partners — $siteName", 'partners', $h, $siteName,
+            'Verified Partner Hosting Provider directory and Managed Hosting Provider Partner Program for TrapGuard Firewall.',
+            ['pub_url' => $pubUrl, 'canonical' => $pubUrl . '/partners']
+        );
+    }
+
     public static function renderCpanelPage(Store $store, string $pubUrl, string $siteName): string
     {
         [, $rmeta] = $store->getMasterRules();
@@ -1939,6 +1962,8 @@ body.tp-dark .tp-muted, body.tp-dark .tp-sub, body.tp-dark .tp-dim, body.tp-dark
   body { background: #ffffff !important; color: #000000 !important; }
   .card, table { box-shadow: none !important; border: 1px solid #cbd5e1 !important; page-break-inside: avoid; }
 }
+.tp-skeleton { background: linear-gradient(90deg, #e2e8f0 25%, #f1f5f9 50%, #e2e8f0 75%); background-size: 200% 100%; animation: tp-shimmer 1.4s infinite; border-radius: 6px; min-height: 16px; }
+@keyframes tp-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
 </style>
 CSS;
     }

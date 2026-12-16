@@ -426,11 +426,75 @@ sub parse_dns_abuse_line {
         my $ip = TrapGuard::IP::normalize_ip($1);
         return defined $ip ? { ip => $ip, event => 'dns_amplification_probe', proto => 'dns' } : undef;
     }
-    if ($line =~ /\bpdns_server\[\d+\]:.*\bRemote\s+([0-9A-Fa-f:.]+)\b.*(?:ANY|recursion\s+denied|dropped)/i) {
-        my $ip = TrapGuard::IP::normalize_ip($1);
-        return defined $ip ? { ip => $ip, event => 'dns_amplification_probe', proto => 'dns' } : undef;
+    return undef;
+}
+
+# cPanel cpsrvd login brute-force log parser (/usr/local/cpanel/logs/login_log, #598)
+sub parse_cpsrvd_line {
+    my ($line, $source_path) = @_;
+    return undef unless defined $line && $line ne '';
+    if ($line =~ /\A\[[^\]]+\]\s+info\s+\[(?:cpsrvd|whostmgrd|webmaild|cpaneld)\]\s+([0-9A-Fa-f:.]+)\s+-\s+(\S+)\s+FAILED LOGIN\b/i
+        || $line =~ /\A([0-9A-Fa-f:.]+)\s+-\s+(\S+)\s+\[[^\]]+\]\s+FAILED LOGIN\s+(?:cpaneld|whostmgrd|webmaild|cpsrvd)/i)
+    {
+        my ($raw_ip, $user) = ($1, $2);
+        my $ip = TrapGuard::IP::normalize_ip($raw_ip);
+        return defined $ip ? { ip => $ip, proto => 'cpsrvd', user => $user, source => ($source_path // '') } : undef;
     }
     return undef;
+}
+
+# Dynamic log-format auto-probing & sample-line diagnostics (#90)
+sub probe_log_format {
+    my ($lines) = @_;
+    $lines = [] unless ref($lines) eq 'ARRAY';
+    my (%counts, @samples);
+    my $total = 0;
+    my $matched = 0;
+    for my $ln (@{$lines}) {
+        next unless defined $ln && $ln =~ /\S/;
+        $total++;
+        my $fmt = 'unknown';
+        my $parsed;
+        if ($ln =~ /\A\s*\{/) {
+            $parsed = parse_line($ln, 'probe.local');
+            $fmt = 'json_access' if $parsed;
+        }
+        elsif ($ln =~ /\A\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+/) {
+            $parsed = parse_line($ln, 'probe.local');
+            $fmt = 'iis_w3c' if $parsed;
+        }
+        elsif ($parsed = parse_line($ln, 'probe.local')) {
+            $fmt = ($ln =~ /\bhaproxy\[\d+\]:/i) ? 'haproxy_http' : 'combined_access';
+        }
+        elsif ($parsed = parse_cpsrvd_line($ln, 'probe')) {
+            $fmt = 'cpanel_cpsrvd';
+        }
+        elsif ($parsed = parse_auth_line($ln, 'probe')) {
+            $fmt = 'auth_' . ($parsed->{proto} || 'generic');
+        }
+        elsif ($parsed = parse_modsec_line($ln, 'probe')) {
+            $fmt = 'modsecurity';
+        }
+        elsif ($parsed = parse_dns_abuse_line($ln)) {
+            $fmt = 'dns_abuse';
+        }
+        $counts{$fmt}++;
+        if ($parsed) {
+            $matched++;
+            push @samples, { format => $fmt, ip => $parsed->{ip}, path => ($parsed->{path} // $parsed->{uri} // '') }
+                if @samples < 5;
+        }
+    }
+    my ($top_fmt) = sort { $counts{$b} <=> $counts{$a} } grep { $_ ne 'unknown' } keys %counts;
+    $top_fmt ||= 'unknown';
+    return {
+        detected_format => $top_fmt,
+        total_lines     => $total,
+        matched_lines   => $matched,
+        match_pct       => $total ? sprintf('%.1f', ($matched * 100.0) / $total) + 0 : 0,
+        format_counts   => \%counts,
+        samples         => \@samples,
+    };
 }
 
 1;
