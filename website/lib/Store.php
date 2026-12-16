@@ -4344,7 +4344,7 @@ final class Store
     }
 
     /** Fleet version inventory & outdated-agent warning report (#753) */
-    public function fleetVersionInventory(string $latestVer = '7.1.0'): array
+    public function fleetVersionInventory(string $latestVer = '7.6.0'): array
     {
         $nodes = $this->readJsonHash($this->nodesFile);
         $byVer = [];
@@ -4353,7 +4353,7 @@ final class Store
             if (!is_array($n)) continue;
             $v = (string)($n['version'] ?? 'unknown');
             $byVer[$v] = ($byVer[$v] ?? 0) + 1;
-            if ($v !== $latestVer) {
+            if ($v === 'unknown' || version_compare($v, $latestVer, '<')) {
                 $outdated[] = ['server' => $id, 'version' => $v, 'latest' => $latestVer];
             }
         }
