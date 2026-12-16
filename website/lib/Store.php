@@ -5506,10 +5506,10 @@ final class Store
             $norm = self::normalizeIp((string)$ip);
             if ($norm === null || str_contains($norm, ':')) continue;
             $seen[$norm] = true;
+            $lastProbe = (int)($probeTs[$norm] ?? 0);
+            if (($now - $lastProbe) < 4 * 3600) continue; // re-probe every 4h (fast-skip before CIDR check)
             [$prot] = $this->isProtectedIp($norm, '', null, true);
             if ($prot) continue;
-            $lastProbe = (int)($probeTs[$norm] ?? 0);
-            if (($now - $lastProbe) < 4 * 3600) continue; // re-probe every 4h
             $in = is_array($intel[$norm] ?? null) ? $intel[$norm] : [];
             $prio = (!empty($in['is_proxy_intel']) || ($in['conn_slug'] ?? '') === 'vpn_proxy') ? 2 : 0;
             if ($lastProbe === 0) $prio += 1;
@@ -5532,10 +5532,10 @@ final class Store
                 $norm = self::normalizeIp($rawIp);
                 if ($norm === null || isset($seen[$norm]) || str_contains($norm, ':')) continue;
                 $seen[$norm] = true;
-                [$prot] = $this->isProtectedIp($norm, '', null, true);
-                if ($prot) continue;
                 $lastProbe = (int)($probeTs[$norm] ?? 0);
                 if (($now - $lastProbe) < 4 * 3600) continue;
+                [$prot] = $this->isProtectedIp($norm, '', null, true);
+                if ($prot) continue;
                 $in = is_array($intel[$norm] ?? null) ? $intel[$norm] : [];
                 $prio = (!empty($in['is_proxy_intel']) || ($in['conn_slug'] ?? '') === 'vpn_proxy') ? 2 : 0;
                 if ($lastProbe === 0) $prio += 1;

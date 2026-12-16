@@ -50,6 +50,12 @@ try {
         (int)($res['pruned'] ?? 0),
         (float)($res['elapsed_sec'] ?? 0)
     );
+    // Refresh static pre-rendered feeds immediately so /feeds/live-proxies*.txt stay fresh
+    $prerender = __DIR__ . '/cron_prerender_feeds.php';
+    if (is_file($prerender) && function_exists('exec')) {
+        $php = defined('PHP_BINARY') && PHP_BINARY !== '' ? PHP_BINARY : '/usr/local/bin/php';
+        @exec(escapeshellarg($php) . ' -q ' . escapeshellarg($prerender) . ' >/dev/null 2>&1');
+    }
 } finally {
     @flock($lfp, LOCK_UN);
     @fclose($lfp);
