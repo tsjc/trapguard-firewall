@@ -465,42 +465,82 @@ if ($path === '/feeds/open-proxies.txt') {
     sendCachedBody('text/plain; charset=utf-8', $body, 60);
 }
 
-// Verified Live Proxies raw feeds (pure IP:PORT or protocol://IP:PORT — zero comment lines)
+// Verified Live Proxies raw feeds & API plaintext aliases (pure IP:PORT or protocol://IP:PORT — zero comment lines)
 if ($path === '/feeds/live-proxies.txt'
     || $path === '/feeds/live-proxies-socks5.txt'
+    || $path === '/feeds/live-proxies-socks4.txt'
     || $path === '/feeds/live-proxies-http.txt'
     || $path === '/feeds/live-proxies-https.txt'
-    || $path === '/feeds/live-proxies-uri.txt')
+    || $path === '/feeds/live-proxies-uri.txt'
+    || $path === '/feeds/live-proxies-auth.txt'
+    || $path === '/feeds/live-proxies-all.txt'
+    || $path === '/api/live-proxies.txt'
+    || $path === '/api/live-proxies-auth.txt'
+    || $path === '/api/live-proxies-all.txt'
+    || $path === '/api/v1/live-proxies.txt')
 {
+    if ($path === '/feeds/live-proxies-auth.txt' || $path === '/api/live-proxies-auth.txt') {
+        $body = $store->formatLiveProxiesRaw(null, 'auth');
+        sendCachedBody('text/plain; charset=utf-8', $body, 60, true);
+    }
+    if ($path === '/feeds/live-proxies-all.txt' || $path === '/api/live-proxies-all.txt') {
+        $body = $store->formatLiveProxiesRaw(null, 'all');
+        sendCachedBody('text/plain; charset=utf-8', $body, 60, true);
+    }
     $proto = null;
     if ($path === '/feeds/live-proxies-socks5.txt') $proto = 'socks5';
+    elseif ($path === '/feeds/live-proxies-socks4.txt') $proto = 'socks4';
     elseif ($path === '/feeds/live-proxies-http.txt') $proto = 'http';
     elseif ($path === '/feeds/live-proxies-https.txt') $proto = 'https';
-    elseif (isset($_GET['proto']) && in_array(strtolower((string)$_GET['proto']), ['socks5', 'http', 'https'], true)) {
+    elseif (isset($_GET['proto']) && in_array(strtolower((string)$_GET['proto']), ['socks5', 'socks4', 'http', 'https'], true)) {
         $proto = strtolower((string)$_GET['proto']);
     }
-    $fmt = ($path === '/feeds/live-proxies-uri.txt' || (string)($_GET['format'] ?? '') === 'uri') ? 'uri' : 'ip_port';
+    $reqFmt = strtolower((string)($_GET['format'] ?? ''));
+    $fmt = ($path === '/feeds/live-proxies-uri.txt' || $reqFmt === 'uri')
+        ? 'uri'
+        : ($reqFmt === 'auth' ? 'auth' : ($reqFmt === 'all' ? 'all' : 'ip_port'));
     $body = $store->formatLiveProxiesRaw($proto, $fmt);
     sendCachedBody('text/plain; charset=utf-8', $body, 60, true);
 }
 
-if ($path === '/feeds/live-proxies.json' || $path === '/api/live-proxies') {
-    $proto = isset($_GET['proto']) && in_array(strtolower((string)$_GET['proto']), ['socks5', 'http', 'https'], true)
+if ($path === '/feeds/live-proxies.json' || $path === '/api/live-proxies' || $path === '/api/v1/live-proxies') {
+    $proto = isset($_GET['proto']) && in_array(strtolower((string)$_GET['proto']), ['socks5', 'socks4', 'http', 'https'], true)
         ? strtolower((string)$_GET['proto']) : null;
+    $reqFmt = strtolower((string)($_GET['format'] ?? ''));
+    if (in_array($reqFmt, ['txt', 'raw', 'ip_port', 'uri', 'auth', 'all'], true)) {
+        $mapped = ($reqFmt === 'txt' || $reqFmt === 'raw') ? 'ip_port' : $reqFmt;
+        sendCachedBody('text/plain; charset=utf-8', $store->formatLiveProxiesRaw($proto, $mapped), 60, true);
+    }
     $lp = $store->getLiveProxies($proto);
+    $rawOpen = array_values(array_unique(array_filter(array_map(fn($r) => (string)($r['endpoint'] ?? ''), $lp['proxies']))));
+    $rawAuth = array_values(array_unique(array_filter(array_map(fn($r) => (string)($r['endpoint'] ?? ''), $lp['auth_proxies'] ?? []))));
+    $rawAll  = array_values(array_unique(array_merge($rawOpen, $rawAuth)));
     sendJson(200, [
-        'ok'          => true,
-        'protocol'    => $proto ?? 'all',
-        'count'       => count($lp['proxies']),
-        'meta'        => $lp['meta'],
-        'raw_feeds'   => [
-            'all_ip_port' => $pubUrl . '/feeds/live-proxies.txt',
-            'all_uri'     => $pubUrl . '/feeds/live-proxies-uri.txt',
-            'socks5'      => $pubUrl . '/feeds/live-proxies-socks5.txt',
-            'http'        => $pubUrl . '/feeds/live-proxies-http.txt',
-            'https'       => $pubUrl . '/feeds/live-proxies-https.txt',
+        'ok'               => true,
+        'protocol'         => $proto ?? 'all',
+        'count'            => count($lp['proxies']),
+        'auth_count'       => count($lp['auth_proxies'] ?? []),
+        'total_detected'   => count($rawAll),
+        'meta'             => $lp['meta'],
+        'raw_ip_port'      => $rawOpen,
+        'raw_auth_ip_port' => $rawAuth,
+        'raw_all_ip_port'  => $rawAll,
+        'raw_feeds'        => [
+            'all_ip_port'      => $pubUrl . '/feeds/live-proxies.txt',
+            'all_detected_raw' => $pubUrl . '/feeds/live-proxies-all.txt',
+            'auth_daemons'     => $pubUrl . '/feeds/live-proxies-auth.txt',
+            'all_uri'          => $pubUrl . '/feeds/live-proxies-uri.txt',
+            'socks5'           => $pubUrl . '/feeds/live-proxies-socks5.txt',
+            'socks4'           => $pubUrl . '/feeds/live-proxies-socks4.txt',
+            'http'             => $pubUrl . '/feeds/live-proxies-http.txt',
+            'https'            => $pubUrl . '/feeds/live-proxies-https.txt',
+            'api_raw'          => $pubUrl . '/api/live-proxies.txt',
+            'api_raw_all'      => $pubUrl . '/api/live-proxies-all.txt',
+            'api_raw_auth'     => $pubUrl . '/api/live-proxies-auth.txt',
+            'json'             => $pubUrl . '/feeds/live-proxies.json',
         ],
-        'proxies'     => $lp['proxies'],
+        'proxies'      => $lp['proxies'],
+        'auth_proxies' => $lp['auth_proxies'] ?? [],
     ], true);
 }
 
@@ -1016,11 +1056,19 @@ if ($path === '/openapi.json') {
             '/feeds/daily/{date}.json'  => ['get' => ['summary' => 'Privacy-sanitized daily UTC attack log (YYYY-MM-DD)']],
             '/feeds/rules.txt'          => ['get' => ['summary' => 'Daily Master Rules plaintext feed']],
             '/feeds/whitelisted-bots.txt' => ['get' => ['summary' => 'Official Search, AI Bot & Cloudflare whitelist CIDRs']],
-            '/feeds/live-proxies.txt'   => ['get' => ['summary' => 'Raw IP:PORT feed of verified live SOCKS5/HTTP/HTTPS proxies from attacking IPs']],
+            '/feeds/live-proxies.txt'        => ['get' => ['summary' => 'Raw IP:PORT feed of verified open live SOCKS5/SOCKS4/HTTP/HTTPS proxies from attacking IPs']],
+            '/feeds/live-proxies-all.txt'    => ['get' => ['summary' => 'Raw IP:PORT feed of all detected attacking proxy servers (open + auth)']],
+            '/feeds/live-proxies-auth.txt'   => ['get' => ['summary' => 'Raw IP:PORT feed of auth-protected attacker proxy servers']],
             '/feeds/live-proxies-socks5.txt' => ['get' => ['summary' => 'Raw IP:PORT feed of verified live SOCKS5 proxies']],
+            '/feeds/live-proxies-socks4.txt' => ['get' => ['summary' => 'Raw IP:PORT feed of verified live SOCKS4 proxies']],
             '/feeds/live-proxies-http.txt'   => ['get' => ['summary' => 'Raw IP:PORT feed of verified live HTTP proxies']],
             '/feeds/live-proxies-https.txt'  => ['get' => ['summary' => 'Raw IP:PORT feed of verified live HTTPS CONNECT proxies']],
-            '/feeds/live-proxies.json'  => ['get' => ['summary' => 'JSON feed of verified live proxies with latency, protocol & ASN']],
+            '/feeds/live-proxies-uri.txt'    => ['get' => ['summary' => 'Raw protocol://IP:PORT feed of verified live proxies']],
+            '/feeds/live-proxies.json'       => ['get' => ['summary' => 'JSON feed of verified live proxies + raw_ip_port arrays']],
+            '/api/live-proxies'              => ['get' => ['summary' => 'Live proxies JSON API (supports ?proto=socks5|socks4|http|https & ?format=raw|all|auth|uri)']],
+            '/api/live-proxies.txt'          => ['get' => ['summary' => 'Live proxies raw IP:PORT API endpoint']],
+            '/api/live-proxies-all.txt'      => ['get' => ['summary' => 'All detected attacker proxies (open + auth) raw IP:PORT API endpoint']],
+            '/api/live-proxies-auth.txt'     => ['get' => ['summary' => 'Auth-protected attacker proxies raw IP:PORT API endpoint']],
             '/metrics'                  => ['get' => ['summary' => 'Prometheus metrics exposition']],
         ],
     ];
@@ -1758,7 +1806,7 @@ if (preg_match('#^/cidr/([0-9a-fA-F:.]+)/(\d{1,3})$#', $path, $cm)) {
 }
 
 if ($path === '/live-proxies' || $path === '/proxies') {
-    $proto = isset($_GET['proto']) && in_array(strtolower((string)$_GET['proto']), ['socks5', 'http', 'https'], true)
+    $proto = isset($_GET['proto']) && in_array(strtolower((string)$_GET['proto']), ['socks5', 'socks4', 'http', 'https'], true)
         ? strtolower((string)$_GET['proto']) : null;
     sendHtml(200, PortalViews::renderLiveProxiesPage($store, $pubUrl, $siteName, $proto));
 }

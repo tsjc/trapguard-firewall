@@ -28,18 +28,21 @@ if (!$lfp || !flock($lfp, LOCK_EX | LOCK_NB)) {
 }
 
 try {
-    $maxIps = isset($argv[1]) && ctype_digit((string)$argv[1]) ? (int)$argv[1] : 350;
-    $tcpTo  = isset($argv[2]) && is_numeric($argv[2]) ? (float)$argv[2] : 1.2;
+    $maxIps = isset($argv[1]) && ctype_digit((string)$argv[1]) ? (int)$argv[1] : 300;
+    $tcpTo  = isset($argv[2]) && is_numeric($argv[2]) ? (float)$argv[2] : 0.9;
     $verTo  = isset($argv[3]) && is_numeric($argv[3]) ? (float)$argv[3] : 2.5;
     $res = $store->scanLiveProxiesFromAttacks($maxIps, $tcpTo, $verTo);
     $bp  = $res['by_protocol'] ?? [];
     echo sprintf(
-        "[%s] LiveProxies total=%d (socks5=%d http=%d https=%d) probed=%d open_ports=%d rechecked=%d new=%d pruned=%d elapsed=%.2fs\n",
+        "[%s] LiveProxies open=%d (socks5=%d socks4=%d http=%d https=%d) auth_daemons=%d ports=%d probed=%d open_ports=%d rechecked=%d new=%d pruned=%d elapsed=%.2fs\n",
         (string)($res['last_run_at'] ?? gmdate('Y-m-d\TH:i:s\Z')),
         (int)($res['total_live'] ?? 0),
         (int)($bp['socks5'] ?? 0),
+        (int)($bp['socks4'] ?? 0),
         (int)($bp['http'] ?? 0),
         (int)($bp['https'] ?? 0),
+        (int)($res['auth_detected'] ?? 0),
+        (int)($res['ports_scanned'] ?? 0),
         (int)($res['ips_probed'] ?? 0),
         (int)($res['open_ports_found'] ?? 0),
         (int)($res['rechecked'] ?? 0),

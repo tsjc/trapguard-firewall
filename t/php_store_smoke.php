@@ -312,6 +312,10 @@ $lpData = [
         ['ip' => '45.9.20.12', 'port' => 8080, 'protocol' => 'http', 'uri' => 'http://45.9.20.12:8080', 'endpoint' => '45.9.20.12:8080', 'udp' => false, 'latency_ms' => 240, 'country' => 'DE', 'isp' => 'Hetzner', 'attack_count' => 7, 'last_verified_at' => gmdate('Y-m-d\TH:i:s\Z')],
         ['ip' => '45.9.20.13', 'port' => 3128, 'protocol' => 'https', 'uri' => 'https://45.9.20.13:3128', 'endpoint' => '45.9.20.13:3128', 'udp' => false, 'latency_ms' => 190, 'country' => 'US', 'isp' => 'DigitalOcean', 'attack_count' => 22, 'last_verified_at' => gmdate('Y-m-d\TH:i:s\Z')],
     ],
+    'auth_proxies' => [
+        ['ip' => '46.29.236.87', 'port' => 1080, 'protocol' => 'socks5-auth', 'endpoint' => '46.29.236.87:1080', 'banner' => 'SOCKS5 auth required', 'attack_count' => 5, 'last_seen_at' => gmdate('Y-m-d\TH:i:s\Z')],
+        ['ip' => '46.29.236.87', 'port' => 3128, 'protocol' => 'http-auth', 'endpoint' => '46.29.236.87:3128', 'banner' => 'HTTP 407 tinyproxy', 'attack_count' => 5, 'last_seen_at' => gmdate('Y-m-d\TH:i:s\Z')],
+    ],
 ];
 file_put_contents($tmp . '/live_proxies.json', json_encode($lpData));
 $lpAll = $store->getLiveProxies();
@@ -320,12 +324,16 @@ $lpS5 = $store->getLiveProxies('socks5');
 $assert(count($lpS5['proxies'] ?? []) === 1 && ($lpS5['proxies'][0]['port'] ?? 0) === 1080, 'Live Proxies protocol filter returns only SOCKS5');
 $rawAll = $store->formatLiveProxiesRaw(null, 'ip_port');
 $assert(trim($rawAll) === "45.9.20.11:1080\n45.9.20.12:8080\n45.9.20.13:3128", 'Live Proxies raw host:port feed emits exact clean IP:PORT lines');
+$rawAuth = $store->formatLiveProxiesRaw('all', 'auth');
+$assert(trim($rawAuth) === "46.29.236.87:1080\n46.29.236.87:3128", 'Live Proxies raw auth feed emits auth-protected IP:PORT lines');
+$rawCombined = $store->formatLiveProxiesRaw('all', 'all');
+$assert(substr_count(trim($rawCombined), "\n") === 4 && strpos($rawCombined, '46.29.236.87:3128') !== false, 'Live Proxies combined all raw feed merges open + auth IP:PORT lines');
 $rawUri = $store->formatLiveProxiesRaw(null, 'uri');
 $assert(strpos($rawUri, 'socks5://45.9.20.11:1080') !== false && strpos($rawUri, 'https://45.9.20.13:3128') !== false, 'Live Proxies raw URI feed emits protocol://IP:PORT lines');
 $rawHttps = $store->formatLiveProxiesRaw('https', 'ip_port');
 $assert(trim($rawHttps) === '45.9.20.13:3128', 'Live Proxies raw HTTPS feed filters accurately');
 $lpHtml = \TrapGuard\PortalViews::renderLiveProxiesPage($store, 'https://trapguardfirewall.com', 'all');
-$assert(strpos($lpHtml, 'Live Proxies') !== false && strpos($lpHtml, '45.9.20.11:1080') !== false && strpos($lpHtml, '/feeds/live-proxies.txt') !== false, 'PortalViews renderLiveProxiesPage renders live table and raw feed URLs');
+$assert(strpos($lpHtml, 'Live Proxies') !== false && strpos($lpHtml, '45.9.20.11:1080') !== false && strpos($lpHtml, '/feeds/live-proxies-all.txt') !== false && strpos($lpHtml, '46.29.236.87:3128') !== false, 'PortalViews renderLiveProxiesPage renders live table, auth table and raw feed URLs');
 
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);

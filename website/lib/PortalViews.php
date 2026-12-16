@@ -1048,11 +1048,15 @@ HTML;
            . '<a class="tp-feed-btn" href="/feeds/ipv6.txt"><strong>/feeds/ipv6.txt</strong><small>Active IPv6-only plaintext list</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist-detailed.txt"><strong>/feeds/blocklist-detailed.txt</strong><small>Plaintext IP + Country + Proxy/ISP</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/proxies.txt"><strong>/feeds/proxies.txt</strong><small>Plaintext VPN / Proxy IPs only</small></a>'
-           . '<a class="tp-feed-btn" href="/feeds/live-proxies.txt"><strong>/feeds/live-proxies.txt</strong><small>Raw IP:PORT tested live proxies</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/live-proxies.txt"><strong>/feeds/live-proxies.txt</strong><small>Raw IP:PORT verified open proxies</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/live-proxies-all.txt"><strong>/feeds/live-proxies-all.txt</strong><small>Raw IP:PORT all detected proxies</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/live-proxies-auth.txt"><strong>/feeds/live-proxies-auth.txt</strong><small>Raw IP:PORT auth attacker proxies</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/live-proxies-socks5.txt"><strong>/feeds/live-proxies-socks5.txt</strong><small>Raw IP:PORT verified SOCKS5</small></a>'
+           . '<a class="tp-feed-btn" href="/feeds/live-proxies-socks4.txt"><strong>/feeds/live-proxies-socks4.txt</strong><small>Raw IP:PORT verified SOCKS4</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/live-proxies-http.txt"><strong>/feeds/live-proxies-http.txt</strong><small>Raw IP:PORT verified HTTP</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/live-proxies-https.txt"><strong>/feeds/live-proxies-https.txt</strong><small>Raw IP:PORT verified HTTPS</small></a>'
-           . '<a class="tp-feed-btn" href="/feeds/live-proxies.json"><strong>/feeds/live-proxies.json</strong><small>Verified live proxies JSON</small></a>'
+           . '<a class="tp-feed-btn" href="/api/live-proxies.txt"><strong>/api/live-proxies.txt</strong><small>Raw IP:PORT API endpoint</small></a>'
+           . '<a class="tp-feed-btn" href="/api/live-proxies"><strong>/api/live-proxies</strong><small>Verified live proxies JSON API</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.json"><strong>/feeds/blocklist.json</strong><small>JSON feed with risk scores</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/blocklist.csv"><strong>/feeds/blocklist.csv</strong><small>CSV export (SIEM / Excel)</small></a>'
            . '<a class="tp-feed-btn" href="/feeds/nginx-deny.txt"><strong>/feeds/nginx-deny.txt</strong><small>NGINX deny directives</small></a>'
@@ -1559,8 +1563,10 @@ HTML;
         $pubUrl = rtrim($pubUrl, '/');
         $all    = $store->getLiveProxies(null);
         $meta   = $all['meta'];
+        $authPx = is_array($all['auth_proxies'] ?? null) ? $all['auth_proxies'] : [];
         $shown  = $activeProto !== null ? $store->getLiveProxies($activeProto)['proxies'] : $all['proxies'];
-        $bp     = is_array($meta['by_protocol'] ?? null) ? $meta['by_protocol'] : ['socks5' => 0, 'http' => 0, 'https' => 0];
+        $bp     = is_array($meta['by_protocol'] ?? null) ? $meta['by_protocol'] : ['socks5' => 0, 'socks4' => 0, 'http' => 0, 'https' => 0];
+        $portsN = (int)($meta['ports_scanned'] ?? count(Store::LIVE_PROXY_PORTS));
         $rawAll = $store->formatLiveProxiesRaw($activeProto, 'ip_port');
         $lastAt = (string)($meta['last_run_at'] ?? '');
 
@@ -1573,44 +1579,50 @@ HTML;
         $h = '<div class="tp-container tp-main">';
         $h .= '<div class="tp-card tp-mb" style="background:linear-gradient(135deg,#0f172a,#1e293b);color:#f8fafc;border-color:#334155">'
             . '<div class="tp-kicker" style="color:#34d399">ACTIVELY TESTED OPEN PROXIES FROM ATTACK TELEMETRY</div>'
-            . '<h1 style="margin:0 0 8px;color:#fff;font-size:28px">Live Proxies (SOCKS5, HTTP &amp; HTTPS)</h1>'
-            . '<p style="margin:0 0 16px;color:#cbd5e1;max-width:780px">Every IP attacking TrapGuard-protected servers is automatically probed across common SOCKS5, HTTP, and HTTPS CONNECT proxy ports. Only proxies that pass a live end-to-end relay &amp; TLS handshake check against <code>trapguardfirewall.com</code> are published here and re-verified every 15 minutes.</p>'
-            . '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:14px">'
-            . '<div style="background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.2);border-radius:10px;padding:12px"><div style="font-size:11px;color:#94a3b8;font-weight:700">VERIFIED LIVE</div><div style="font-size:24px;font-weight:800;color:#34d399">' . number_format((int)($meta['total_live'] ?? count($all['proxies']))) . '</div></div>'
-            . '<div style="background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.2);border-radius:10px;padding:12px"><div style="font-size:11px;color:#94a3b8;font-weight:700">SOCKS5</div><div style="font-size:24px;font-weight:800;color:#38bdf8">' . number_format((int)($bp['socks5'] ?? 0)) . '</div></div>'
+            . '<h1 style="margin:0 0 8px;color:#fff;font-size:28px">Live Proxies (SOCKS5, SOCKS4, HTTP &amp; HTTPS)</h1>'
+            . '<p style="margin:0 0 16px;color:#cbd5e1;max-width:780px">Every IP attacking TrapGuard-protected servers is automatically probed across ' . $portsN . ' common proxy ports with cross-protocol SOCKS5, SOCKS4, HTTPS CONNECT, and HTTP forward verification. Only open proxies that pass a live end-to-end relay check are published in the open feeds; auth-protected attacker proxy daemons are tracked separately below.</p>'
+            . '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:14px">'
+            . '<div style="background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.2);border-radius:10px;padding:12px"><div style="font-size:11px;color:#94a3b8;font-weight:700">VERIFIED OPEN</div><div style="font-size:24px;font-weight:800;color:#34d399">' . number_format((int)($meta['total_live'] ?? count($all['proxies']))) . '</div></div>'
+            . '<div style="background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.2);border-radius:10px;padding:12px"><div style="font-size:11px;color:#94a3b8;font-weight:700">SOCKS5 / 4</div><div style="font-size:24px;font-weight:800;color:#38bdf8">' . number_format((int)($bp['socks5'] ?? 0) + (int)($bp['socks4'] ?? 0)) . '</div></div>'
             . '<div style="background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.2);border-radius:10px;padding:12px"><div style="font-size:11px;color:#94a3b8;font-weight:700">HTTP</div><div style="font-size:24px;font-weight:800;color:#fbbf24">' . number_format((int)($bp['http'] ?? 0)) . '</div></div>'
             . '<div style="background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.2);border-radius:10px;padding:12px"><div style="font-size:11px;color:#94a3b8;font-weight:700">HTTPS CONNECT</div><div style="font-size:24px;font-weight:800;color:#c084fc">' . number_format((int)($bp['https'] ?? 0)) . '</div></div>'
+            . '<div style="background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.2);border-radius:10px;padding:12px"><div style="font-size:11px;color:#94a3b8;font-weight:700">AUTH PROXY DAEMONS</div><div style="font-size:24px;font-weight:800;color:#fb7185">' . number_format(count($authPx)) . '</div></div>'
             . '<div style="background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.2);border-radius:10px;padding:12px"><div style="font-size:11px;color:#94a3b8;font-weight:700">ATTACKERS PROBED</div><div style="font-size:24px;font-weight:800;color:#f8fafc">' . number_format((int)($meta['total_probed_ips'] ?? 0)) . '</div></div>'
             . '</div>'
-            . '<div style="font-size:12px;color:#94a3b8">Last verification sweep: <strong style="color:#e2e8f0">' . ($lastAt !== '' ? self::esc($lastAt) : 'Scheduled') . '</strong> &middot; Re-tested every 15 minutes</div>'
+            . '<div style="font-size:12px;color:#94a3b8">Last verification sweep: <strong style="color:#e2e8f0">' . ($lastAt !== '' ? self::esc($lastAt) : 'Scheduled') . '</strong> &middot; ' . $portsN . ' common ports scanned &middot; Re-tested every 15 minutes</div>'
             . '</div>';
 
         $h .= '<div class="tp-card tp-mb">'
             . '<div class="tp-card-head"><div><div class="tp-kicker">RAW MACHINE-READABLE FEEDS (PURE IP:PORT, ZERO COMMENTS)</div><h2 style="margin:0">Direct Raw Feeds</h2></div>'
             . '<div class="tp-chips"><button type="button" class="tp-btn tp-btn-sm tp-btn-emerald" onclick="tgCopy(this,document.getElementById(\'tg-live-raw\').textContent)">Copy Raw List</button></div></div>'
             . '<div class="tp-feed-grid tp-mb">'
-            . '<a class="tp-feed-btn" href="/feeds/live-proxies.txt"><strong>/feeds/live-proxies.txt</strong><small>All live proxies (raw IP:PORT)</small></a>'
+            . '<a class="tp-feed-btn" href="/feeds/live-proxies.txt"><strong>/feeds/live-proxies.txt</strong><small>Open live proxies (raw IP:PORT)</small></a>'
+            . '<a class="tp-feed-btn" href="/feeds/live-proxies-all.txt"><strong>/feeds/live-proxies-all.txt</strong><small>All detected proxies (raw IP:PORT)</small></a>'
+            . '<a class="tp-feed-btn" href="/feeds/live-proxies-auth.txt"><strong>/feeds/live-proxies-auth.txt</strong><small>Auth attacker proxies (raw IP:PORT)</small></a>'
             . '<a class="tp-feed-btn" href="/feeds/live-proxies-socks5.txt"><strong>/feeds/live-proxies-socks5.txt</strong><small>SOCKS5 only (raw IP:PORT)</small></a>'
+            . '<a class="tp-feed-btn" href="/feeds/live-proxies-socks4.txt"><strong>/feeds/live-proxies-socks4.txt</strong><small>SOCKS4 only (raw IP:PORT)</small></a>'
             . '<a class="tp-feed-btn" href="/feeds/live-proxies-http.txt"><strong>/feeds/live-proxies-http.txt</strong><small>HTTP only (raw IP:PORT)</small></a>'
             . '<a class="tp-feed-btn" href="/feeds/live-proxies-https.txt"><strong>/feeds/live-proxies-https.txt</strong><small>HTTPS CONNECT only (raw IP:PORT)</small></a>'
             . '<a class="tp-feed-btn" href="/feeds/live-proxies-uri.txt"><strong>/feeds/live-proxies-uri.txt</strong><small>Full URI (proto://IP:PORT)</small></a>'
-            . '<a class="tp-feed-btn" href="/feeds/live-proxies.json"><strong>/feeds/live-proxies.json</strong><small>Structured JSON + latency &amp; ASN</small></a>'
+            . '<a class="tp-feed-btn" href="/api/live-proxies.txt"><strong>/api/live-proxies.txt</strong><small>Raw IP:PORT API (?format=all|auth|uri)</small></a>'
+            . '<a class="tp-feed-btn" href="/api/live-proxies"><strong>/api/live-proxies</strong><small>Structured JSON + raw IP:PORT arrays</small></a>'
             . '</div>'
-            . '<pre id="tg-live-raw" class="tp-code" style="max-height:170px;overflow:auto">' . self::esc($rawAll !== '' ? $rawAll : "# No open proxies confirmed in current sweep yet — scanner re-checks every 15m.\n") . '</pre>'
+            . '<pre id="tg-live-raw" class="tp-code" style="max-height:170px;overflow:auto">' . self::esc($rawAll !== '' ? $rawAll : "# No unauthenticated open relays confirmed in current sweep yet — scanner checks $portsN common ports every 15m.\n") . '</pre>'
             . '</div>';
 
         $h .= '<div class="tp-card tp-mb">'
-            . '<div class="tp-card-head"><h2 style="margin:0">Verified Live Proxies Table</h2>'
+            . '<div class="tp-card-head"><h2 style="margin:0">Verified Open Live Proxies</h2>'
             . '<div class="tp-chips">'
             . $tab(null, 'All', count($all['proxies']))
             . $tab('socks5', 'SOCKS5', (int)($bp['socks5'] ?? 0))
+            . $tab('socks4', 'SOCKS4', (int)($bp['socks4'] ?? 0))
             . $tab('http', 'HTTP', (int)($bp['http'] ?? 0))
             . $tab('https', 'HTTPS', (int)($bp['https'] ?? 0))
             . '</div></div>';
 
         if (empty($shown)) {
-            $h .= '<div class="tp-empty"><div class="tp-empty-title">No live proxies match this filter right now</div>'
-                . '<p class="tp-muted">The verification cron actively tests attacking IPs across 22 SOCKS5, HTTP &amp; HTTPS ports every 15 minutes and publishes only live responding proxies.</p></div>';
+            $h .= '<div class="tp-empty"><div class="tp-empty-title">No open unauthenticated relays active in this filter right now</div>'
+                . '<p class="tp-muted">The verification cron actively tests attacking IPs across ' . $portsN . ' common SOCKS5, SOCKS4, HTTP &amp; HTTPS ports every 15 minutes and publishes only live responding relays.</p></div>';
         } else {
             $h .= '<div class="tp-table-wrap"><table class="tp-table"><thead><tr>'
                 . '<th>Proxy (IP:PORT)</th><th>Protocol</th><th>Latency</th><th>Country &amp; Network</th><th>Attacks Logged</th><th>Last Verified</th>'
@@ -1625,7 +1637,7 @@ HTML;
                 $net   = trim((string)($row['isp'] ?? '') . ' ' . (string)($row['asn'] ?? ''));
                 $cnt   = (int)($row['attack_count'] ?? 0);
                 $verAt = (string)($row['last_verified_at'] ?? '');
-                $badgeCls = $proto === 'SOCKS5' ? 'tp-badge-info' : ($proto === 'HTTPS' ? 'tp-badge-warn' : 'tp-badge-danger');
+                $badgeCls = ($proto === 'SOCKS5' || $proto === 'SOCKS4') ? 'tp-badge-info' : ($proto === 'HTTPS' ? 'tp-badge-warn' : 'tp-badge-danger');
                 $h .= '<tr>'
                     . '<td class="tp-mono"><a class="tp-ip-link" href="/ip/' . rawurlencode($ip) . '">' . self::esc($ep) . '</a></td>'
                     . '<td><span class="tp-badge ' . $badgeCls . '">' . self::esc($proto) . '</span>' . $udp . '</td>'
@@ -1637,7 +1649,36 @@ HTML;
             }
             $h .= '</tbody></table></div>';
         }
-        $h .= '</div></div>';
+        $h .= '</div>';
+
+        if (!empty($authPx)) {
+            $h .= '<div class="tp-card tp-mb">'
+                . '<div class="tp-card-head"><div><div class="tp-kicker">DETECTED PROXY INFRASTRUCTURE ON ATTACKING HOSTS (AUTH REQUIRED)</div><h2 style="margin:0">Auth-Protected Attacker Proxy Daemons (' . count($authPx) . ')</h2></div>'
+                . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/live-proxies-auth.txt">Raw IP:PORT</a></div>'
+                . '<div class="tp-table-wrap"><table class="tp-table"><thead><tr>'
+                . '<th>Endpoint (IP:PORT)</th><th>Protocol</th><th>Banner / Fingerprint</th><th>Country &amp; Network</th><th>Attacks</th><th>Detected</th>'
+                . '</tr></thead><tbody>';
+            foreach (array_slice($authPx, 0, 200) as $row) {
+                $ip  = (string)($row['ip'] ?? '');
+                $ep  = (string)($row['endpoint'] ?? ($ip . ':' . (int)($row['port'] ?? 0)));
+                $pr  = strtoupper((string)($row['protocol'] ?? 'PROXY'));
+                $bn  = (string)($row['banner'] ?? '');
+                $cc  = strtoupper((string)($row['country_code'] ?? ''));
+                $net = trim((string)($row['isp'] ?? '') . ' ' . (string)($row['asn'] ?? ''));
+                $cnt = (int)($row['attack_count'] ?? 0);
+                $det = (string)($row['detected_at'] ?? '');
+                $h .= '<tr>'
+                    . '<td class="tp-mono"><a class="tp-ip-link" href="/ip/' . rawurlencode($ip) . '">' . self::esc($ep) . '</a></td>'
+                    . '<td><span class="tp-badge tp-badge-warn">' . self::esc($pr) . '</span></td>'
+                    . '<td class="tp-mono tp-muted">' . self::esc($bn) . '</td>'
+                    . '<td>' . ($cc !== '' ? '<strong>' . self::esc($cc) . '</strong> ' : '') . '<span class="tp-muted">' . self::esc($net ?: '—') . '</span></td>'
+                    . '<td class="tp-mono">' . number_format($cnt) . '</td>'
+                    . '<td class="tp-mono tp-muted">' . self::esc($det) . '</td>'
+                    . '</tr>';
+            }
+            $h .= '</tbody></table></div></div>';
+        }
+        $h .= '</div>';
 
         return self::shell(
             "Live Proxies (SOCKS5, HTTP & HTTPS Raw Feed) — $siteName",

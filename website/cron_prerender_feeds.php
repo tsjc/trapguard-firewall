@@ -30,9 +30,13 @@ $files = [
     'nginx-deny.txt'         => "# TrapGuard Firewall NGINX Deny (" . count($ips) . " IPs)\n" . ($ips ? implode("\n", array_map(fn($ip) => "deny $ip;", $ips)) . "\n" : ''),
     'ipset.txt'              => "create trapguard_feed hash:ip family inet hashsize 4096 maxelem 131072 -exist\nflush trapguard_feed\n" . ($v4 ? implode("\n", array_map(fn($ip) => "add trapguard_feed $ip -exist", $v4)) . "\n" : ''),
     'live-proxies.txt'       => $store->formatLiveProxiesRaw(null, 'ip_port'),
+    'live-proxies-all.txt'   => $store->formatLiveProxiesRaw(null, 'all'),
+    'live-proxies-auth.txt'  => $store->formatLiveProxiesRaw(null, 'auth'),
     'live-proxies-socks5.txt'=> $store->formatLiveProxiesRaw('socks5', 'ip_port'),
+    'live-proxies-socks4.txt'=> $store->formatLiveProxiesRaw('socks4', 'ip_port'),
     'live-proxies-http.txt'  => $store->formatLiveProxiesRaw('http', 'ip_port'),
     'live-proxies-https.txt' => $store->formatLiveProxiesRaw('https', 'ip_port'),
+    'live-proxies-uri.txt'   => $store->formatLiveProxiesRaw(null, 'uri'),
 ];
 
 foreach ($files as $name => $content) {
