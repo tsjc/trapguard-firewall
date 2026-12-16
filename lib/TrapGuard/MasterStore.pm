@@ -3470,4 +3470,100 @@ sub detect_new_admin_login_ip {
     return { is_new => ($known{$norm} ? 0 : 1), ip => $norm };
 }
 
+# Multi-node push configuration & per-group custom threshold template (#390, #752)
+sub build_push_config_template {
+    my ($group_name, $overrides) = @_;
+    $overrides ||= {};
+    my $g = ($group_name // 'default');
+    $g =~ s/[^A-Za-z0-9._\-]//g;
+    $g = 'default' if $g eq '';
+    return {
+        group            => $g,
+        schema_version   => 1,
+        generated_at     => strftime('%Y-%m-%dT%H:%M:%SZ', gmtime(CORE::time())),
+        settings         => {
+            ban_mode              => ($overrides->{ban_mode}              // 'permanent'),
+            burst_threshold       => int($overrides->{burst_threshold}    // 25),
+            burst_window_sec      => int($overrides->{burst_window_sec}   // 60),
+            canary_shadow_rules   => ($overrides->{canary_shadow_rules}   ? 1 : 0),
+            ai_bot_policy         => ($overrides->{ai_bot_policy}         // 'allow_all'),
+        },
+        custom_rules     => (ref($overrides->{custom_rules}) eq 'ARRAY' ? $overrides->{custom_rules} : []),
+    };
+}
+
+# Canary shadow-testing evaluator for proposed Master rules (#713)
+sub canary_shadow_rule_eval {
+    my ($proposed_rule, $sample_events) = @_;
+    $sample_events ||= [];
+    my ($hits, $benign_hits) = (0, 0);
+    my $pat = lc($proposed_rule // '');
+    for my $ev (@{$sample_events}) {
+        next unless ref($ev) eq 'HASH';
+        my $p = lc($ev->{path} // '');
+        next unless $pat ne '' && index($p, $pat) >= 0;
+        $hits++;
+        $benign_hits++ if $ev->{known_benign};
+    }
+    return {
+        rule        => ($proposed_rule // ''),
+        total_hits  => $hits,
+        benign_hits => $benign_hits,
+        safe_to_promote => ($benign_hits == 0 ? 1 : 0),
+    };
+}
+
+# Geographic fleet datacenter health & per-server trend rollup (#765, #766)
+sub build_fleet_geo_map {
+    my ($tokens) = @_;
+    $tokens ||= [];
+    my (%dc, @servers);
+    for my $t (@{$tokens}) {
+        next unless ref($t) eq 'HASH';
+        my $region = $t->{region} || 'global';
+        $dc{$region} ||= { region => $region, nodes => 0, active => 0, total_blocks => 0 };
+        $dc{$region}{nodes}++;
+        $dc{$region}{active}++ if ($t->{status} // 'active') eq 'active';
+        $dc{$region}{total_blocks} += int($t->{accepted_events} || 0);
+        push @servers, {
+            label        => ($t->{label} // 'unknown'),
+            region       => $region,
+            version      => ($t->{agent_version} // $t->{version} // 'unknown'),
+            watched_logs => int($t->{watched_logs} || 0),
+            rss_mib      => ($t->{rss_mib} || 0) + 0,
+            blocks       => int($t->{accepted_events} || 0),
+        };
+    }
+    return { datacenters => [ sort { $b->{total_blocks} <=> $a->{total_blocks} } values %dc ], servers => \@servers };
+}
+
+# mTLS client certificate provisioning metadata generator (#791)
+sub generate_mtls_client_bundle_meta {
+    my ($server_label, $days) = @_;
+    my $cn = ($server_label // 'node.trapguard.local');
+    $cn =~ s/[^A-Za-z0-9._\-]//g;
+    my $d = int($days || 365);
+    $d = 30 if $d < 30;
+    return {
+        common_name => $cn,
+        key_algo    => 'ECDSA-P256',
+        digest      => 'SHA-256',
+        valid_days  => $d,
+        openssl_cmd => "openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ${cn}.key -out ${cn}.csr -subj '/CN=${cn}/O=TrapGuardFleet'",
+    };
+}
+
+# Scheduled email digest policy planner (#781)
+sub scheduled_digest_plan {
+    my ($group, $cadence, $recipient) = @_;
+    my $cad = ($cadence // 'weekly') eq 'daily' ? 'daily' : 'weekly';
+    return {
+        group     => ($group // 'default'),
+        cadence   => $cad,
+        cron      => ($cad eq 'daily' ? '0 7 * * *' : '0 7 * * 1'),
+        recipient => ($recipient // ''),
+        format    => 'html',
+    };
+}
+
 1;

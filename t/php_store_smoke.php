@@ -276,6 +276,21 @@ $assert(!empty($cai['ok']), 'v7.5 validateCommunityAiSignature accepts clean bot
 $caiBad = $store->validateCommunityAiSignature('Googlebot');
 $assert(empty($caiBad['ok']), 'v7.5 validateCommunityAiSignature rejects core search engine UA');
 
+// v7.6 fleet templates, canary eval, fleet geo map, mTLS metadata, digest plan, CSP nonce
+$tpl = \TrapGuard\Store::buildPushConfigTemplate('edge-eu', ['ban_mode' => 'perm']);
+$assert($tpl['group'] === 'edge-eu' && ($tpl['settings']['ban_mode'] ?? '') === 'perm', 'v7.6 buildPushConfigTemplate builds group policy');
+$cEval = \TrapGuard\Store::canaryShadowRuleEval('/wp-config.php.bak', [['path' => '/wp-config.php.bak'], ['path' => '/index.html']]);
+$assert(($cEval['total_hits'] ?? 0) === 1 && !empty($cEval['safe_to_promote']), 'v7.6 canaryShadowRuleEval approves low-FP canary rule');
+$fmap = $store->buildFleetGeoMap();
+$assert(isset($fmap['datacenters']) && isset($fmap['servers']), 'v7.6 buildFleetGeoMap aggregates per-datacenter metrics');
+$mtls = \TrapGuard\Store::generateMtlsClientBundleMeta('edge-1');
+$assert(($mtls['common_name'] ?? '') === 'edge-1' && ($mtls['key_algo'] ?? '') === 'ECDSA-P256', 'v7.6 generateMtlsClientBundleMeta generates node cert metadata');
+$dig = \TrapGuard\Store::scheduledDigestPlan('ops-team', 'weekly');
+$assert(($dig['cadence'] ?? '') === 'weekly' && ($dig['cron'] ?? '') === '0 7 * * 1', 'v7.6 scheduledDigestPlan computes weekly cron');
+\TrapGuard\PortalViews::setCspNonce('testnonce1234567890abcdef');
+$hpHtml = \TrapGuard\PortalViews::renderHome($store, [], 'TrapGuard');
+$assert(strpos($hpHtml, 'nonce="testnonce1234567890abcdef"') !== false, 'v7.6 PortalViews injects cryptographic CSP nonce onto inline scripts');
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }

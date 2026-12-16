@@ -4933,4 +4933,100 @@ final class Store
         }
         return ['accepted' => true, 'pattern' => $pat, 'stage' => 'canary_ready'];
     }
+
+    /** Multi-node push config & per-group threshold template (#390, #752) */
+    public static function buildPushConfigTemplate(string $groupName, array $overrides = []): array
+    {
+        $g = preg_replace('/[^A-Za-z0-9._\-]/', '', $groupName) ?: 'default';
+        return [
+            'group'          => $g,
+            'schema_version' => 1,
+            'generated_at'   => gmdate('Y-m-d\TH:i:s\Z'),
+            'settings'       => [
+                'ban_mode'            => (string)($overrides['ban_mode'] ?? 'permanent'),
+                'burst_threshold'     => (int)($overrides['burst_threshold'] ?? 25),
+                'burst_window_sec'    => (int)($overrides['burst_window_sec'] ?? 60),
+                'canary_shadow_rules' => !empty($overrides['canary_shadow_rules']),
+                'ai_bot_policy'       => (string)($overrides['ai_bot_policy'] ?? 'allow_all'),
+            ],
+            'custom_rules'   => is_array($overrides['custom_rules'] ?? null) ? array_values($overrides['custom_rules']) : [],
+        ];
+    }
+
+    /** Canary shadow-testing evaluator for proposed Master rules (#713) */
+    public static function canaryShadowRuleEval(string $proposedRule, array $sampleEvents = []): array
+    {
+        $pat = strtolower($proposedRule);
+        $hits = 0;
+        $benign = 0;
+        foreach ($sampleEvents as $ev) {
+            if (!is_array($ev)) continue;
+            $p = strtolower((string)($ev['path'] ?? ''));
+            if ($pat !== '' && str_contains($p, $pat)) {
+                $hits++;
+                if (!empty($ev['known_benign'])) $benign++;
+            }
+        }
+        return [
+            'rule'            => $proposedRule,
+            'total_hits'      => $hits,
+            'benign_hits'     => $benign,
+            'safe_to_promote' => ($benign === 0),
+        ];
+    }
+
+    /** Geographic fleet datacenter health & per-server trend rollup (#765, #766) */
+    public function buildFleetGeoMap(): array
+    {
+        $tokens = $this->readJson($this->tokensFile(), []);
+        if (!is_array($tokens)) $tokens = [];
+        $dc = [];
+        $servers = [];
+        foreach ($tokens as $t) {
+            if (!is_array($t)) continue;
+            $region = (string)($t['region'] ?? 'global');
+            if ($region === '') $region = 'global';
+            if (!isset($dc[$region])) $dc[$region] = ['region' => $region, 'nodes' => 0, 'active' => 0, 'total_blocks' => 0];
+            $dc[$region]['nodes']++;
+            if (($t['status'] ?? 'active') === 'active') $dc[$region]['active']++;
+            $dc[$region]['total_blocks'] += (int)($t['accepted_events'] ?? 0);
+            $servers[] = [
+                'label'        => (string)($t['label'] ?? 'unknown'),
+                'region'       => $region,
+                'version'      => (string)($t['agent_version'] ?? ($t['version'] ?? 'unknown')),
+                'watched_logs' => (int)($t['watched_logs'] ?? 0),
+                'rss_mib'      => (float)($t['rss_mib'] ?? 0),
+                'blocks'       => (int)($t['accepted_events'] ?? 0),
+            ];
+        }
+        usort($dc, fn($a, $b) => $b['total_blocks'] <=> $a['total_blocks']);
+        return ['datacenters' => array_values($dc), 'servers' => $servers];
+    }
+
+    /** mTLS client certificate provisioning metadata generator (#791) */
+    public static function generateMtlsClientBundleMeta(string $serverLabel, int $days = 365): array
+    {
+        $cn = preg_replace('/[^A-Za-z0-9._\-]/', '', $serverLabel) ?: 'node.trapguard.local';
+        $d = max(30, $days);
+        return [
+            'common_name' => $cn,
+            'key_algo'    => 'ECDSA-P256',
+            'digest'      => 'SHA-256',
+            'valid_days'  => $d,
+            'openssl_cmd' => "openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout {$cn}.key -out {$cn}.csr -subj '/CN={$cn}/O=TrapGuardFleet'",
+        ];
+    }
+
+    /** Scheduled email digest policy planner (#781) */
+    public static function scheduledDigestPlan(string $group, string $cadence = 'weekly', string $recipient = ''): array
+    {
+        $cad = ($cadence === 'daily') ? 'daily' : 'weekly';
+        return [
+            'group'     => $group ?: 'default',
+            'cadence'   => $cad,
+            'cron'      => $cad === 'daily' ? '0 7 * * *' : '0 7 * * 1',
+            'recipient' => $recipient,
+            'format'    => 'html',
+        ];
+    }
 }

@@ -70,4 +70,37 @@ sub t {
     return $key // '';
 }
 
+# Load or export WHM/DirectAdmin translation catalog JSON bundles (#599)
+sub load_json_catalog {
+    my ($dir, $locale) = @_;
+    my $l = lc($locale // 'en');
+    $l =~ s/[^a-z]//g;
+    $l = 'en' if $l eq '';
+    my $path = "$dir/$l.json";
+    return undef unless -f $path;
+    require JSON::PP;
+    open my $fh, '<:raw', $path or return undef;
+    local $/;
+    my $raw = <$fh>;
+    close $fh;
+    my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+    return ref($obj) eq 'HASH' ? $obj : undef;
+}
+
+sub export_json_catalogs {
+    my ($dir) = @_;
+    require File::Path;
+    require JSON::PP;
+    File::Path::make_path($dir) unless -d $dir;
+    my $codec = JSON::PP->new->utf8->pretty->canonical;
+    my $n = 0;
+    for my $l (sort keys %CATALOG) {
+        open my $fh, '>:raw', "$dir/$l.json" or next;
+        print $fh $codec->encode($CATALOG{$l});
+        close $fh;
+        $n++;
+    }
+    return $n;
+}
+
 1;

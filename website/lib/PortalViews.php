@@ -6,6 +6,17 @@ namespace TrapGuard;
 final class PortalViews
 {
     public const GITHUB_URL = 'https://github.com/tsjc/trapguard-firewall';
+    private static string $cspNonce = '';
+
+    public static function setCspNonce(string $nonce): void
+    {
+        self::$cspNonce = $nonce;
+    }
+
+    public static function getCspNonce(): string
+    {
+        return self::$cspNonce;
+    }
 
     public static function esc(?string $s): string
     {
@@ -136,7 +147,7 @@ final class PortalViews
         $jsonLd = json_encode(['@context' => 'https://schema.org', '@graph' => $graph], JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP);
         $css    = self::styles();
 
-        return <<<HTML
+        $html = <<<HTML
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -291,6 +302,11 @@ function tgToggleTheme(){var d=document.body.classList.toggle('tp-dark');localSt
 </body>
 </html>
 HTML;
+        if (self::$cspNonce !== '') {
+            $n = self::esc(self::$cspNonce);
+            $html = (string)preg_replace('/<script(?=[>\s])(?![^>]*\bnonce=)/i', '<script nonce="' . $n . '"', $html);
+        }
+        return $html;
     }
 
     private static function renderTrendChart(array $trend): string

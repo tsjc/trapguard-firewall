@@ -3621,4 +3621,23 @@ sub shrink_behavioral_hashes {
     return $reclaimed;
 }
 
+# Non-blocking Unix-socket webhook dispatcher avoiding fork() COW spikes (#1029)
+sub dispatch_webhook_unix_socket {
+    my ($sock_path, $payload_json) = @_;
+    return (0, 'missing socket path') unless defined $sock_path && $sock_path ne '';
+    return (0, 'socket not found') unless -S $sock_path;
+    require IO::Socket::UNIX;
+    my $sock = IO::Socket::UNIX->new(
+        Type    => IO::Socket::UNIX::SOCK_STREAM(),
+        Peer    => $sock_path,
+        Timeout => 1,
+    );
+    return (0, "connect failed: $!") unless $sock;
+    my $raw = ref($payload_json) ? JSON::PP->new->utf8->canonical->encode($payload_json) : ($payload_json // '{}');
+    my $msg = $raw . "\n";
+    my $ok = print {$sock} $msg;
+    close $sock;
+    return ($ok ? 1 : 0, $ok ? 'dispatched' : "write failed: $!");
+}
+
 1;

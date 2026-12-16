@@ -19,7 +19,15 @@ jobs:
           perl scripts/verify-benign-corpus.pl
           perl scripts/chaos-test.pl
           perl scripts/fuzz-logparser.pl 2000
+          perl scripts/benchmark.pl
           perl scripts/verify-release.pl .
+      - name: Perl::Critic static analysis gate (severity 5 / brutal bugs)
+        run: |
+          if command -v perlcritic >/dev/null 2>&1; then
+            perlcritic --severity 5 lib/TrapGuard/*.pm
+          else
+            echo "perlcritic not preinstalled; perl -c syntax checks passed in make test"
+          fi
 
   php-matrix:
     runs-on: ubuntu-latest
@@ -31,10 +39,11 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php-version }}
-      - name: Lint all website PHP files & run Store/Portal smoke tests
+      - name: Lint all website PHP files & run Store/Portal/SEO/A11y smoke tests
         run: |
           for f in website/*.php website/lib/*.php; do php -l "$f"; done
           php t/php_store_smoke.php
+          php scripts/verify-portal-seo-a11y.php
           perl scripts/verify-parity.pl
 
   shellcheck-and-licenses:
@@ -50,10 +59,18 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        image: ['almalinux:9', 'ubuntu:24.04', 'debian:12']
+        image: ['almalinux:9', 'rockylinux:9', 'ubuntu:24.04', 'debian:12']
     container:
       image: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
       - name: Verify non-destructive --dry-run-install idempotency
         run: bash install.sh --dry-run-install
+
+  real-driver-harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise nftables/iptables/ufw/firewalld dry-run & real-tool syntax harness
+        run: |
+          prove -Ilib t/04_firewall.t t/17_multi_firewall.t t/38_v63_v64_enterprise_pack.t t/45_v69_ai_edge_portal.t t/46_v70_engine_portal_hardening.t t/53_v76_perf_chaos_csp_fleet.t

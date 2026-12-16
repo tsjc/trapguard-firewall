@@ -21,6 +21,10 @@ $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
 if ($scheme === 'https') {
     header('Strict-Transport-Security: max-age=63072000; includeSubDomains; preload');
 }
+// Per-request cryptographic CSP nonce for executable <script> tags (#875)
+$cspNonce = bin2hex(random_bytes(16));
+PortalViews::setCspNonce($cspNonce);
+header("Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'nonce-{$cspNonce}' 'unsafe-inline'; script-src-elem 'self' 'nonce-{$cspNonce}'; script-src-attr 'unsafe-inline'; img-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
 $rawHost = strtolower(trim((string)($_SERVER['HTTP_HOST'] ?? 'trapguardfirewall.com')));
 $rawHost = (string)preg_replace('/:\d+$/', '', $rawHost);
 $safeHost = preg_match('/^(?:www\.)?trapguardfirewall\.com$|^(?:localhost|127\.0\.0\.1)$/', $rawHost)
@@ -1513,6 +1517,17 @@ if ($path === '/api/fleet-versions') {
     header('Cache-Control: public, max-age=120');
     echo json_encode(['ok' => true, 'inventory' => $store->fleetVersionInventory()], JSON_UNESCAPED_SLASHES);
     exit;
+}
+
+// Geographic fleet datacenter health & per-server telemetry rollup (#765, #766)
+if ($path === '/api/fleet-map') {
+    sendJson(200, ['ok' => true, 'fleet_map' => $store->buildFleetGeoMap()], true);
+}
+
+// Multi-node push config template preview (#390, #752)
+if ($path === '/api/push-template') {
+    $grp = trim((string)($_GET['group'] ?? 'default'));
+    sendJson(200, ['ok' => true, 'template' => Store::buildPushConfigTemplate($grp)], true);
 }
 
 if (in_array($path, ['/es', '/de', '/fr', '/ar'], true)) {

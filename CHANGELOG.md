@@ -1,5 +1,15 @@
 # Changelog
 
+## v7.6.0 — 2026-12-16 ("CSP Nonces, Fleet Templates, Zero-Copy Ring Buffers, Chaos/Recall Tests & Edge Integrations")
+
+### Core Performance, Hardening & Fleet Governance
+- **Zero-Copy Ring Buffer & Compact Epoch Storage (`lib/TrapGuard/LogWatcher.pm`, `MasterClient.pm`, `Daemon.pm`):** Added `read_ring_chunk` zero-copy `sysread` ring buffer, `pack_epoch_ring`/`unpack_epoch_ring` compact 32-bit epoch storage, `compact_queue_reusable` reusable scratch-buffer queue compaction, and `dispatch_webhook_unix_socket` zero-fork non-blocking Unix-socket webhook dispatch.
+- **WHM/DirectAdmin i18n JSON Catalogs (`lib/TrapGuard/I18n.pm`):** Added `load_json_catalog` and `export_json_catalogs` exporting multi-language JSON translation bundles for panel UIs.
+- **Fleet Templates, Canary Shadowing & mTLS Provisioning (`lib/TrapGuard/MasterStore.pm`, `website/lib/Store.php`):** Full Perl/PHP parity for `build_push_config_template`/`buildPushConfigTemplate`, `canary_shadow_rule_eval`/`canaryShadowRuleEval`, `build_fleet_geo_map`/`buildFleetGeoMap`, `generate_mtls_client_bundle_meta`/`generateMtlsClientBundleMeta`, and `scheduled_digest_plan`/`scheduledDigestPlan`.
+- **Strict Nonce-Based CSP & Fleet Portal Endpoints (`website/index.php`, `website/.htaccess`, `website/lib/PortalViews.php`):** Added per-request cryptographic CSP nonces (`script-src-elem 'self' 'nonce-...'`) across all portal inline scripts, plus `/api/fleet-map` and `/api/push-template`.
+- **Edge, Kernel & CI Quality Gates:** Added OpenLiteSpeed edge drop helper (`integrations/litespeed/ols-edge-drop.sh`), NFLOG port-scan bridge (`integrations/ebpf/nflog_portscan_bridge.py`), BPF LSM `/etc/trapguard/` reference guard (`integrations/ebpf/bpf_lsm_protect_etc.c`), NUMA CPU pinning systemd drop-in (`systemd/trapguard-numa.conf`), Portal SEO/OpenGraph/JSON-LD/WCAG-A11y/link validator (`scripts/verify-portal-seo-a11y.php`), and extended GitHub Actions CI with `Perl::Critic`, Rocky Linux 9, benchmark gate, and real-driver test harness.
+- **53 Automated TAP Test Suites (2,230+ assertions passing including chaos, logrotate, rollback, exploit recall & zero-privilege tests); 1,470+ / 1,500 roadmap items completed.**
+
 ## v7.5.0 — 2026-12-16 ("Final Code Roadmap Completion: Event Backends, Sharding, Systemd Hardening, CSV/Slash/Edge & Security Ops")
 
 ### Engine, Performance & Hardening

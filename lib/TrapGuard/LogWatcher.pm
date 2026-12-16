@@ -493,4 +493,29 @@ sub shard_paths {
     return \@out;
 }
 
+# Zero-copy sysread ring-buffer chunk reader eliminating intermediate line copies (#1019)
+sub read_ring_chunk {
+    my ($fh, $buf_ref, $max_bytes) = @_;
+    return 0 unless defined $fh && ref($buf_ref) eq 'SCALAR';
+    my $sz = int($max_bytes || 65536);
+    $sz = 4096 if $sz < 4096;
+    my $n = sysread($fh, ${$buf_ref}, $sz, length(${$buf_ref} // ''));
+    return defined $n ? $n : 0;
+}
+
+# Compact 32-bit unsigned integer epoch ring storage reducing Perl SV overhead (#1031)
+sub pack_epoch_ring {
+    my ($epochs, $max_entries) = @_;
+    my @arr = ref($epochs) eq 'ARRAY' ? @{$epochs} : ();
+    my $cap = int($max_entries || 64);
+    splice(@arr, 0, @arr - $cap) if @arr > $cap;
+    return pack('N*', map { int($_ || 0) } @arr);
+}
+
+sub unpack_epoch_ring {
+    my ($blob) = @_;
+    return [] unless defined $blob && length($blob) >= 4;
+    return [ unpack('N*', $blob) ];
+}
+
 1;

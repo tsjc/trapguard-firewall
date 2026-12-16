@@ -725,4 +725,20 @@ sub verify_ed25519_bundle {
     return ($rc == 0 ? 1 : 0, $out || ($rc == 0 ? 'Signature Verified Successfully' : "openssl exited $rc"));
 }
 
+# Reusable pre-allocated scratch buffer queue compaction reducing GC churn (#1044)
+sub compact_queue_reusable {
+    my ($lines, $max_keep, $scratch_ref) = @_;
+    return [] unless ref($lines) eq 'ARRAY';
+    my $cap = int($max_keep || 2000);
+    $cap = 1 if $cap < 1;
+    my $buf = (ref($scratch_ref) eq 'ARRAY') ? $scratch_ref : [];
+    @{$buf} = ();
+    my $start = @{$lines} > $cap ? (@{$lines} - $cap) : 0;
+    for my $i ($start .. $#{$lines}) {
+        next unless defined $lines->[$i] && $lines->[$i] =~ /\S/;
+        push @{$buf}, $lines->[$i];
+    }
+    return $buf;
+}
+
 1;
