@@ -99,6 +99,19 @@ function sendJson(int $code, array $data, bool $cors = false, array $extraHeader
     exit;
 }
 
+function sendHtml(int $code, string $html, int $maxAge = 60): never
+{
+    http_response_code($code);
+    header('Content-Type: text/html; charset=utf-8');
+    header('Vary: Accept-Encoding');
+    header($maxAge > 0 ? ('Cache-Control: public, max-age=' . $maxAge) : 'Cache-Control: no-store');
+    header('Content-Length: ' . strlen($html));
+    if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'HEAD') {
+        echo $html;
+    }
+    exit;
+}
+
 function sendCachedBody(string $contentType, string $body, int $maxAge = 60, bool $cors = true, ?string $etag = null): never
 {
     $tag = '"' . ($etag ?: hash('sha256', $body)) . '"';
