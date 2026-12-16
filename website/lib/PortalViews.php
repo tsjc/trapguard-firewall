@@ -1567,8 +1567,13 @@ HTML;
         $shown  = $activeProto !== null ? $store->getLiveProxies($activeProto)['proxies'] : $all['proxies'];
         $bp     = is_array($meta['by_protocol'] ?? null) ? $meta['by_protocol'] : ['socks5' => 0, 'socks4' => 0, 'http' => 0, 'https' => 0];
         $portsN = (int)($meta['ports_scanned'] ?? count(Store::LIVE_PROXY_PORTS));
-        $rawAll = $store->formatLiveProxiesRaw($activeProto, 'ip_port');
+        $rawOpen = $store->formatLiveProxiesRaw($activeProto, 'ip_port');
+        $rawAll  = $store->formatLiveProxiesRaw($activeProto, 'all');
+        $rawAuth = $store->formatLiveProxiesRaw($activeProto, 'auth');
+        $rawShow = $rawOpen !== '' ? $rawOpen : $rawAll;
+        $rawLabel = $rawOpen !== '' ? 'VERIFIED OPEN PROXIES (IP:PORT)' : 'ALL VERIFIED ATTACKER PROXIES (IP:PORT)';
         $lastAt = (string)($meta['last_run_at'] ?? '');
+        $nonceAttr = self::$cspNonce !== '' ? ' nonce="' . self::esc(self::$cspNonce) . '"' : '';
 
         $tab = function (?string $p, string $label, int $cnt) use ($activeProto): string {
             $cls = ($activeProto === $p) ? 'tp-btn tp-btn-sm tp-btn-primary' : 'tp-btn tp-btn-sm tp-btn-outline';
@@ -1593,21 +1598,38 @@ HTML;
             . '</div>';
 
         $h .= '<div class="tp-card tp-mb">'
-            . '<div class="tp-card-head"><div><div class="tp-kicker">RAW MACHINE-READABLE FEEDS (PURE IP:PORT, ZERO COMMENTS)</div><h2 style="margin:0">Direct Raw Feeds</h2></div>'
-            . '<div class="tp-chips"><button type="button" class="tp-btn tp-btn-sm tp-btn-emerald" onclick="tgCopy(this,document.getElementById(\'tg-live-raw\').textContent)">Copy Raw List</button></div></div>'
+            . '<div class="tp-card-head"><div><div class="tp-kicker">ON-DEMAND PROXY TYPE VERIFIER (SOCKS5 / TCP+UDP, SOCKS4, HTTP, HTTPS CONNECT &amp; AUTH)</div><h2 style="margin:0">Verify Proxy Type</h2></div></div>'
+            . '<form id="tg-proxy-verify-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">'
+            . '<input id="tg-pv-input" class="tp-input" type="text" placeholder="IP:PORT (e.g. 46.29.236.87:1080 or 46.29.236.87:3128)" style="flex:1;min-width:250px;font-family:ui-monospace,monospace" required>'
+            . '<button id="tg-pv-btn" type="submit" class="tp-btn tp-btn-primary">Verify Proxy Type</button>'
+            . '</form>'
+            . '<div id="tg-pv-out" class="tp-muted" style="font-size:13px">Enter any public <code>IP:PORT</code> to actively verify whether it is SOCKS5 (TCP/UDP), SOCKS4, HTTP, HTTPS CONNECT, or Auth-Protected.</div>'
+            . '</div>';
+
+        $h .= '<div class="tp-card tp-mb">'
+            . '<div class="tp-card-head"><div><div class="tp-kicker">' . $rawLabel . ' — PURE IP:PORT, ZERO COMMENTS</div><h2 style="margin:0">Raw IP:PORT Feeds &amp; API</h2></div>'
+            . '<div class="tp-chips">'
+            . '<button type="button" class="tp-btn tp-btn-sm tp-btn-emerald" id="tg-copy-raw-btn">Copy Raw IP:PORT</button>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/live-proxies-all.txt" download="trapguard-live-proxies.txt">Download .txt</a>'
+            . '</div></div>'
             . '<div class="tp-feed-grid tp-mb">'
             . '<a class="tp-feed-btn" href="/feeds/live-proxies.txt"><strong>/feeds/live-proxies.txt</strong><small>Open live proxies (raw IP:PORT)</small></a>'
-            . '<a class="tp-feed-btn" href="/feeds/live-proxies-all.txt"><strong>/feeds/live-proxies-all.txt</strong><small>All detected proxies (raw IP:PORT)</small></a>'
-            . '<a class="tp-feed-btn" href="/feeds/live-proxies-auth.txt"><strong>/feeds/live-proxies-auth.txt</strong><small>Auth attacker proxies (raw IP:PORT)</small></a>'
+            . '<a class="tp-feed-btn" href="/feeds/live-proxies-all.txt"><strong>/feeds/live-proxies-all.txt</strong><small>All verified proxies (raw IP:PORT)</small></a>'
             . '<a class="tp-feed-btn" href="/feeds/live-proxies-socks5.txt"><strong>/feeds/live-proxies-socks5.txt</strong><small>SOCKS5 only (raw IP:PORT)</small></a>'
             . '<a class="tp-feed-btn" href="/feeds/live-proxies-socks4.txt"><strong>/feeds/live-proxies-socks4.txt</strong><small>SOCKS4 only (raw IP:PORT)</small></a>'
             . '<a class="tp-feed-btn" href="/feeds/live-proxies-http.txt"><strong>/feeds/live-proxies-http.txt</strong><small>HTTP only (raw IP:PORT)</small></a>'
             . '<a class="tp-feed-btn" href="/feeds/live-proxies-https.txt"><strong>/feeds/live-proxies-https.txt</strong><small>HTTPS CONNECT only (raw IP:PORT)</small></a>'
+            . '<a class="tp-feed-btn" href="/feeds/live-proxies-auth.txt"><strong>/feeds/live-proxies-auth.txt</strong><small>Auth attacker proxies (raw IP:PORT)</small></a>'
             . '<a class="tp-feed-btn" href="/feeds/live-proxies-uri.txt"><strong>/feeds/live-proxies-uri.txt</strong><small>Full URI (proto://IP:PORT)</small></a>'
-            . '<a class="tp-feed-btn" href="/api/live-proxies.txt"><strong>/api/live-proxies.txt</strong><small>Raw IP:PORT API (?format=all|auth|uri)</small></a>'
-            . '<a class="tp-feed-btn" href="/api/live-proxies"><strong>/api/live-proxies</strong><small>Structured JSON + raw IP:PORT arrays</small></a>'
+            . '<a class="tp-feed-btn" href="/api/live-proxies.txt?mode=all&amp;proto=socks5"><strong>/api/live-proxies.txt</strong><small>Raw IP:PORT API (?proto=&amp;mode=open|all|auth)</small></a>'
+            . '<a class="tp-feed-btn" href="/api/live-proxies"><strong>/api/live-proxies</strong><small>Structured JSON + raw_ip_port arrays</small></a>'
             . '</div>'
-            . '<pre id="tg-live-raw" class="tp-code" style="max-height:170px;overflow:auto">' . self::esc($rawAll !== '' ? $rawAll : "# No unauthenticated open relays confirmed in current sweep yet — scanner checks $portsN common ports every 15m.\n") . '</pre>'
+            . '<div class="tp-chips tp-mb">'
+            . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline tg-raw-tab" data-mode="all">All Verified IP:PORT (' . count(array_filter(explode("\n", trim($rawAll)))) . ')</button>'
+            . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline tg-raw-tab" data-mode="open">Open Only IP:PORT (' . count(array_filter(explode("\n", trim($rawOpen)))) . ')</button>'
+            . '<button type="button" class="tp-btn tp-btn-sm tp-btn-outline tg-raw-tab" data-mode="auth">Auth Daemons IP:PORT (' . count(array_filter(explode("\n", trim($rawAuth)))) . ')</button>'
+            . '</div>'
+            . '<pre id="tg-live-raw" class="tp-code" style="max-height:190px;overflow:auto">' . self::esc($rawShow !== '' ? $rawShow : "# No proxies matched this filter yet — scanner checks $portsN common ports every 15m.\n") . '</pre>'
             . '</div>';
 
         $h .= '<div class="tp-card tp-mb">'
@@ -1668,7 +1690,7 @@ HTML;
                 $cnt = (int)($row['attack_count'] ?? 0);
                 $det = (string)($row['detected_at'] ?? '');
                 $h .= '<tr>'
-                    . '<td class="tp-mono"><a class="tp-ip-link" href="/ip/' . rawurlencode($ip) . '">' . self::esc($ep) . '</a></td>'
+                    . '<td class="tp-mono"><a class="tp-ip-link" href="/ip/' . rawurlencode($ip) . '">' . self::esc($ep) . '</a> <button type="button" class="tp-btn tp-btn-sm tp-btn-outline tg-reverify-btn" data-target="' . self::esc($ep) . '" style="padding:1px 6px;font-size:10px;margin-left:4px">Verify</button></td>'
                     . '<td><span class="tp-badge tp-badge-warn">' . self::esc($pr) . '</span></td>'
                     . '<td class="tp-mono tp-muted">' . self::esc($bn) . '</td>'
                     . '<td>' . ($cc !== '' ? '<strong>' . self::esc($cc) . '</strong> ' : '') . '<span class="tp-muted">' . self::esc($net ?: '—') . '</span></td>'
@@ -1678,6 +1700,45 @@ HTML;
             }
             $h .= '</tbody></table></div></div>';
         }
+        $rawMapJson = json_encode([
+            'all'  => $rawAll,
+            'open' => $rawOpen,
+            'auth' => $rawAuth,
+        ], JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP);
+        $h .= '<script' . $nonceAttr . '>'
+            . '(function(){'
+            . 'var rawMap=' . $rawMapJson . ';'
+            . 'var pre=document.getElementById("tg-live-raw");'
+            . 'var copyBtn=document.getElementById("tg-copy-raw-btn");'
+            . 'if(copyBtn&&pre){copyBtn.addEventListener("click",function(){tgCopy(copyBtn,pre.textContent);});}'
+            . 'document.querySelectorAll(".tg-raw-tab").forEach(function(btn){'
+            . 'btn.addEventListener("click",function(){'
+            . 'var m=btn.getAttribute("data-mode")||"all";'
+            . 'if(pre){pre.textContent=rawMap[m]||"# No proxies in this filter right now.\\n";}'
+            . '});});'
+            . 'var form=document.getElementById("tg-proxy-verify-form");'
+            . 'var inp=document.getElementById("tg-pv-input");'
+            . 'var out=document.getElementById("tg-pv-out");'
+            . 'var submitBtn=document.getElementById("tg-pv-btn");'
+            . 'function runVerify(target){'
+            . 'if(!target||!out)return;'
+            . 'if(inp)inp.value=target;'
+            . 'if(submitBtn)submitBtn.disabled=true;'
+            . 'out.textContent="Verifying "+target+" across SOCKS5 (TCP/UDP), SOCKS4, HTTP & HTTPS CONNECT...";'
+            . 'fetch("/api/verify-proxy?target="+encodeURIComponent(target)).then(function(r){return r.json();}).then(function(d){'
+            . 'if(submitBtn)submitBtn.disabled=false;'
+            . 'if(!d||!d.ok){out.textContent="Error: "+(d&&d.error?d.error:"Verification failed");return;}'
+            . 'var msg="Endpoint: "+d.endpoint+" | Verified Type: "+d.proxy_type+" | Latency: "+d.latency_ms+" ms";'
+            . 'if(d.banners&&d.banners.length){msg+=" | Banner: "+d.banners.join(", ");}'
+            . 'out.textContent=msg;'
+            . '}).catch(function(){if(submitBtn)submitBtn.disabled=false;out.textContent="Network error while verifying proxy.";});'
+            . '}'
+            . 'if(form){form.addEventListener("submit",function(e){e.preventDefault();runVerify((inp.value||"").trim());});}'
+            . 'document.querySelectorAll(".tg-reverify-btn").forEach(function(b){'
+            . 'b.addEventListener("click",function(){runVerify(b.getAttribute("data-target")||"");window.scrollTo({top:0,behavior:"smooth"});});'
+            . '});'
+            . '})();'
+            . '</script>';
         $h .= '</div>';
 
         return self::shell(

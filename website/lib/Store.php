@@ -5725,6 +5725,115 @@ final class Store
         return $meta;
     }
 
+    /**
+     * Actively verify a single public IP:PORT endpoint across all proxy protocols:
+     * SOCKS5 (TCP + UDP), SOCKS4, HTTPS CONNECT, HTTP forward, plus SOCKS5-Auth & HTTP-407.
+     */
+    public function verifyProxyEndpoint(string $rawIp, int $port, float $timeout = 2.5, string $verifyHost = 'trapguardfirewall.com'): array
+    {
+        $now  = time();
+        $iso  = gmdate('Y-m-d\TH:i:s\Z', $now);
+        $ip   = self::normalizeIp(trim($rawIp));
+        if ($ip === null || $port < 1 || $port > 65535) {
+            return ['ok' => false, 'error' => 'Invalid IP:PORT (expected public IPv4/IPv6 and port 1-65535).'];
+        }
+        // Strict SSRF guard: refuse private, loopback, link-local, bogon, Cloudflare, search-crawler, and fleet server IPs
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+            return ['ok' => false, 'error' => 'Refused private or reserved IP address.'];
+        }
+        [$prot, $protReason] = $this->isProtectedIp($ip, '', null, true);
+        if ($prot) {
+            return ['ok' => false, 'error' => 'Refused protected infrastructure IP (' . $protReason . ').'];
+        }
+
+        $ep = str_contains($ip, ':') ? "[$ip]:$port" : "$ip:$port";
+        $t0 = microtime(true);
+
+        // Quick TCP reachability check first
+        $host = str_contains($ip, ':') ? "[$ip]" : $ip;
+        $errno = 0; $errstr = '';
+        $probe = @stream_socket_client("tcp://$host:$port", $errno, $errstr, min(2.0, $timeout), STREAM_CLIENT_CONNECT);
+        if (!$probe) {
+            return [
+                'ok'                 => true,
+                'reachable'          => false,
+                'ip'                 => $ip,
+                'port'               => $port,
+                'endpoint'           => $ep,
+                'proxy_type'         => 'unreachable',
+                'open'               => false,
+                'auth_required'      => false,
+                'udp_support'        => false,
+                'verified_protocols' => [],
+                'auth_protocols'     => [],
+                'latency_ms'         => (int)round((microtime(true) - $t0) * 1000),
+                'checked_at'         => $iso,
+            ];
+        }
+        @fclose($probe);
+
+        $openHits = [];
+        $s5 = self::verifySocks5Proxy($ip, $port, $timeout, $verifyHost);
+        if ($s5 !== null) $openHits[] = $s5;
+        if ($s5 === null) {
+            $s4 = self::verifySocks4Proxy($ip, $port, $timeout);
+            if ($s4 !== null) $openHits[] = $s4;
+        }
+        foreach (self::verifyHttpProxy($ip, $port, $timeout, $verifyHost) as $hv) {
+            $openHits[] = $hv;
+        }
+
+        $authHits = [];
+        if (empty($openHits)) {
+            $authHits = self::detectAuthProxy($ip, $port, min(2.0, $timeout), $verifyHost);
+        }
+
+        $protos = [];
+        $uris   = [];
+        $udp    = false;
+        $bestMs = (int)round((microtime(true) - $t0) * 1000);
+        foreach ($openHits as $h) {
+            $protos[] = strtolower((string)$h['protocol']);
+            $uris[]   = (string)$h['uri'];
+            if (!empty($h['udp_support'])) $udp = true;
+            if ((int)$h['latency_ms'] < $bestMs) $bestMs = (int)$h['latency_ms'];
+        }
+        $authProtos = [];
+        $banners    = [];
+        foreach ($authHits as $ah) {
+            $authProtos[] = strtolower((string)$ah['protocol']);
+            if (!empty($ah['banner'])) $banners[] = (string)$ah['banner'];
+        }
+
+        $typeLabel = 'not_a_proxy';
+        if (!empty($protos)) {
+            $parts = array_map(fn($p) => strtoupper($p), $protos);
+            $typeLabel = implode(' / ', $parts) . ($udp ? ' (TCP/UDP)' : ' (TCP)');
+        } elseif (!empty($authProtos)) {
+            $parts = array_map(fn($p) => strtoupper(str_replace('-auth', '', $p)) . ' (Auth Required)', $authProtos);
+            $typeLabel = implode(' / ', $parts);
+        }
+
+        return [
+            'ok'                 => true,
+            'reachable'          => true,
+            'ip'                 => $ip,
+            'port'               => $port,
+            'endpoint'           => $ep,
+            'raw_ip_port'        => (!empty($protos) || !empty($authProtos)) ? $ep : '',
+            'proxy_type'         => $typeLabel,
+            'open'               => !empty($protos),
+            'auth_required'      => empty($protos) && !empty($authProtos),
+            'udp_support'        => $udp,
+            'verified_protocols' => $protos,
+            'auth_protocols'     => $authProtos,
+            'uris'               => $uris,
+            'banners'            => $banners,
+            'latency_ms'         => max(1, $bestMs),
+            'checked_at'         => $iso,
+        ];
+    }
+
     /** Retrieve verified live proxies (optionally filtered by socks5|socks4|http|https) plus auth-protected attacker proxies */
     public function getLiveProxies(?string $protocol = null): array
     {
@@ -5743,6 +5852,12 @@ final class Store
         $want = $protocol !== null ? strtolower(trim($protocol)) : '';
         if ($want !== '' && in_array($want, ['socks5', 'socks4', 'http', 'https'], true)) {
             $list = array_values(array_filter($list, fn($r) => strtolower((string)($r['protocol'] ?? '')) === $want));
+            $auth = array_values(array_filter($auth, function ($r) use ($want) {
+                $ap = strtolower((string)($r['protocol'] ?? ''));
+                if ($want === 'socks5') return $ap === 'socks5-auth';
+                if ($want === 'http' || $want === 'https') return $ap === 'http-auth';
+                return false;
+            }));
         }
         return ['meta' => $meta, 'proxies' => $list, 'auth_proxies' => $auth];
     }

@@ -332,8 +332,14 @@ $rawUri = $store->formatLiveProxiesRaw(null, 'uri');
 $assert(strpos($rawUri, 'socks5://45.9.20.11:1080') !== false && strpos($rawUri, 'https://45.9.20.13:3128') !== false, 'Live Proxies raw URI feed emits protocol://IP:PORT lines');
 $rawHttps = $store->formatLiveProxiesRaw('https', 'ip_port');
 $assert(trim($rawHttps) === '45.9.20.13:3128', 'Live Proxies raw HTTPS feed filters accurately');
-$lpHtml = \TrapGuard\PortalViews::renderLiveProxiesPage($store, 'https://trapguardfirewall.com', 'all');
-$assert(strpos($lpHtml, 'Live Proxies') !== false && strpos($lpHtml, '45.9.20.11:1080') !== false && strpos($lpHtml, '/feeds/live-proxies-all.txt') !== false && strpos($lpHtml, '46.29.236.87:3128') !== false, 'PortalViews renderLiveProxiesPage renders live table, auth table and raw feed URLs');
+$lpHtml = \TrapGuard\PortalViews::renderLiveProxiesPage($store, 'https://trapguardfirewall.com', 'TrapGuard');
+$assert(strpos($lpHtml, 'Live Proxies') !== false && strpos($lpHtml, '45.9.20.11:1080') !== false && strpos($lpHtml, '/feeds/live-proxies-all.txt') !== false && strpos($lpHtml, '46.29.236.87:3128') !== false && strpos($lpHtml, 'Verify Proxy Type') !== false, 'PortalViews renderLiveProxiesPage renders live table, auth table, Verify Proxy Type widget and raw feed URLs');
+$vpPriv = $store->verifyProxyEndpoint('127.0.0.1', 1080);
+$assert(empty($vpPriv['ok']), 'Live Proxies verifyProxyEndpoint refuses loopback/private IPs (SSRF guard)');
+$vpProt = $store->verifyProxyEndpoint('8.8.8.8', 1080);
+$assert(empty($vpProt['ok']), 'Live Proxies verifyProxyEndpoint refuses protected infrastructure IPs');
+$rawS5All = $store->formatLiveProxiesRaw('socks5', 'all');
+$assert(strpos($rawS5All, '45.9.20.11:1080') !== false && strpos($rawS5All, '46.29.236.87:1080') !== false && strpos($rawS5All, '46.29.236.87:3128') === false, 'Live Proxies formatLiveProxiesRaw filters combined open+auth by protocol');
 
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);

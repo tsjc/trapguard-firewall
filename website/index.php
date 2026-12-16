@@ -495,12 +495,45 @@ if ($path === '/feeds/live-proxies.txt'
     elseif (isset($_GET['proto']) && in_array(strtolower((string)$_GET['proto']), ['socks5', 'socks4', 'http', 'https'], true)) {
         $proto = strtolower((string)$_GET['proto']);
     }
-    $reqFmt = strtolower((string)($_GET['format'] ?? ''));
+    $reqFmt = strtolower(trim((string)($_GET['mode'] ?? ($_GET['format'] ?? ''))));
     $fmt = ($path === '/feeds/live-proxies-uri.txt' || $reqFmt === 'uri')
         ? 'uri'
         : ($reqFmt === 'auth' ? 'auth' : ($reqFmt === 'all' ? 'all' : 'ip_port'));
     $body = $store->formatLiveProxiesRaw($proto, $fmt);
     sendCachedBody('text/plain; charset=utf-8', $body, 60, true);
+}
+
+// On-Demand Proxy Type Verifier API (SOCKS5 TCP+UDP, SOCKS4, HTTP, HTTPS CONNECT & Auth detection)
+if ($path === '/api/verify-proxy' || $path === '/api/v1/verify-proxy') {
+    [$rlOk] = $store->checkPublicApiRateLimit('verify_proxy:' . $peerIp);
+    if (!$rlOk) {
+        sendJson(429, ['ok' => false, 'error' => 'Rate limit exceeded. Try again shortly.'], true);
+    }
+    $bodyData = [];
+    if ($method === 'POST') {
+        $rawBody = (string)file_get_contents('php://input');
+        $dec = json_decode($rawBody, true);
+        if (is_array($dec)) $bodyData = $dec;
+        else $bodyData = $_POST;
+    }
+    $target = trim((string)($bodyData['target'] ?? ($_GET['target'] ?? '')));
+    $ipIn   = trim((string)($bodyData['ip'] ?? ($_GET['ip'] ?? '')));
+    $portIn = (int)($bodyData['port'] ?? ($_GET['port'] ?? 0));
+    if ($target !== '' && $ipIn === '') {
+        $tClean = (string)preg_replace('#^[a-z0-9+.\-]+://#i', '', $target);
+        $tClean = (string)preg_replace('#/.*$#', '', $tClean);
+        if (preg_match('/^\[([0-9a-fA-F:]+)\]:(\d{1,5})$/', $tClean, $tm)) {
+            $ipIn = $tm[1]; $portIn = (int)$tm[2];
+        } elseif (preg_match('/^([0-9.]+):(\d{1,5})$/', $tClean, $tm)) {
+            $ipIn = $tm[1]; $portIn = (int)$tm[2];
+        }
+    }
+    if ($ipIn === '' || $portIn < 1 || $portIn > 65535) {
+        sendJson(400, ['ok' => false, 'error' => 'Provide ?target=IP:PORT (e.g. ?target=46.29.236.87:1080)'], true);
+    }
+    $pubHost = (string)(parse_url($pubUrl, PHP_URL_HOST) ?: 'trapguardfirewall.com');
+    $res = $store->verifyProxyEndpoint($ipIn, $portIn, 2.5, $pubHost);
+    sendJson(!empty($res['ok']) ? 200 : 400, $res, true);
 }
 
 if ($path === '/feeds/live-proxies.json' || $path === '/api/live-proxies' || $path === '/api/v1/live-proxies') {
