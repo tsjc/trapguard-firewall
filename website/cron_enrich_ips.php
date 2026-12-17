@@ -26,9 +26,9 @@ if (!$lfp || !flock($lfp, LOCK_EX | LOCK_NB)) {
 }
 
 try {
-    // Up to 300 ISP/ASN/connection-type lookups + up to 45 safe SOCKS/HTTP/HTTPS proxy probes per 30-min run
+    // Up to 300 ISP/ASN/connection-type lookups per 30-min run; live proxy scanning is handled by cron_live_proxies.php (override $argv[2] > 0 to probe inline)
     $maxNet   = isset($argv[1]) && ctype_digit((string)$argv[1]) ? (int)$argv[1] : 300;
-    $maxProxy = isset($argv[2]) && ctype_digit((string)$argv[2]) ? (int)$argv[2] : 45;
+    $maxProxy = isset($argv[2]) && ctype_digit((string)$argv[2]) ? (int)$argv[2] : 0;
     $res = $store->enrichBlockedIps($maxNet, $maxProxy, 1.0);
     echo sprintf(
         "[%s] Enriched active=%d net_batch=%d proxy_probed=%d proxies_found=%d elapsed=%.2fs\n",

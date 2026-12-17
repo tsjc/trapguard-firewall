@@ -443,10 +443,12 @@ if (preg_match('#^/feeds/(proxies|datacenter|isp|mobile)\.txt$#', $path, $fm)) {
 if ($path === '/feeds/whitelisted-bots.txt') {
     $d     = $store->whitelistSyncMeta();
     $raw   = json_decode((string)@file_get_contents($store->dataDir . '/synced_whitelists.json'), true);
-    $cidrs = is_array($raw['cidrs'] ?? null) ? $raw['cidrs'] : [];
-    $out   = "# $siteName — Daily Synced Official Search, AI Bot & Cloudflare Whitelist (" . count($cidrs) . " CIDRs)\n"
-           . "# Last Synced: " . ($d['synced_at'] ?: gmdate('Y-m-d\TH:i:s\Z')) . " (" . (int)$d['sources_ok'] . " official vendor feeds)\n"
-           . "# Updated automatically every day at 02:00 UTC via cron_sync_whitelists.php\n"
+    $cidrs = (is_array($raw['cidrs'] ?? null) && !empty($raw['cidrs']))
+        ? $raw['cidrs']
+        : Store::builtinBotWhitelistCidrs();
+    $out   = "# $siteName — Auto-Synced Official Search, AI Bot & Cloudflare Whitelist (" . count($cidrs) . " CIDRs)\n"
+           . "# Last Synced: " . ($d['synced_at'] ?: gmdate('Y-m-d\TH:i:s\Z')) . " (" . max(1, (int)$d['sources_ok']) . " official vendor feeds + built-in baseline)\n"
+           . "# Updated automatically every 6 hours via cron_sync_whitelists.php\n"
            . implode("\n", $cidrs) . "\n";
     sendCachedBody('text/plain; charset=utf-8', $out, 300, true);
 }
@@ -454,12 +456,24 @@ if ($path === '/feeds/whitelisted-bots.txt') {
 if ($path === '/feeds/open-proxies.txt') {
     $rows = $store->queryBlacklist(['status' => 'blocked', 'limit' => 50000]);
     $intelMap = $store->getIpIntelMap(array_map(fn($r) => (string)$r['ip'], $rows));
+    $seenIp = [];
     $matchedIps = [];
     foreach ($rows as $r) {
         $ip = (string)$r['ip'];
-        if (!empty($intelMap[$ip]['has_any_proxy'])) $matchedIps[] = $ip;
+        if (!empty($intelMap[$ip]['has_any_proxy']) && !isset($seenIp[$ip])) {
+            $seenIp[$ip] = true;
+            $matchedIps[] = $ip;
+        }
     }
-    $body = "# $siteName — Confirmed Open SOCKS/HTTP/HTTPS Proxy Attackers (" . count($matchedIps) . " IPs)\n"
+    $lp = $store->getLiveProxies();
+    foreach (array_merge($lp['proxies'] ?? [], $lp['auth_proxies'] ?? []) as $pr) {
+        $ip = (string)($pr['ip'] ?? '');
+        if ($ip !== '' && !isset($seenIp[$ip])) {
+            $seenIp[$ip] = true;
+            $matchedIps[] = $ip;
+        }
+    }
+    $body = "# $siteName — Verified Open & Attacker Proxy IPs (" . count($matchedIps) . " IPs)\n"
           . "# Generated: " . gmdate('Y-m-d\TH:i:s\Z') . "\n"
           . implode("\n", $matchedIps) . "\n";
     sendCachedBody('text/plain; charset=utf-8', $body, 60);

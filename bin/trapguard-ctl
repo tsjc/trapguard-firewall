@@ -292,7 +292,12 @@ if ($cmd eq 'doctor') {
     }
     my $sys_adv = TrapGuard::Firewall::sysctl_hardening_advice();
     if (@{$sys_adv}) {
-        $say->('WARN', 'Sysctl Hardening', join(' | ', @{$sys_adv}));
+        my @items = map {
+            ref($_) eq 'HASH'
+                ? sprintf('%s=%s (recommend %s)', $_->{key} // '?', $_->{current} // '?', $_->{recommended} // '?')
+                : "$_"
+        } @{$sys_adv};
+        $say->('WARN', 'Sysctl Hardening', join(' | ', @items));
     }
     elsif ($^O eq 'linux') {
         $say->('OK', 'Sysctl Hardening', 'SYN cookies & rp_filter kernel settings verified');

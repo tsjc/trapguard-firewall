@@ -114,15 +114,26 @@ my $dport  = $uprobe->sockport;
 close $uprobe;
 my $dnsbl_bin = File::Spec->catfile($RealBin, '..', 'bin', 'trapguard-dnsbl');
 system(qq{"$^X" "$dnsbl_bin" --host 127.0.0.1 --port $dport --zone bl.trapguard.test --data-dir "$mdata" >/dev/null 2>&1 &});
-sleep(0.4);
-my $cli = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $dport, Proto => 'udp', Timeout => 2);
+require Time::HiRes;
 my $qname_wire = join('', map { chr(length($_)) . $_ } qw(200 20 9 45 bl trapguard test)) . "\x00";
 my $query_pkt  = pack('nnnnnn', 0x1234, 0x0100, 1, 0, 0, 0) . $qname_wire . pack('nn', 1, 1);
-$cli->send($query_pkt);
 my $resp_pkt = '';
-my $rin = ''; vec($rin, fileno($cli), 1) = 1;
-$cli->recv($resp_pkt, 512) if select($rin, undef, undef, 2);
-close $cli;
+for (1 .. 15) {
+    Time::HiRes::sleep(0.15);
+    my $cli = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $dport, Proto => 'udp', Timeout => 1) or next;
+    $cli->send($query_pkt);
+    my $rin = ''; vec($rin, fileno($cli), 1) = 1;
+    if (select($rin, undef, undef, 0.35)) {
+        my $buf = '';
+        $cli->recv($buf, 512);
+        if (defined $buf && length($buf) >= 16) {
+            $resp_pkt = $buf;
+            close $cli;
+            last;
+        }
+    }
+    close $cli;
+}
 system("pkill -f 'trapguard-dnsbl --host 127.0.0.1 --port $dport' >/dev/null 2>&1");
 ok(length($resp_pkt) >= 16, 'trapguard-dnsbl answered live UDP DNSBL query');
 my ($rid, $rflags, $rqd, $ran) = unpack('nnnn', substr($resp_pkt, 0, 8));

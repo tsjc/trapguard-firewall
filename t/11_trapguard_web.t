@@ -43,10 +43,11 @@ my $web_bin = File::Spec->catfile($RealBin, '..', 'bin', 'trapguard-web');
 system(qq{"$^X" "$web_bin" --host 127.0.0.1 --port $port >/dev/null 2>&1 &});
 my $deadline = time() + 6;
 my $up = 0;
+require Time::HiRes;
 while (time() < $deadline) {
-    my $r = HTTP::Tiny->new(timeout => 2)->get("http://127.0.0.1:$port/healthz");
+    my $r = HTTP::Tiny->new(timeout => 2, keep_alive => 0)->get("http://127.0.0.1:$port/healthz");
     if ($r->{success}) { $up = 1; last; }
-    sleep(0.1);
+    Time::HiRes::sleep(0.1);
 }
 ok($up, 'trapguard-web came up and answers /healthz');
 
@@ -56,7 +57,7 @@ my $token = TrapGuard::Config::read_text_file($token_file);
 $token =~ s/\s+//g;
 ok(length($token) >= 32, 'token has decent entropy');
 
-my $http = HTTP::Tiny->new(timeout => 4);
+my $http = HTTP::Tiny->new(timeout => 4, keep_alive => 0);
 my $base = "http://127.0.0.1:$port";
 
 # Unauthenticated access returns 401 with sleek Sign-In form
@@ -80,7 +81,7 @@ is($r_cookie->{status}, 200, 'session cookie grants access to settings tab');
 like($r_cookie->{content}, qr/Core Protection/, 'settings tab rendered via cookie');
 
 # Interactive POST /login sets cookie and redirects to /
-my $nr = HTTP::Tiny->new(timeout => 4, max_redirect => 0);
+my $nr = HTTP::Tiny->new(timeout => 4, max_redirect => 0, keep_alive => 0);
 my $r_login = $nr->post_form("$base/login", { token => $token });
 is($r_login->{status}, 302, 'POST /login redirects on valid token');
 like(($r_login->{headers}{'set-cookie'} // ''), qr/tg_session=\Q$token\E/, 'POST /login sets tg_session cookie');
@@ -103,7 +104,8 @@ like(($r_redir->{headers}{location} // ''), qr{^/\?token=}, 'redirect keeps toke
 my $sock = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 3);
 ok($sock, 'socket connect works');
 print $sock "\r\n\r\n";
-sleep(0.2);
+require Time::HiRes;
+Time::HiRes::sleep(0.2);
 close $sock;
 ok(1, 'garbage request did not crash the server');
 

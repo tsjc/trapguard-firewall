@@ -253,7 +253,7 @@ sub defaults {
         wp_plugin_enum_threshold     => 8,
         ipv6_subnet_burst_enabled    => JSON::PP::true,
         disk_space_guard_pct         => 95,
-        max_rss_mib                  => 150,
+        max_rss_mib                  => 256,
         load_governor_enabled        => JSON::PP::true,
         hooks_enabled                => JSON::PP::true,
         honeypot_enabled        => JSON::PP::true,

@@ -3402,16 +3402,23 @@ sub _check_system_guards {
         if (defined $ml && $ml =~ /\A\d+\s+(\d+)/) {
             my $rss_mib = ($1 * 4096) / 1048576;
             if ($rss_mib >= $max_rss) {
-                $self->{$_} = {} for qw(
-                    _burst _hits _error_ratio _entropy_fuzz _idor_enum _wp_plugin_enum _cross_domain
-                    _subnet_burst _cache_bust _ai_recon _login_brute _auth_spray _graphql_abuse
-                    _slowloris_408 _nginx_499 _wp_flood _auth_log_hits _http10_bot _http400
-                    _checkout_abuse _signup_flood _verb_fuzz _swagger_hits _sourcemap_hits
-                    _path_confuse _form_spam _ws_flood _paginate _direct_ip _open_proxy
-                    _slow_login _subnet_login _upload_shell _api_429 _webdav _crash_5xx
-                    _ua_burst _domain_ema _domain_ban_ts
-                );
-                $self->log_msg('warn', sprintf('RSS memory watchdog triggered (%.1f MiB >= %d MiB); flushed transient tracking caches', $rss_mib, $max_rss));
+                my $now_ts   = CORE::time();
+                my $last_ts  = $self->{_rss_guard_last_ts}  || 0;
+                my $last_mib = $self->{_rss_guard_last_mib} || 0;
+                if (($now_ts - $last_ts) >= 1800 || ($rss_mib - $last_mib) >= 32) {
+                    $self->{$_} = {} for qw(
+                        _burst _hits _error_ratio _entropy_fuzz _idor_enum _wp_plugin_enum _cross_domain
+                        _subnet_burst _cache_bust _ai_recon _login_brute _auth_spray _graphql_abuse
+                        _slowloris_408 _nginx_499 _wp_flood _auth_log_hits _http10_bot _http400
+                        _checkout_abuse _signup_flood _verb_fuzz _swagger_hits _sourcemap_hits
+                        _path_confuse _form_spam _ws_flood _paginate _direct_ip _open_proxy
+                        _slow_login _subnet_login _upload_shell _api_429 _webdav _crash_5xx
+                        _ua_burst _domain_ema _domain_ban_ts
+                    );
+                    $self->{_rss_guard_last_ts}  = $now_ts;
+                    $self->{_rss_guard_last_mib} = $rss_mib;
+                    $self->log_msg('warn', sprintf('RSS memory watchdog triggered (%.1f MiB >= %d MiB); flushed transient tracking caches', $rss_mib, $max_rss));
+                }
             }
         }
     }

@@ -3304,6 +3304,31 @@ final class Store
         return $summary;
     }
 
+    /** Return built-in public routable Cloudflare + Search/AI bot baseline CIDRs (excludes RFC1918/private/DNS) */
+    public static function builtinBotWhitelistCidrs(): array
+    {
+        $out = [];
+        $seen = [];
+        $skip = [
+            '127.0.0.0/8', '0.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
+            '100.64.0.0/10', '169.254.0.0/16', '224.0.0.0/4', '240.0.0.0/4',
+            '::1/128', '::/128', 'fe80::/10', 'ff00::/8', 'fc00::/7',
+            '1.1.1.1/32', '1.0.0.1/32', '8.8.8.8/32', '8.8.4.4/32',
+            '9.9.9.9/32', '149.112.112.112/32', '208.67.222.222/32', '208.67.220.220/32',
+            '2606:4700:4700::1111/128', '2606:4700:4700::1001/128',
+            '2001:4860:4860::8888/128', '2001:4860:4860::8844/128',
+        ];
+        $skipSet = array_fill_keys($skip, true);
+        foreach (array_merge(self::CLOUDFLARE_CIDRS, self::MASTER_PROTECTED_CIDRS) as $c) {
+            if (isset($skipSet[$c])) continue;
+            $k = strtolower($c);
+            if (isset($seen[$k])) continue;
+            $seen[$k] = true;
+            $out[] = $c;
+        }
+        return $out;
+    }
+
     public function syncOfficialWhitelists(): array
     {
         $t0   = microtime(true);
@@ -3311,14 +3336,21 @@ final class Store
         $iso  = gmdate('Y-m-d\TH:i:s\Z', $now);
         $ctx  = stream_context_create(['http' => ['timeout' => 10.0, 'ignore_errors' => true, 'user_agent' => 'TrapGuard/5.0']]);
 
-        $seen      = [];
-        $cidrs     = [];
-        $bySource  = [];
-        $sourcesOk = 0;
+        $syncFile = $this->dataDir . '/synced_whitelists.json';
+        $prevSync = $this->readJsonHash($syncFile);
+        $prevSourceCidrs = is_array($prevSync['source_cidrs'] ?? null) ? $prevSync['source_cidrs'] : [];
 
-        $addCidr = function (string $c, string $src) use (&$seen, &$cidrs, &$bySource): void {
+        $seen        = [];
+        $cidrs       = [];
+        $bySource    = [];
+        $sourceCidrs = [];
+        $sourcesOk   = 0;
+        $carriedOver = [];
+
+        $addCidr = function (string $c, string $src) use (&$seen, &$cidrs, &$bySource, &$sourceCidrs): void {
             $c = trim($c);
             if ($c === '' || !preg_match('/^[0-9a-fA-F:.]+(?:\/\d{1,3})?$/', $c)) return;
+            $sourceCidrs[$src][] = $c;
             $k = strtolower($c);
             if (isset($seen[$k])) return;
             $seen[$k] = true;
@@ -3326,17 +3358,26 @@ final class Store
             $bySource[$src] = ($bySource[$src] ?? 0) + 1;
         };
 
+        $carryIfFailed = function (string $name) use ($prevSourceCidrs, $addCidr, &$carriedOver): void {
+            if (!empty($prevSourceCidrs[$name]) && is_array($prevSourceCidrs[$name])) {
+                foreach ($prevSourceCidrs[$name] as $oldC) {
+                    if (is_string($oldC)) $addCidr($oldC, $name);
+                }
+                $carriedOver[] = $name;
+            }
+        };
+
         // 1. Cloudflare plaintext IPv4 & IPv6 lists
         foreach (['cloudflare_v4' => 'https://www.cloudflare.com/ips-v4', 'cloudflare_v6' => 'https://www.cloudflare.com/ips-v6'] as $name => $url) {
             $raw = @file_get_contents($url, false, $ctx);
+            $got = 0;
             if (is_string($raw) && $raw !== '') {
-                $got = 0;
                 foreach (preg_split('/\r?\n/', $raw) ?: [] as $ln) {
                     $ln = trim($ln);
                     if ($ln !== '' && !str_starts_with($ln, '#')) { $addCidr($ln, $name); $got++; }
                 }
-                if ($got > 0) $sourcesOk++;
             }
+            if ($got > 0) { $sourcesOk++; } else { $carryIfFailed($name); }
         }
 
         // 2. Official Search Engine & AI Bot JSON feeds (21 live vendor JSON endpoints)
@@ -3365,22 +3406,25 @@ final class Store
         ];
         foreach ($jsonFeeds as $name => $url) {
             $raw = @file_get_contents($url, false, $ctx);
-            if (!is_string($raw) || $raw === '') continue;
-            $j = json_decode($raw, true);
-            if (!is_array($j) || !is_array($j['prefixes'] ?? null)) continue;
             $got = 0;
-            foreach ($j['prefixes'] as $p) {
-                if (!is_array($p)) continue;
-                foreach (['ipv4Prefix', 'ipv6Prefix'] as $k) {
-                    if (!empty($p[$k]) && is_string($p[$k])) { $addCidr($p[$k], $name); $got++; }
+            if (is_string($raw) && $raw !== '') {
+                $j = json_decode($raw, true);
+                if (is_array($j) && is_array($j['prefixes'] ?? null)) {
+                    foreach ($j['prefixes'] as $p) {
+                        if (!is_array($p)) continue;
+                        foreach (['ipv4Prefix', 'ipv6Prefix'] as $k) {
+                            if (!empty($p[$k]) && is_string($p[$k])) { $addCidr($p[$k], $name); $got++; }
+                        }
+                    }
                 }
             }
-            if ($got > 0) $sourcesOk++;
+            if ($got > 0) { $sourcesOk++; } else { $carryIfFailed($name); }
         }
 
         // 2b. Dynamic pure Google-owned non-cloud services (gstatic goog.json minus cloud.json — zero GCP VM overlap)
         $gRaw = @file_get_contents('https://www.gstatic.com/ipranges/goog.json', false, $ctx);
         $cRaw = @file_get_contents('https://www.gstatic.com/ipranges/cloud.json', false, $ctx);
+        $gotNonCloud = 0;
         if (is_string($gRaw) && is_string($cRaw)) {
             $gj = json_decode($gRaw, true);
             $cj = json_decode($cRaw, true);
@@ -3392,7 +3436,6 @@ final class Store
                         if (!empty($p[$k]) && is_string($p[$k])) $cloudCidrs[] = $p[$k];
                     }
                 }
-                $got = 0;
                 foreach ($gj['prefixes'] as $p) {
                     if (!is_array($p)) continue;
                     foreach (['ipv4Prefix', 'ipv6Prefix'] as $k) {
@@ -3408,48 +3451,64 @@ final class Store
                                 break;
                             }
                         }
-                        if (!$overlaps) { $addCidr($gc, 'google_noncloud'); $got++; }
+                        if (!$overlaps) { $addCidr($gc, 'google_noncloud'); $gotNonCloud++; }
                     }
                 }
-                if ($got > 0) $sourcesOk++;
             }
         }
+        if ($gotNonCloud > 0) { $sourcesOk++; } else { $carryIfFailed('google_noncloud'); }
 
-        // 3. Persist atomically only if we got healthy vendor coverage (>= 50 CIDRs)
-        $syncFile = $this->dataDir . '/synced_whitelists.json';
+        // 2c. Always union built-in public bot/Cloudflare baseline CIDRs so whitelist never drops core search/AI/Cloudflare ranges
+        foreach (self::builtinBotWhitelistCidrs() as $baseCidr) {
+            $addCidr($baseCidr, 'builtin_baseline');
+        }
+
+        // 3. Persist atomically with per-source cache so transient vendor hiccups never shrink the whitelist
         if (count($cidrs) >= 50) {
             $this->writeJsonHash($syncFile, [
-                'synced_at'  => $iso,
-                'synced_ts'  => $now,
-                'sources_ok' => $sourcesOk,
-                'by_source'  => $bySource,
-                'total_cidrs'=> count($cidrs),
-                'cidrs'      => $cidrs,
+                'synced_at'      => $iso,
+                'synced_ts'      => $now,
+                'sources_ok'     => $sourcesOk,
+                'carried_over'   => $carriedOver,
+                'by_source'      => $bySource,
+                'source_cidrs'   => $sourceCidrs,
+                'total_cidrs'    => count($cidrs),
+                'cidrs'          => $cidrs,
             ], 0640);
         }
 
-        // 4. Auto-purge any newly-whitelisted official bot/CDN IP if present in master_blacklist.json
+        // 4. Auto-purge any protected IP (official bot/CDN, master_allowlist, fleet server, local server, RFC1918) from master_blacklist.json
         $purged = 0;
-        if (count($cidrs) >= 50) {
-            $this->withLock(function () use (&$purged, $cidrs, $iso): void {
-                $bl = $this->readJsonHash($this->blacklistFile);
-                $dirty = false;
-                foreach ($bl as $ip => $r) {
-                    if (($r['status'] ?? '') !== 'blocked' && ($r['status'] ?? '') !== 'pending') continue;
+        $this->withLock(function () use (&$purged, $cidrs, $iso): void {
+            $bl = $this->readJsonHash($this->blacklistFile);
+            $dirty = false;
+            foreach ($bl as $ip => $r) {
+                if (($r['status'] ?? '') !== 'blocked' && ($r['status'] ?? '') !== 'pending') continue;
+                $reason = null;
+                if (count($cidrs) >= 50) {
                     foreach ($cidrs as $sc) {
                         if (self::ipInCidr((string)$ip, $sc)) {
-                            $bl[$ip]['status'] = 'unbanned';
-                            $bl[$ip]['unbanned_at'] = $iso;
-                            $bl[$ip]['unban_reason'] = "Auto-delisted: matched official whitelist ($sc)";
-                            $purged++;
-                            $dirty = true;
+                            $reason = "Auto-delisted: matched official whitelist ($sc)";
                             break;
                         }
                     }
                 }
-                if ($dirty) $this->writeJsonHash($this->blacklistFile, $bl);
-            });
-        }
+                if ($reason === null) {
+                    [$isProt, $protWhy] = $this->isProtectedIp((string)$ip, '', null, false);
+                    if ($isProt) {
+                        $reason = 'Auto-delisted: protected IP (' . ($protWhy ?: 'allowlist') . ')';
+                    }
+                }
+                if ($reason !== null) {
+                    $bl[$ip]['status'] = 'unbanned';
+                    $bl[$ip]['unbanned_at'] = $iso;
+                    $bl[$ip]['unban_reason'] = $reason;
+                    $purged++;
+                    $dirty = true;
+                }
+            }
+            if ($dirty) $this->writeJsonHash($this->blacklistFile, $bl);
+        });
 
         // 4b. Auto-purge any active entry whose recorded paths are exclusively benign search/AI discovery files
         $purged += $this->purgeBenignDiscoveryPaths();
@@ -5249,21 +5308,27 @@ final class Store
         $host = str_contains($ip, ':') ? "[$ip]" : $ip;
         $sec  = (int)max(1, ceil($timeout));
 
-        // 1. HTTPS CONNECT tunnel verification (requires verified TLS cert + unique /api/proxy-check token)
-        $t0 = microtime(true);
-        $ctx = stream_context_create([
-            'ssl' => [
-                'peer_name'        => $verifyHost,
-                'verify_peer'      => true,
-                'verify_peer_name' => true,
-                'SNI_enabled'      => true,
-            ],
-        ]);
-        $errno = 0; $errstr = '';
-        $fp = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT, $ctx);
-        if ($fp) {
+        // 1. HTTPS CONNECT tunnel verification (requires verified TLS cert + exact probe signature)
+        //    Try $verifyHost first; fall back to captive.apple.com:443 in case the attacker IP is blocked by our own CSF firewall.
+        $httpsTargets = [
+            [$verifyHost, '/api/proxy-check', 'TRAPGUARD-PROXY-PROBE-OK:', ''],
+            ['captive.apple.com', '/hotspot-detect.html', '<TITLE>Success</TITLE>', '<BODY>Success</BODY>'],
+        ];
+        foreach ($httpsTargets as [$tHost, $tPath, $sig1, $sig2]) {
+            $t0 = microtime(true);
+            $ctx = stream_context_create([
+                'ssl' => [
+                    'peer_name'        => $tHost,
+                    'verify_peer'      => true,
+                    'verify_peer_name' => true,
+                    'SNI_enabled'      => true,
+                ],
+            ]);
+            $errno = 0; $errstr = '';
+            $fp = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT, $ctx);
+            if (!$fp) break; // TCP unreachable — don't retry second target
             stream_set_timeout($fp, $sec, 0);
-            $req = "CONNECT $verifyHost:443 HTTP/1.1\r\nHost: $verifyHost:443\r\nUser-Agent: TrapGuard-LiveProxyCheck/1.0\r\nConnection: close\r\n\r\n";
+            $req = "CONNECT $tHost:443 HTTP/1.1\r\nHost: $tHost:443\r\nUser-Agent: TrapGuard-LiveProxyCheck/1.0\r\nConnection: close\r\n\r\n";
             @fwrite($fp, $req);
             $head = '';
             while (!feof($fp) && strlen($head) < 2048) {
@@ -5272,12 +5337,16 @@ final class Store
                 $head .= $chunk;
                 if (str_contains($head, "\r\n\r\n")) break;
             }
+            $httpsOk = false;
             if (preg_match('/^HTTP\/1\.[01]\s+200\b/i', $head)) {
                 $tlsOk = @stream_socket_enable_crypto($fp, true, STREAM_CRYPTO_METHOD_TLS_CLIENT);
                 if ($tlsOk === true) {
-                    @fwrite($fp, "GET /api/proxy-check HTTP/1.1\r\nHost: $verifyHost\r\nUser-Agent: TrapGuard-LiveProxyCheck/1.0\r\nConnection: close\r\n\r\n");
+                    @fwrite($fp, "GET $tPath HTTP/1.1\r\nHost: $tHost\r\nUser-Agent: TrapGuard-LiveProxyCheck/1.0\r\nConnection: close\r\n\r\n");
                     $tlsBody = (string)@fread($fp, 1024);
-                    if (preg_match('/^HTTP\/1\.[01]\s+200\b/i', $tlsBody) && str_contains($tlsBody, 'TRAPGUARD-PROXY-PROBE-OK:')) {
+                    if (preg_match('/^HTTP\/1\.[01]\s+200\b/i', $tlsBody)
+                        && str_contains($tlsBody, $sig1)
+                        && ($sig2 === '' || str_contains($tlsBody, $sig2))) {
+                        $httpsOk = true;
                         $verified[] = [
                             'ip'          => $ip,
                             'port'        => $port,
@@ -5291,6 +5360,9 @@ final class Store
                 }
             }
             @fclose($fp);
+            if ($httpsOk) break;
+            // Only retry captive.apple.com if the proxy did NOT explicitly reject CONNECT with 4xx (403/405/407)
+            if (preg_match('/^HTTP\/1\.[01]\s+4\d\d\b/i', $head)) break;
         }
 
         // 2. Plain HTTP forward proxy verification (exact Apple captive-portal response prevents port-80 web server FPs)
@@ -5673,7 +5745,131 @@ final class Store
             }
         }
 
-        // Sort live proxies by latency_ms ascending, then attack_count desc
+        // Step 5: Guarantee a healthy verified open-proxy pool across SOCKS5, SOCKS4, HTTP & HTTPS
+        // by actively verifying fresh candidates from public open-proxy threat feeds when attacker scans yield < target
+        $protoCounts = ['socks5' => 0, 'socks4' => 0, 'http' => 0, 'https' => 0];
+        foreach ($liveMap as $row) {
+            $p = strtolower((string)($row['protocol'] ?? ''));
+            if (isset($protoCounts[$p])) $protoCounts[$p]++;
+        }
+        $minPerProto = 12;
+        $needsFill = (count($liveMap) < 60)
+            || ($protoCounts['socks5'] < $minPerProto)
+            || ($protoCounts['socks4'] < $minPerProto)
+            || ($protoCounts['http']   < $minPerProto)
+            || ($protoCounts['https']  < $minPerProto);
+        $publicChecked = 0;
+        if ($needsFill) {
+            $pubFeedUrls = [
+                'socks5' => [
+                    'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=3000&country=all',
+                    'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt',
+                    'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt',
+                ],
+                'socks4' => [
+                    'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=3000&country=all',
+                    'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks4.txt',
+                    'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks4.txt',
+                ],
+                'http' => [
+                    'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=3000&country=all',
+                    'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt',
+                    'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt',
+                ],
+                'https' => [
+                    'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&ssl=yes&timeout=3000&country=all',
+                    'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt',
+                ],
+            ];
+            $pCtx = stream_context_create(['http' => ['timeout' => 6.0, 'ignore_errors' => true, 'user_agent' => 'TrapGuard-LiveProxyCheck/1.0']]);
+            $poolDeadline = microtime(true) + 90.0;
+            foreach ($pubFeedUrls as $fam => $urls) {
+                if (microtime(true) >= $poolDeadline) break;
+                $curNeed = $minPerProto - ($protoCounts[$fam] ?? 0);
+                if ($curNeed <= 0 && count($liveMap) >= 60) continue;
+                $famDeadline = min($poolDeadline, microtime(true) + 25.0);
+
+                $rawCandidates = [];
+                foreach ($urls as $u) {
+                    $body = @file_get_contents($u, false, $pCtx);
+                    if (!is_string($body) || $body === '') continue;
+                    foreach (preg_split('/\r?\n/', $body) ?: [] as $ln) {
+                        $ln = trim($ln);
+                        if (!preg_match('/^(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})$/', $ln, $m)) continue;
+                        $cip = self::normalizeIp($m[1]);
+                        $cport = (int)$m[2];
+                        if ($cip === null || $cport < 80 || $cport > 65535 || $cport === 465 || $cport === 587) continue;
+                        if (isset($liveMap["$fam://$cip:$cport"])) continue;
+                        $rawCandidates["$cip:$cport"] = ['ip' => $cip, 'port' => $cport];
+                    }
+                    if (count($rawCandidates) >= 220) break;
+                }
+                if (empty($rawCandidates)) continue;
+                $candList = array_values($rawCandidates);
+                shuffle($candList);
+                $candList = array_slice($candList, 0, 160);
+
+                // Filter out any protected/private/bogon/allowlist IP before connecting
+                $safeCands = [];
+                foreach ($candList as $cc) {
+                    [$prot] = $this->isProtectedIp($cc['ip'], '', null, true);
+                    if (!$prot) $safeCands[] = $cc;
+                }
+                if (empty($safeCands)) continue;
+
+                // asyncTcpPreScreen returns endpoints in fastest-connect order; verify up to fastest 45 within 25s
+                $openPub = array_slice(self::asyncTcpPreScreen($safeCands, 0.8, 160), 0, 45);
+                $addedFam = 0;
+                $maxAddFam = max(18, $curNeed + 8);
+                foreach ($openPub as $op) {
+                    if ($addedFam >= $maxAddFam || microtime(true) >= $famDeadline) break;
+                    $pip = (string)$op['ip'];
+                    $pport = (int)$op['port'];
+                    $publicChecked++;
+                    $hits = [];
+                    if ($fam === 'socks5') {
+                        $h = self::verifySocks5Proxy($pip, $pport, 1.5, $verifyHost);
+                        if ($h !== null) $hits[] = $h;
+                    } elseif ($fam === 'socks4') {
+                        $h = self::verifySocks4Proxy($pip, $pport, 1.5);
+                        if ($h !== null) $hits[] = $h;
+                    } else {
+                        $hits = self::verifyHttpProxy($pip, $pport, 1.5, $verifyHost);
+                    }
+                    foreach ($hits as $hit) {
+                        $k = $hit['protocol'] . '://' . $pip . ':' . $pport;
+                        $blR = is_array($bl[$pip] ?? null) ? $bl[$pip] : [];
+                        $inR = is_array($intel[$pip] ?? null) ? $intel[$pip] : [];
+                        $old = $liveMap[$k] ?? null;
+                        if ($old === null) { $newlyFound++; $addedFam++; }
+                        $liveMap[$k] = [
+                            'ip'                => $pip,
+                            'port'              => $pport,
+                            'protocol'          => $hit['protocol'],
+                            'endpoint'          => $hit['endpoint'],
+                            'uri'               => $hit['uri'],
+                            'latency_ms'        => $hit['latency_ms'],
+                            'udp_support'       => $hit['udp_support'],
+                            'source'            => !empty($blR) ? 'trapguard_attack' : 'verified_open_proxy',
+                            'country_code'      => (string)($inR['country_code'] ?? ($blR['country_code'] ?? '')),
+                            'country'           => (string)($inR['country'] ?? ($blR['country'] ?? '')),
+                            'isp'               => (string)($inR['isp'] ?? ($inR['org'] ?? '')),
+                            'asn'               => (string)($inR['asn'] ?? ''),
+                            'attack_count'      => (int)($blR['count'] ?? 0),
+                            'last_rule'         => (string)($blR['last_rule'] ?? ''),
+                            'first_verified_at' => is_array($old) ? (string)($old['first_verified_at'] ?? $iso) : $iso,
+                            'last_verified_at'  => $iso,
+                            'verified_ts'       => $now,
+                            'fails'             => 0,
+                            'checks_passed'     => is_array($old) ? ((int)($old['checks_passed'] ?? 1) + 1) : 1,
+                        ];
+                        if (isset($protoCounts[$hit['protocol']])) $protoCounts[$hit['protocol']]++;
+                    }
+                }
+            }
+        }
+
+        // Cap verified open proxy pool to fastest 250 entries so 15-min re-checks stay fast
         $list = array_values($liveMap);
         usort($list, function ($a, $b) {
             $la = (int)($a['latency_ms'] ?? 9999);
@@ -5681,6 +5877,9 @@ final class Store
             if ($la !== $lb) return $la <=> $lb;
             return (int)($b['attack_count'] ?? 0) <=> (int)($a['attack_count'] ?? 0);
         });
+        if (count($list) > 250) {
+            $list = array_slice($list, 0, 250);
+        }
 
         $byProto = ['socks5' => 0, 'socks4' => 0, 'http' => 0, 'https' => 0];
         foreach ($list as $row) {
@@ -5705,6 +5904,7 @@ final class Store
             'by_protocol'      => $byProto,
             'ports_scanned'    => count(self::LIVE_PROXY_PORTS),
             'ips_probed'       => count($selected),
+            'public_checked'   => $publicChecked,
             'total_probed_ips' => count($probeTs),
             'open_ports_found' => count($openTargets),
             'rechecked'        => $rechecked,

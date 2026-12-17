@@ -340,6 +340,9 @@ $vpProt = $store->verifyProxyEndpoint('8.8.8.8', 1080);
 $assert(empty($vpProt['ok']), 'Live Proxies verifyProxyEndpoint refuses protected infrastructure IPs');
 $rawS5All = $store->formatLiveProxiesRaw('socks5', 'all');
 $assert(strpos($rawS5All, '45.9.20.11:1080') !== false && strpos($rawS5All, '46.29.236.87:1080') !== false && strpos($rawS5All, '46.29.236.87:3128') === false, 'Live Proxies formatLiveProxiesRaw filters combined open+auth by protocol');
+$botBase = \TrapGuard\Store::builtinBotWhitelistCidrs();
+$assert(count($botBase) >= 50 && in_array('66.249.64.0/19', $botBase, true) && in_array('173.245.48.0/20', $botBase, true), 'Store::builtinBotWhitelistCidrs always returns Googlebot & Cloudflare CIDRs');
+$assert(!in_array('127.0.0.0/8', $botBase, true) && !in_array('10.0.0.0/8', $botBase, true), 'Store::builtinBotWhitelistCidrs excludes RFC1918/loopback private ranges');
 
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
