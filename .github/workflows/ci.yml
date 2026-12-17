@@ -20,7 +20,7 @@ jobs:
       - name: ShellCheck static analysis (warning severity)
         run: |
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S error install.sh install-standalone.sh install-master.sh uninstall.sh integrations/nagios/check_trapguard integrations/cpanel-hooks/* integrations/directadmin-hooks/*
+            shellcheck -S error install.sh install-standalone.sh install-master.sh uninstall.sh integrations/nagios/check_trapguard integrations/cpanel-hooks/*.sh integrations/cpanel-hooks/postwwwacct integrations/cpanel-hooks/ea4-realip-verify integrations/directadmin-hooks/*.sh
           fi
 
       - name: Perl syntax verification (perl -c)

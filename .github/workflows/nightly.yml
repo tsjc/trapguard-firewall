@@ -17,6 +17,7 @@ jobs:
 
       - name: Verify live Googlebot & Cloudflare official IP feeds parse cleanly
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libio-socket-ssl-perl >/dev/null
           perl -Ilib -MTrapGuard::IP -MFile::Temp=tempdir -e '
             my $t = tempdir(CLEANUP => 1);
             my ($ok1, $m1, $n1) = TrapGuard::IP::sync_cloudflare_ips(cache_file => "$t/cf.conf");
