@@ -20,9 +20,9 @@ jobs:
       image: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
-      - name: Ensure Perl runtime available
+      - name: Ensure full Perl runtime available
         run: |
-          if ! command -v perl >/dev/null 2>&1; then
+          if ! perl -MFindBin -MJSON::PP -e 1 >/dev/null 2>&1; then
             if command -v dnf >/dev/null 2>&1; then dnf -y install perl-core;
             elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y perl; fi
           fi
