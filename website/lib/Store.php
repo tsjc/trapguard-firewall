@@ -6182,12 +6182,16 @@ final class Store
                 'total_blocks' => (int)($dc['total_blocks'] ?? 0),
             ];
         }
+        $regionBlocks = 0;
+        foreach ($regions as $rg) {
+            $regionBlocks += (int)($rg['total_blocks'] ?? 0);
+        }
         return [
             'privacy_mode'       => 'anonymous_aggregate_only',
             'protected_servers'  => max($totalNodes, (int)($stats['connected_nodes'] ?? 0)),
             'active_servers'     => $activeNodes,
             'active_blacklisted' => (int)($stats['active_blacklisted'] ?? 0),
-            'total_blocks'       => (int)($stats['total_blocks'] ?? 0),
+            'total_blocks'       => max((int)($stats['total_hits'] ?? 0), $regionBlocks),
             'regions'            => $regions,
             'generated_at'       => gmdate('Y-m-d\TH:i:s\Z'),
         ];

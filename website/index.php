@@ -160,6 +160,10 @@ if ($path === '/healthz') {
     exit;
 }
 
+if ($path === '/api/health') {
+    sendJson(200, ['ok' => true, 'status' => 'ok'], true);
+}
+
 if ($path === '/feeds/rules.txt' || $path === '/feeds/rules.conf') {
     [$txt, $meta] = $store->getMasterRules();
     $catsParam = trim((string)($_GET['categories'] ?? ''));
@@ -1642,6 +1646,26 @@ if ($path === '/appeal') {
     exit;
 }
 
+// Core Web Vitals RUM beacon ingestion & P75 telemetry summary (#628)
+if ($path === '/api/rum') {
+    if ($method === 'POST') {
+        $rawBody = file_get_contents('php://input');
+        $payload = is_string($rawBody) ? json_decode($rawBody, true) : null;
+        if (!is_array($payload)) {
+            sendJson(400, ['ok' => false, 'error' => 'Invalid JSON payload']);
+        }
+        $res = $store->recordRumMetric($payload);
+        sendJson(!empty($res['ok']) ? 202 : 400, $res);
+    }
+    if ($method === 'GET' || $method === 'HEAD') {
+        sendJson(200, ['ok' => true, 'rum' => $store->getRumSummary()], true);
+    }
+    http_response_code(405);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo "Method Not Allowed\n";
+    exit;
+}
+
 if ($method !== 'GET' && $method !== 'HEAD') {
     http_response_code(405);
     header('Content-Type: text/plain; charset=utf-8');
@@ -1690,20 +1714,6 @@ if ($path === '/api/fleet-map') {
 // Opt-in anonymous global telemetry map aggregate (#947)
 if ($path === '/api/telemetry-map') {
     sendJson(200, ['ok' => true, 'telemetry' => $store->getGlobalAnonymousTelemetry()], true);
-}
-
-// Core Web Vitals RUM beacon ingestion & P75 telemetry summary (#628)
-if ($path === '/api/rum') {
-    if ($method === 'POST') {
-        $rawBody = file_get_contents('php://input');
-        $payload = is_string($rawBody) ? json_decode($rawBody, true) : null;
-        if (!is_array($payload)) {
-            sendJson(400, ['ok' => false, 'error' => 'Invalid JSON payload']);
-        }
-        $res = $store->recordRumMetric($payload);
-        sendJson(!empty($res['ok']) ? 202 : 400, $res);
-    }
-    sendJson(200, ['ok' => true, 'rum' => $store->getRumSummary()], true);
 }
 
 // Multi-node push config template preview (#390, #752)
