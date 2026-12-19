@@ -299,6 +299,7 @@ function tgCloseInstall(){var m=document.getElementById('tg-install-modal');if(m
 function tgRebuildCmd(){var base='curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash';var flags=[];var dry=document.getElementById('tg-opt-dry');var cf=document.getElementById('tg-opt-cf');var nohp=document.getElementById('tg-opt-nohp');var key=document.getElementById('tg-opt-key');if(dry&&dry.checked)flags.push('--dry-run-default');if(cf&&cf.checked)flags.push('--install-cloudflare-realip');if(nohp&&nohp.checked)flags.push('--no-honeypot');if(key&&key.value.trim()){var k=key.value.trim().replace(/[^A-Za-z0-9._-]/g,'');if(k)flags.push('--enrollment-key '+k);}var cmd=flags.length?(base+' -s -- '+flags.join(' ')):base;var out=document.getElementById('tg-modal-cmd');if(out)out.textContent=cmd;}
 (function(){var m=document.getElementById('tg-install-modal');if(m)m.addEventListener('click',tgCloseInstall);if(localStorage.getItem('tg_theme')==='dark'){document.body.classList.add('tp-dark');var tb=document.getElementById('tg-theme-btn');if(tb)tb.textContent='☀';}})();
 function tgToggleTheme(){var d=document.body.classList.toggle('tp-dark');localStorage.setItem('tg_theme',d?'dark':'light');var tb=document.getElementById('tg-theme-btn');if(tb)tb.textContent=d?'☀':'☾';}
+(function(){if(typeof PerformanceObserver==='undefined'||!navigator.sendBeacon)return;var v={path:location.pathname,cls:0};try{var nav=performance.getEntriesByType('navigation')[0];if(nav&&nav.responseStart>0)v.ttfb_ms=Math.round(nav.responseStart);}catch(e){}try{new PerformanceObserver(function(l){var e=l.getEntries();if(e.length)v.lcp_ms=Math.round(e[e.length-1].startTime);}).observe({type:'largest-contentful-paint',buffered:true});}catch(e){}try{new PerformanceObserver(function(l){l.getEntries().forEach(function(e){if(!e.hadRecentInput)v.cls=Math.round((v.cls+e.value)*10000)/10000;});}).observe({type:'layout-shift',buffered:true});}catch(e){}try{new PerformanceObserver(function(l){l.getEntries().forEach(function(e){var d=Math.round(e.duration||0);if(!v.inp_ms||d>v.inp_ms)v.inp_ms=d;});}).observe({type:'event',buffered:true,durationThreshold:16});}catch(e){}var sent=false;document.addEventListener('visibilitychange',function(){if(sent||document.visibilityState!=='hidden')return;sent=true;try{navigator.sendBeacon('/api/rum',new Blob([JSON.stringify(v)],{type:'application/json'}));}catch(e){}});})();
 </script>
 </body>
 </html>
@@ -1344,7 +1345,32 @@ HTML;
         $h .= '<div class="tp-card tp-mb"><h2>Global Attack-Origin Choropleth Map</h2>'
             . '<p class="tp-muted">Regional distribution of active attacker IPs observed across the TrapGuard fleet (offline inline SVG, zero external map tiles).</p>'
             . self::renderWorldAttackMapSvg($store)
-            . '</div></div>';
+            . '</div>';
+
+        // Opt-in Anonymous Global Telemetry Map (#947) & Core Web Vitals RUM (#628)
+        $gTel = $store->getGlobalAnonymousTelemetry();
+        $rum  = $store->getRumSummary();
+        $p75  = (array)($rum['p75'] ?? []);
+        $lcpTxt = $p75['lcp_ms'] !== null ? number_format((float)$p75['lcp_ms'], 0) . ' ms' : 'Collecting';
+        $clsTxt = $p75['cls']    !== null ? number_format((float)$p75['cls'], 3)            : '0.000';
+        $inpTxt = $p75['inp_ms'] !== null ? number_format((float)$p75['inp_ms'], 0) . ' ms' : 'Collecting';
+        $h .= '<div class="tp-grid-2 tp-mb">'
+            . '<div class="tp-card"><div class="tp-card-head"><div><h2>Anonymous Global Fleet Telemetry</h2>'
+            . '<p class="tp-muted" style="margin:0">Opt-in aggregate regional protection counters (zero server IPs or hostnames exposed).</p></div>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/telemetry-map">JSON</a></div>'
+            . '<div class="tp-meta-grid" style="margin-top:0">'
+            . '<div class="tp-meta-tile"><span>Protected Nodes</span><strong class="tp-mono">' . (int)$gTel['protected_servers'] . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>Active Regions</span><strong class="tp-mono">' . count((array)$gTel['regions']) . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>Cumulative Blocks</span><strong class="tp-mono">' . number_format((int)$gTel['total_blocks']) . '</strong></div>'
+            . '</div></div>'
+            . '<div class="tp-card"><div class="tp-card-head"><div><h2>Core Web Vitals (RUM P75)</h2>'
+            . '<p class="tp-muted" style="margin:0">Targets: LCP &lt; 800ms · CLS = 0.00 · INP &lt; 50ms (' . (int)$rum['sample_count'] . ' samples).</p></div>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/rum">RUM JSON</a></div>'
+            . '<div class="tp-meta-grid" style="margin-top:0">'
+            . '<div class="tp-meta-tile"><span>P75 LCP</span><strong class="tp-mono">' . self::esc($lcpTxt) . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>P75 CLS</span><strong class="tp-mono">' . self::esc($clsTxt) . '</strong></div>'
+            . '<div class="tp-meta-tile"><span>P75 INP</span><strong class="tp-mono">' . self::esc($inpTxt) . '</strong></div>'
+            . '</div></div></div></div>';
 
         return self::shell("Threat Stats, Worst Countries & System Status — $siteName", 'status', $h, $siteName);
     }

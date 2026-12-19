@@ -21,6 +21,11 @@
 
 **TrapGuard Firewall** is a **non-invasive, zero-dependency Perl 5 security daemon** and control-panel plugin that passively tails web server access logs (zero proxy latency, zero web server restarts) and blocks exploit scanners, offensive AI agents, credential stuffers, fake search bots, and directory fuzzers at the firewall level in milliseconds — using **~18 MiB RAM** and **<1% CPU**.
 
+<p align="center">
+  <img src="docs/assets/quickstart-demo.svg" alt="TrapGuard Firewall 30-second quickstart terminal demo" width="100%" /><br/>
+  <img src="docs/assets/live-attack-ticker.svg" alt="TrapGuard Live Global Attack Ticker" width="100%" />
+</p>
+
 ### Multi-Platform Support
 
 | Layer | Auto-Detected & Supported |

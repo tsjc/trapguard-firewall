@@ -397,6 +397,123 @@ sub parse_auth_line {
     };
 }
 
+# Zero-allocation hot-loop log parser (#695): reuses caller-supplied scratch hashref
+# and uses index()/substr() splitting on the common Apache/NGINX combined fast path,
+# avoiding per-line hash and regex-capture allocations. Falls back to parse_line() for
+# JSON, IIS W3C, HAProxy, vhost-prefixed, or custom-regex formats.
+sub parse_line_into {
+    my ($line, $source_path, $out, $custom_re) = @_;
+    return undef unless defined $line && $line ne '';
+    $out = {} unless ref($out) eq 'HASH';
+
+    $line = substr($line, 0, $MAX_LINE_LEN) if length($line) > $MAX_LINE_LEN;
+    $line = _sanitize_utf8_ctrl($line) if $line =~ /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+
+    if (!defined $custom_re) {
+        my $c0 = substr($line, 0, 1);
+        if ($c0 ne '{' && $c0 ne '#') {
+            # Fast loopback healthcheck short-circuit before touching scratch hash
+            if (($c0 eq '1' && substr($line, 0, 10) eq '127.0.0.1 ') || ($c0 eq ':' && substr($line, 0, 4) eq '::1 ')) {
+                return undef if index($line, '"GET /healthz ') >= 0
+                             || index($line, '"GET /ping ') >= 0
+                             || index($line, '"GET /server-status ') >= 0;
+            }
+            my $sp1 = index($line, ' ');
+            my $lb  = $sp1 > 0 ? index($line, ' [', $sp1) : -1;
+            if ($lb > $sp1) {
+                my $ip_raw = substr($line, 0, $sp1);
+                # Confirm standard Combined/Common format (no vhost column before IP: "IP ident user [ts]")
+                my $between = substr($line, $sp1 + 1, $lb - $sp1 - 1);
+                my $sp_b = index($between, ' ');
+                my $is_std_ip_col = ($sp_b > 0 && index($between, ' ', $sp_b + 1) < 0)
+                    && (index($ip_raw, ':') < 0 || $ip_raw =~ /\A\[?[0-9a-fA-F:]+\]?\z/);
+                if ($is_std_ip_col) {
+                    my $rb = index($line, '] "', $lb + 2);
+                    if ($rb > $lb + 2) {
+                        my $rq_start = $rb + 3;
+                        my $rq_end   = index($line, '" ', $rq_start);
+                        # Ensure no escaped quote inside request line on fast path
+                        if ($rq_end > $rq_start && index(substr($line, $rq_start, $rq_end - $rq_start), '\\"') < 0) {
+                            my $req_str = substr($line, $rq_start, $rq_end - $rq_start);
+                            my $msp = index($req_str, ' ');
+                            if ($msp > 0) {
+                                my $method = substr($req_str, 0, $msp);
+                                my $rest   = substr($req_str, $msp + 1);
+                                my ($target, $proto) = ($rest, '');
+                                my $hidx = rindex($rest, ' HTTP/');
+                                if ($hidx > 0) {
+                                    $target = substr($rest, 0, $hidx);
+                                    $proto  = substr($rest, $hidx + 1);
+                                }
+                                my $ip = TrapGuard::IP::normalize_ip($ip_raw);
+                                if (defined $ip && $method =~ /\A[A-Z]+\z/ && $target ne '') {
+                                    my $tail = substr($line, $rq_end + 2);
+                                    $tail =~ s/\r?\n\z//;
+                                    my $st_sp = index($tail, ' ');
+                                    my $st_s  = $st_sp > 0 ? substr($tail, 0, $st_sp) : $tail;
+                                    my $status = (length($st_s) == 3 && $st_s =~ /\A\d{3}\z/) ? int($st_s) : 0;
+                                    my $bytes = 0;
+                                    my $referer = '';
+                                    my $ua = '';
+                                    my ($ja3, $ja4, $dur) = ('', '', undef);
+                                    if ($st_sp > 0) {
+                                        my $after_st = substr($tail, $st_sp + 1);
+                                        my $bsp = index($after_st, ' ');
+                                        my $b_s = $bsp > 0 ? substr($after_st, 0, $bsp) : $after_st;
+                                        $bytes = int($b_s) if $b_s =~ /\A\d+\z/;
+                                        if ($bsp > 0 && index($after_st, '"', $bsp) >= 0) {
+                                            if ($after_st =~ /"((?:\\.|[^"\\])*)"\s+"((?:\\.|[^"\\])*)"/) {
+                                                ($referer, $ua) = ($1, $2);
+                                                $ua =~ s/\\"/"/g if index($ua, '\\"') >= 0;
+                                            }
+                                            $ja3 = lc($1) if index($after_st, 'ja3=') >= 0 && $after_st =~ /\bja3=([0-9a-fA-F]{32})\b/i;
+                                            $ja4 = lc($1) if index($after_st, 'ja4=') >= 0 && $after_st =~ /\bja4=([a-z0-9_]{10,64})\b/i;
+                                            $dur = $1 + 0 if $after_st =~ /\b(?:rt|request_time|duration)=([0-9]+(?:\.[0-9]+)?)\b/i;
+                                        }
+                                    }
+                                    my $domain;
+                                    if (defined $source_path && $source_path ne '') {
+                                        if (exists $DOMAIN_PATH_CACHE{$source_path}) {
+                                            $domain = $DOMAIN_PATH_CACHE{$source_path};
+                                        } else {
+                                            %DOMAIN_PATH_CACHE = () if scalar(keys %DOMAIN_PATH_CACHE) > 2048;
+                                            $domain = $DOMAIN_PATH_CACHE{$source_path} = infer_domain_from_path($source_path);
+                                        }
+                                    } else {
+                                        $domain = 'unknown';
+                                    }
+                                    %{$out} = (
+                                        ip         => $ip,
+                                        domain     => $domain,
+                                        timestamp  => substr($line, $lb + 2, $rb - $lb - 2),
+                                        method     => $method,
+                                        target     => $target,
+                                        protocol   => $proto,
+                                        status     => $status,
+                                        bytes      => $bytes,
+                                        referer    => $referer,
+                                        user_agent => $ua,
+                                        source     => defined $source_path ? $source_path : '',
+                                    );
+                                    $out->{ja3} = $ja3 if $ja3 ne '';
+                                    $out->{ja4} = $ja4 if $ja4 ne '';
+                                    $out->{duration_sec} = $dur if defined $dur;
+                                    return $out;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    my $parsed = parse_line($line, $source_path, $custom_re);
+    return undef unless defined $parsed;
+    %{$out} = %{$parsed};
+    return $out;
+}
+
 # HAProxy PROXY protocol v1 header parser (#535)
 sub parse_proxy_protocol_v1 {
     my ($line) = @_;

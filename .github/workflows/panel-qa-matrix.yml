@@ -1,0 +1,30 @@
+name: Panel QA Container Matrix (cPanel & DirectAdmin)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '11 5 * * *'
+
+jobs:
+  panel-idempotency:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['almalinux:9', 'ubuntu:24.04']
+        panel: ['cpanel', 'directadmin']
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure Perl runtime available
+        run: |
+          if ! command -v perl >/dev/null 2>&1; then
+            if command -v dnf >/dev/null 2>&1; then dnf -y install perl-core;
+            elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y perl; fi
+          fi
+      - name: Run ${{ matrix.panel }} install/re-install idempotency QA (#492, #600)
+        run: bash scripts/qa-panel-idempotency.sh "${{ matrix.panel }}"

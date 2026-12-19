@@ -9,7 +9,7 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '7.6.0';
+our $VERSION = '7.7.0';
 
 # Strict JSON decode guard enforcing max payload size, control-char hygiene & max nesting depth (#873, #888)
 sub decode_json_safe {
@@ -255,6 +255,9 @@ sub defaults {
         disk_space_guard_pct         => 95,
         max_rss_mib                  => 256,
         load_governor_enabled        => JSON::PP::true,
+        mmap_log_reader              => JSON::PP::false,
+        shm_ipc_enabled              => JSON::PP::true,
+        anonymous_telemetry_opt_in   => JSON::PP::false,
         hooks_enabled                => JSON::PP::true,
         honeypot_enabled        => JSON::PP::true,
         honeypot_marker         => '',

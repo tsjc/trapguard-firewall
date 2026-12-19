@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 120" width="840" height="120" role="img" aria-label="TrapGuard Live Attack Ticker Showcase">
+  <defs>
+    <linearGradient id="tbg" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="50%" stop-color="#172554"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <style>
+      .f { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+      .k { font-family: system-ui, -apple-system, sans-serif; font-size: 11px; font-weight: 700; letter-spacing: 1px; fill: #34d399; }
+      @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+      @keyframes slide { 0% { transform: translateX(0px); } 100% { transform: translateX(-420px); } }
+      .dot { fill: #ef4444; animation: pulse 1.4s infinite; }
+      .track { animation: slide 14s linear infinite; }
+    </style>
+    <clipPath id="clip"><rect x="18" y="42" width="804" height="62" rx="8"/></clipPath>
+  </defs>
+  <rect width="840" height="120" rx="12" fill="url(#tbg)" stroke="#334155" stroke-width="1.5"/>
+  <circle cx="28" cy="24" r="5" class="dot"/>
+  <text x="42" y="28" class="k">LIVE GLOBAL EXPLOIT BLOCK TICKER · TRAPGUARDFIREWALL.COM</text>
+  <g clip-path="url(#clip)">
+    <g class="track">
+      <rect x="20" y="48" width="250" height="48" rx="8" fill="#1e293b" stroke="#334155"/>
+      <text x="32" y="68" class="f" fill="#fb7185">BLOCKED 45.9.20.44</text>
+      <text x="32" y="86" class="f" fill="#cbd5e1">/.env · CSF · 1.2ms</text>
+
+      <rect x="284" y="48" width="250" height="48" rx="8" fill="#1e293b" stroke="#334155"/>
+      <text x="296" y="68" class="f" fill="#fb7185">BLOCKED 185.220.101.9</text>
+      <text x="296" y="86" class="f" fill="#cbd5e1">/wp-config.php.bak · nft</text>
+
+      <rect x="548" y="48" width="250" height="48" rx="8" fill="#1e293b" stroke="#334155"/>
+      <text x="560" y="68" class="f" fill="#fb7185">BLOCKED 91.240.118.22</text>
+      <text x="560" y="86" class="f" fill="#cbd5e1">CVE-2024-3400 · XDP</text>
+
+      <rect x="812" y="48" width="250" height="48" rx="8" fill="#1e293b" stroke="#334155"/>
+      <text x="824" y="68" class="f" fill="#fb7185">BLOCKED 193.142.146.7</text>
+      <text x="824" y="86" class="f" fill="#cbd5e1">SOCKS5 Open Proxy · CSF</text>
+
+      <rect x="1076" y="48" width="250" height="48" rx="8" fill="#1e293b" stroke="#334155"/>
+      <text x="1088" y="68" class="f" fill="#fb7185">BLOCKED 45.9.20.44</text>
+      <text x="1088" y="86" class="f" fill="#cbd5e1">/.env · CSF · 1.2ms</text>
+    </g>
+  </g>
+</svg>

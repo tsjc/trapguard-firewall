@@ -344,6 +344,18 @@ $botBase = \TrapGuard\Store::builtinBotWhitelistCidrs();
 $assert(count($botBase) >= 50 && in_array('66.249.64.0/19', $botBase, true) && in_array('173.245.48.0/20', $botBase, true), 'Store::builtinBotWhitelistCidrs always returns Googlebot & Cloudflare CIDRs');
 $assert(!in_array('127.0.0.0/8', $botBase, true) && !in_array('10.0.0.0/8', $botBase, true), 'Store::builtinBotWhitelistCidrs excludes RFC1918/loopback private ranges');
 
+// Core Web Vitals RUM telemetry (#628) & Opt-In Anonymous Global Telemetry (#947)
+$rumBad = $store->recordRumMetric(['path' => '/']);
+$assert(empty($rumBad['ok']), 'Store::recordRumMetric rejects empty payload');
+$rumOk1 = $store->recordRumMetric(['path' => '/', 'lcp_ms' => 280, 'cls' => 0.0, 'inp_ms' => 14, 'ttfb_ms' => 42]);
+$rumOk2 = $store->recordRumMetric(['path' => '/status', 'lcp_ms' => 390, 'cls' => 0.0, 'inp_ms' => 22, 'ttfb_ms' => 55]);
+$rumSum = $store->getRumSummary();
+$assert(!empty($rumOk1['ok']) && !empty($rumOk2['ok']) && ($rumSum['sample_count'] ?? 0) === 2 && !empty($rumSum['passing']['lcp']) && !empty($rumSum['passing']['cls']) && !empty($rumSum['passing']['inp']), 'Store::getRumSummary computes P75 Web Vitals & target compliance');
+$gTel = $store->getGlobalAnonymousTelemetry();
+$assert(($gTel['privacy_mode'] ?? '') === 'anonymous_aggregate_only' && isset($gTel['regions']), 'Store::getGlobalAnonymousTelemetry returns privacy-safe aggregate');
+$stHtml = \TrapGuard\PortalViews::renderStatusPage($store, 'https://trapguardfirewall.com', 'TrapGuard');
+$assert(strpos($stHtml, 'Anonymous Global Fleet Telemetry') !== false && strpos($stHtml, 'Core Web Vitals (RUM P75)') !== false && strpos($stHtml, '/api/rum') !== false, 'PortalViews::renderStatusPage renders RUM P75 & Anonymous Global Telemetry cards');
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }

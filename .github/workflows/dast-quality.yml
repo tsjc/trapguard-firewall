@@ -1,0 +1,69 @@
+name: DAST, Lighthouse & Cross-Browser E2E Quality
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: 'Optional staging URL for Nuclei/ZAP DAST scan'
+        required: false
+        default: 'https://trapguardfirewall.com'
+  schedule:
+    - cron: '23 4 * * 0'
+
+jobs:
+  lighthouse-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Start local PHP portal server & run Lighthouse CI (#640, #980)
+        run: |
+          mkdir -p /tmp/tg_lh_data
+          TRAPGUARD_DATA_DIR=/tmp/tg_lh_data php -S 127.0.0.1:8787 -t website website/index.php >/tmp/tg_lh_php.log 2>&1 &
+          PHP_PID=$!
+          trap "kill $PHP_PID 2>/dev/null || true" EXIT
+          sleep 2
+          curl -fsS http://127.0.0.1:8787/api/health
+          npx -y @lhci/cli@0.14.x autorun --config=.lighthouserc.json
+
+  playwright-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run Playwright cross-browser Desktop + Mobile E2E (#484, #981)
+        run: |
+          mkdir -p /tmp/tg_pw_data
+          TRAPGUARD_DATA_DIR=/tmp/tg_pw_data php -S 127.0.0.1:8787 -t website website/index.php >/tmp/tg_pw_php.log 2>&1 &
+          PHP_PID=$!
+          trap "kill $PHP_PID 2>/dev/null || true" EXIT
+          sleep 2
+          npm --prefix tests/e2e install --no-save @playwright/test
+          npx --prefix tests/e2e playwright install --with-deps chromium firefox webkit
+          TRAPGUARD_BASE_URL=http://127.0.0.1:8787 npx --prefix tests/e2e playwright test --config=tests/e2e/playwright.config.mjs
+
+  nuclei-zap-dast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nuclei security & CSP template check (#478, #979)
+        uses: projectdiscovery/nuclei-action@main
+        with:
+          target: ${{ inputs.target_url || 'https://trapguardfirewall.com' }}
+          templates: security/nuclei-trapguard.yaml
+      - name: OWASP ZAP passive baseline scan (#478, #979)
+        uses: zaproxy/action-baseline@v0.12.0
+        continue-on-error: true
+        with:
+          target: ${{ inputs.target_url || 'https://trapguardfirewall.com' }}
+          cmd_options: '-a -j'

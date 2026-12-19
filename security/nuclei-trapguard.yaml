@@ -1,0 +1,36 @@
+id: trapguard-portal-security-audit
+
+info:
+  name: TrapGuard Firewall Public Portal Security & CSP Verification
+  author: trapguard-security
+  severity: info
+  description: Verifies strict CSP nonces, security headers, API health, and zero sensitive file disclosure on staging/production trapguardfirewall.com.
+  tags: trapguard,headers,csp,dast
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+      - "{{BaseURL}}/status"
+      - "{{BaseURL}}/api/health"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: header
+        words:
+          - "Content-Security-Policy:"
+          - "X-Content-Type-Options: nosniff"
+
+  - method: GET
+    path:
+      - "{{BaseURL}}/.env"
+      - "{{BaseURL}}/trapguard_data/tokens.json"
+      - "{{BaseURL}}/storage/tokens.json"
+    matchers:
+      - type: status
+        status:
+          - 403
+          - 404

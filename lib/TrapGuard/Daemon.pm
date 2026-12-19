@@ -21,6 +21,7 @@ use TrapGuard::MasterClient ();
 use TrapGuard::Honeypot ();
 use TrapGuard::Privacy ();
 use TrapGuard::BloomFilter ();
+use TrapGuard::ShmRing ();
 
 my %LOG_LEVELS = (
     debug => 10,
@@ -1016,7 +1017,7 @@ sub process_line {
         return { ok => 1, status => 'paused', remaining_sec => ($paused_until - $now) };
     }
 
-    my $entry = TrapGuard::LogParser::parse_line($line, $source_path, $self->{_custom_log_re});
+    my $entry = TrapGuard::LogParser::parse_line_into($line, $source_path, ($self->{_parse_scratch} ||= {}), $self->{_custom_log_re});
     if (!$entry && TrapGuard::Config::to_bool($self->{config}{auth_log_enabled})) {
         my $aev = TrapGuard::LogParser::parse_auth_line($line, $source_path);
         if ($aev) {
@@ -2374,6 +2375,18 @@ sub _dispatch_block {
         if ($res->{status} eq 'blocked') {
             $self->{blocked_count}++;
             $self->{_banned_bloom}->add($entry->{ip}) if $self->{_banned_bloom};
+            if (!defined $self->{config}{shm_ipc_enabled} || TrapGuard::Config::to_bool($self->{config}{shm_ipc_enabled})) {
+                $self->{_shm_ring} ||= TrapGuard::ShmRing->new(data_dir => $self->{paths}{data_dir});
+                eval {
+                    $self->{_shm_ring}->push_event(
+                        type   => 'block',
+                        ts     => int($now),
+                        ip     => $entry->{ip},
+                        rule   => $match->{rule} // '',
+                        domain => $entry->{domain} // '',
+                    );
+                };
+            }
             push @{$self->{_ban_times}}, $now;
             if (defined $entry->{domain} && $entry->{domain} ne '') {
                 $self->{_domain_counts}{$entry->{domain}}++;

@@ -6085,4 +6085,111 @@ final class Store
         }
         return $lines ? implode("\n", $lines) . "\n" : '';
     }
+
+    /** Record privacy-safe Core Web Vitals RUM telemetry sample (LCP/CLS/INP/TTFB, #628) */
+    public function recordRumMetric(array $sample): array
+    {
+        $path = preg_replace('/[^A-Za-z0-9\/_\-.]/', '', substr((string)($sample['path'] ?? '/'), 0, 80)) ?: '/';
+        $lcp  = isset($sample['lcp_ms'])  && is_numeric($sample['lcp_ms'])  ? max(0.0, min(60000.0, (float)$sample['lcp_ms']))  : null;
+        $cls  = isset($sample['cls'])     && is_numeric($sample['cls'])     ? max(0.0, min(10.0, (float)$sample['cls']))        : null;
+        $inp  = isset($sample['inp_ms'])  && is_numeric($sample['inp_ms'])  ? max(0.0, min(60000.0, (float)$sample['inp_ms']))  : null;
+        $ttfb = isset($sample['ttfb_ms']) && is_numeric($sample['ttfb_ms']) ? max(0.0, min(60000.0, (float)$sample['ttfb_ms'])) : null;
+        if ($lcp === null && $cls === null && $inp === null && $ttfb === null) {
+            return ['ok' => false, 'error' => 'No valid Web Vitals metrics provided.'];
+        }
+        $file = $this->dataDir . '/rum_vitals.json';
+        $data = $this->readJsonHash($file);
+        $rows = is_array($data['samples'] ?? null) ? $data['samples'] : [];
+        $rows[] = [
+            'ts'      => time(),
+            'path'    => $path,
+            'lcp_ms'  => $lcp !== null ? round($lcp, 1) : null,
+            'cls'     => $cls !== null ? round($cls, 4) : null,
+            'inp_ms'  => $inp !== null ? round($inp, 1) : null,
+            'ttfb_ms' => $ttfb !== null ? round($ttfb, 1) : null,
+        ];
+        if (count($rows) > 500) {
+            $rows = array_slice($rows, -500);
+        }
+        $this->writeJsonHash($file, ['updated_at' => gmdate('Y-m-d\TH:i:s\Z'), 'samples' => $rows]);
+        return ['ok' => true, 'samples' => count($rows)];
+    }
+
+    /** Compute P75 Core Web Vitals RUM summary & target compliance (LCP < 800ms, CLS = 0.00, INP < 50ms, #628) */
+    public function getRumSummary(): array
+    {
+        $file = $this->dataDir . '/rum_vitals.json';
+        $data = $this->readJsonHash($file);
+        $rows = is_array($data['samples'] ?? null) ? $data['samples'] : [];
+        $p75 = static function (array $vals): ?float {
+            if (empty($vals)) return null;
+            sort($vals, SORT_NUMERIC);
+            $idx = (int)floor((count($vals) - 1) * 0.75);
+            return (float)$vals[$idx];
+        };
+        $lcps = []; $clss = []; $inps = []; $ttfbs = [];
+        foreach ($rows as $r) {
+            if (!is_array($r)) continue;
+            if (isset($r['lcp_ms']) && is_numeric($r['lcp_ms']))   $lcps[]  = (float)$r['lcp_ms'];
+            if (isset($r['cls']) && is_numeric($r['cls']))         $clss[]  = (float)$r['cls'];
+            if (isset($r['inp_ms']) && is_numeric($r['inp_ms']))   $inps[]  = (float)$r['inp_ms'];
+            if (isset($r['ttfb_ms']) && is_numeric($r['ttfb_ms'])) $ttfbs[] = (float)$r['ttfb_ms'];
+        }
+        $lcpP75  = $p75($lcps);
+        $clsP75  = $p75($clss);
+        $inpP75  = $p75($inps);
+        $ttfbP75 = $p75($ttfbs);
+        return [
+            'sample_count' => count($rows),
+            'updated_at'   => (string)($data['updated_at'] ?? ''),
+            'p75'          => [
+                'lcp_ms'  => $lcpP75,
+                'cls'     => $clsP75,
+                'inp_ms'  => $inpP75,
+                'ttfb_ms' => $ttfbP75,
+            ],
+            'targets' => [
+                'lcp_ms' => 800,
+                'cls'    => 0.0,
+                'inp_ms' => 50,
+            ],
+            'passing' => [
+                'lcp' => ($lcpP75 === null || $lcpP75 < 800.0),
+                'cls' => ($clsP75 === null || $clsP75 <= 0.01),
+                'inp' => ($inpP75 === null || $inpP75 < 50.0),
+            ],
+        ];
+    }
+
+    /** Opt-in anonymous global protection telemetry aggregate (zero IPs/hostnames exposed, #947) */
+    public function getGlobalAnonymousTelemetry(): array
+    {
+        $fleet = $this->buildFleetGeoMap();
+        $stats = $this->computeStats();
+        $regions = [];
+        $totalNodes = 0;
+        $activeNodes = 0;
+        foreach ((array)($fleet['datacenters'] ?? []) as $dc) {
+            if (!is_array($dc)) continue;
+            $n = (int)($dc['nodes'] ?? 0);
+            $a = (int)($dc['active'] ?? 0);
+            $totalNodes += $n;
+            $activeNodes += $a;
+            $regions[] = [
+                'region'       => (string)($dc['region'] ?? 'global'),
+                'nodes'        => $n,
+                'active'       => $a,
+                'total_blocks' => (int)($dc['total_blocks'] ?? 0),
+            ];
+        }
+        return [
+            'privacy_mode'       => 'anonymous_aggregate_only',
+            'protected_servers'  => max($totalNodes, (int)($stats['connected_nodes'] ?? 0)),
+            'active_servers'     => $activeNodes,
+            'active_blacklisted' => (int)($stats['active_blacklisted'] ?? 0),
+            'total_blocks'       => (int)($stats['total_blocks'] ?? 0),
+            'regions'            => $regions,
+            'generated_at'       => gmdate('Y-m-d\TH:i:s\Z'),
+        ];
+    }
 }

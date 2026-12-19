@@ -38,9 +38,10 @@ jobs:
           TRAPGUARD_CONFIG_DIR="$PWD/config" perl -Ilib bin/trapguardd --check
           TRAPGUARD_CONFIG_DIR="$PWD/config" perl -Ilib bin/trapguard-ctl audit-rules
 
-      - name: Run full Perl TAP test harness
+      - name: Run full Perl TAP test harness & bounded-memory leak check
         run: |
           prove -lv t/
+          perl scripts/memory-leak-check.pl 4000
 
       - name: Verify reproducible SBOM generation & integration JSON validity
         run: |
@@ -103,3 +104,6 @@ jobs:
             if (!str_contains($filtered, "/.env") || str_contains($filtered, "/foo")) { exit(5); }
             echo "PHP Store.php v6.4 runtime tests PASSED\n";
           '
+          php t/php_store_smoke.php
+          curl -fsSL -o /tmp/phpunit.phar https://phar.phpunit.de/phpunit-10.phar
+          php /tmp/phpunit.phar -c phpunit.xml

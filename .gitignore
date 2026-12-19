@@ -19,3 +19,5 @@ ui_secret
 *.bak
 *.swp
 *~
+integrations/native/tg_fastlog
+integrations/ebpf/tg_af_xdp_adapter

@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 310" width="840" height="310" role="img" aria-label="TrapGuard Firewall 30-second quickstart demo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <style>
+      .t { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; }
+      .dim { fill: #94a3b8; }
+      .cmd { fill: #f8fafc; font-weight: 700; }
+      .ok  { fill: #34d399; }
+      .warn { fill: #fbbf24; }
+      .blk { fill: #fb7185; font-weight: 700; }
+      .cy  { fill: #38bdf8; }
+      @keyframes blink { 0%,49% { opacity: 1; } 50%,100% { opacity: 0; } }
+      @keyframes fade1 { 0%,10% { opacity: 0; } 15%,100% { opacity: 1; } }
+      @keyframes fade2 { 0%,28% { opacity: 0; } 33%,100% { opacity: 1; } }
+      @keyframes fade3 { 0%,46% { opacity: 0; } 51%,100% { opacity: 1; } }
+      @keyframes fade4 { 0%,65% { opacity: 0; } 70%,100% { opacity: 1; } }
+      .cur { animation: blink 1s infinite; fill: #34d399; }
+      .s1 { animation: fade1 8s infinite; }
+      .s2 { animation: fade2 8s infinite; }
+      .s3 { animation: fade3 8s infinite; }
+      .s4 { animation: fade4 8s infinite; }
+    </style>
+  </defs>
+  <rect width="840" height="310" rx="14" fill="url(#bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="0" y="0" width="840" height="36" rx="14" fill="#0f172a"/>
+  <circle cx="22" cy="18" r="6" fill="#ef4444"/>
+  <circle cx="42" cy="18" r="6" fill="#f59e0b"/>
+  <circle cx="62" cy="18" r="6" fill="#10b981"/>
+  <text x="420" y="23" text-anchor="middle" class="t dim">root@server — TrapGuard Firewall Quickstart (WHM · DirectAdmin · Standalone)</text>
+
+  <text x="24" y="68" class="t ok">$</text>
+  <text x="40" y="68" class="t cmd">curl -fsSL https://trapguardfirewall.com/install.sh | sudo bash</text>
+
+  <g class="s1">
+    <text x="24" y="98" class="t cy">[detect]</text>
+    <text x="102" y="98" class="t dim">Panel: cPanel/WHM · Firewall: CSF (active) · Logs: 4,096 domlogs discovered</text>
+    <text x="24" y="120" class="t ok">[safe]</text>
+    <text x="102" y="120" class="t dim">Auto-whitelisted server IPs, Cloudflare, Googlebot, Bingbot &amp; ACME validators</text>
+  </g>
+
+  <g class="s2">
+    <text x="24" y="150" class="t ok">[ready]</text>
+    <text x="102" y="150" class="t cmd">trapguardd v7.7.0 active (18.4 MiB RSS · ShmRing IPC · 776 zero-FP rules)</text>
+  </g>
+
+  <g class="s3">
+    <text x="24" y="184" class="t warn">[detect]</text>
+    <text x="102" y="184" class="t dim">45.9.20.44 → GET /.env HTTP/1.1 404 (rule: env-secrets · MITRE T1552.001)</text>
+    <text x="24" y="206" class="t blk">[BLOCK]</text>
+    <text x="102" y="206" class="t cmd">csf -td 45.9.20.44 86400 "TrapGuard: /.env"  (blocked in 1.4 ms)</text>
+  </g>
+
+  <g class="s4">
+    <text x="24" y="238" class="t cy">[portal]</text>
+    <text x="102" y="238" class="t dim">WHM Plugin: /cgi/trapguard/index.cgi · Global Feeds: trapguardfirewall.com</text>
+    <text x="24" y="274" class="t ok">$</text>
+    <text x="40" y="274" class="t cmd">trapguard-ctl status --json</text>
+    <rect x="262" y="261" width="8" height="15" class="cur"/>
+  </g>
+</svg>

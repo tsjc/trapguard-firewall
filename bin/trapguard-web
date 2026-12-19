@@ -13,6 +13,7 @@ use File::Spec ();
 
 use TrapGuard::Config ();
 use TrapGuard::Honeypot ();
+use TrapGuard::ShmRing ();
 use TrapGuard::UI ();
 
 # TrapGuard standalone web dashboard.
@@ -254,6 +255,21 @@ sub serve_client {
     my @extra_headers;
     if ($auth_source eq 'query' || $auth_source eq 'body') {
         push @extra_headers, "Set-Cookie: tg_session=$token; Path=/; HttpOnly; SameSite=Strict$sec_attr";
+    }
+
+    if ($path eq '/api/ipc-ring') {
+        my $ring = TrapGuard::ShmRing->new(data_dir => $paths->{data_dir});
+        my $qp   = TrapGuard::UI::parse_query_string($req->{query});
+        my $lim  = int($qp->{limit} || 50);
+        $lim = 1 if $lim < 1;
+        $lim = 256 if $lim > 256;
+        my $json = TrapGuard::Config::json_codec(0)->encode({
+            ok     => JSON::PP::true,
+            stats  => $ring->stats(),
+            events => $ring->read_latest($lim),
+        });
+        http_response($client, 200, 'application/json; charset=utf-8', $json, \@extra_headers);
+        return;
     }
 
     if ($path !~ m{\A/(?:index\.cgi)?\z}) {

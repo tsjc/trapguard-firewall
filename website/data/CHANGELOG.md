@@ -1,5 +1,17 @@
 # Changelog
 
+## v7.7.0 — 2026-12-19 ("Zero-Allocation Parser, ShmRing IPC, Native/XDP/mmap Accelerators, RUM Telemetry & Full QA Matrix")
+
+### Core Performance, IPC & Native/Kernel Accelerators
+- **Binary Shared-Memory IPC Ring Buffer (`lib/TrapGuard/ShmRing.pm`, `Daemon.pm`, `bin/trapguard-web`):** Added fixed-slot binary IPC ring buffer (`/dev/shm/trapguard-ipc.ring` on Linux tmpfs, fallback to `$data_dir/ipc.ring`) with symlink refusal, monotonic sequence wrap-around, and authenticated `/api/ipc-ring` endpoint for microsecond live event streaming without JSON file reparsing.
+- **Zero-Allocation Hot-Loop Parser (`lib/TrapGuard/LogParser.pm`, `Daemon.pm`):** Added `parse_line_into($line, $source_path, $scratch_hash)` reusing a persistent scratch hashref with `index()`/`substr()` splitting on the Apache/NGINX common/combined fast path, wired directly into `Daemon::process_line`.
+- **Zero-Copy `mmap` & Native C / AF_XDP Accelerators (`lib/TrapGuard/LogWatcher.pm`, `integrations/native/tg_fastlog.c`, `integrations/ebpf/tg_af_xdp_adapter.c`):** Added optional `Sys::Mmap` chunk reader (`read_mmap_chunk`) with `sysread` fallback, optional Linux `splice()`/`io_uring` C log reader (`tg_fastlog.c`), AF_XDP/DPDK interval-merging drop-table adapter (`tg_af_xdp_adapter.c`), `make native` target, reproducible XDP benchmark harness (`scripts/xdp-benchmark.sh`), and `docs/XDP_BENCHMARK_REPORT.md`.
+
+### Public Portal Telemetry, Testing, DAST & Visual Showcases
+- **Core Web Vitals RUM & Opt-In Anonymous Global Telemetry (`website/lib/Store.php`, `website/index.php`, `website/lib/PortalViews.php`):** Added privacy-safe `POST`/`GET /api/rum` P75 Core Web Vitals ingestion (LCP/CLS/INP/TTFB) with CSP-nonce beacon, `GET /api/telemetry-map` anonymous regional protection aggregates (zero server IPs/hostnames exposed), and live telemetry cards on `/status`.
+- **Full QA, Timing-Resistance, Memory-Leak & CI Automation:** Added PHPUnit suite (`phpunit.xml`, `tests/php/StoreAndEndpointsTest.php`), bounded-memory/RSS leak checker (`scripts/memory-leak-check.pl`), Welch's t-test timing-attack resistance checks (`t/54_v77_perf_ipc_timing_leak.t`), containerized cPanel/DirectAdmin idempotency QA matrix (`.github/workflows/panel-qa-matrix.yml`, `scripts/qa-panel-idempotency.sh`), Lighthouse CI + Playwright cross-browser E2E + Nuclei/OWASP ZAP DAST workflow (`.github/workflows/dast-quality.yml`), and animated vector quickstart & live-attack-ticker showcases (`docs/assets/`).
+- **54 Automated TAP Test Suites + PHPUnit + Smoke Suite; 1,495 / 1,500 roadmap items completed (100% of engineering, security & CI items; 5 remaining items are external partner/channel listings).**
+
 ## v7.6.0 — 2026-12-16 ("CSP Nonces, Fleet Templates, Zero-Copy Ring Buffers, Chaos/Recall Tests & Edge Integrations")
 
 ### Core Performance, Hardening & Fleet Governance

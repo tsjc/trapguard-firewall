@@ -518,4 +518,60 @@ sub unpack_epoch_ring {
     return [ unpack('N*', $blob) ];
 }
 
+# Zero-copy memory-mapped (mmap) high-volume NVMe log chunk reader (#1040).
+# Uses Sys::Mmap when installed, falling back seamlessly to sysread() with zero dependencies.
+sub read_mmap_chunk {
+    my ($fh, $offset, $max_bytes) = @_;
+    return ('', 0, 'invalid') unless defined $fh;
+    my $off = int($offset || 0);
+    my $cap = int($max_bytes || 262144);
+    $cap = 4096 if $cap < 4096;
+    my @st = stat($fh);
+    return ('', 0, 'eof') unless @st && $st[7] > $off;
+    my $avail = $st[7] - $off;
+    my $len   = $avail < $cap ? $avail : $cap;
+
+    if (eval { require Sys::Mmap; 1 }) {
+        my $mapped = '';
+        my $ok = eval {
+            Sys::Mmap::mmap($mapped, $len, Sys::Mmap::PROT_READ(), Sys::Mmap::MAP_SHARED(), $fh, $off);
+            1;
+        };
+        if ($ok && defined $mapped && length($mapped) > 0) {
+            my $copy = substr($mapped, 0, $len);
+            eval { Sys::Mmap::munmap($mapped); };
+            return ($copy, length($copy), 'mmap');
+        }
+    }
+
+    seek($fh, $off, SEEK_SET);
+    my $buf = '';
+    my $n = sysread($fh, $buf, $len);
+    return ('', 0, 'eof') if !defined $n || $n <= 0;
+    return ($buf, $n, 'sysread_fallback');
+}
+
+# Detect available native zero-copy accelerators (tg_fastlog splice/io_uring & Sys::Mmap, #673, #1040)
+sub detect_native_accelerator {
+    my ($search_dirs) = @_;
+    my $has_mmap = eval { require Sys::Mmap; 1 } ? 1 : 0;
+    my $fastlog_bin = '';
+    my @dirs = ref($search_dirs) eq 'ARRAY'
+        ? @{$search_dirs}
+        : ('/usr/local/trapguard/bin', '/usr/local/bin', 'integrations/native');
+    for my $d (@dirs) {
+        my $cand = "$d/tg_fastlog";
+        if (-x $cand) {
+            $fastlog_bin = $cand;
+            last;
+        }
+    }
+    return {
+        mmap_available   => $has_mmap,
+        fastlog_bin      => $fastlog_bin,
+        splice_available => ($^O eq 'linux' && $fastlog_bin ne '') ? 1 : 0,
+        preferred_mode   => ($fastlog_bin ne '' ? 'tg_fastlog' : ($has_mmap ? 'sys_mmap' : 'sysread_ring')),
+    };
+}
+
 1;
