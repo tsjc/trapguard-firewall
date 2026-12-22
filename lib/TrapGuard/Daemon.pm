@@ -22,6 +22,10 @@ use TrapGuard::Honeypot ();
 use TrapGuard::Privacy ();
 use TrapGuard::BloomFilter ();
 use TrapGuard::ShmRing ();
+use TrapGuard::SemanticWAF ();
+use TrapGuard::Signals ();
+use TrapGuard::Labyrinth ();
+use TrapGuard::Blamer ();
 
 my %LOG_LEVELS = (
     debug => 10,
@@ -38,6 +42,7 @@ sub new {
         paths           => $paths,
         _banned_bloom   => TrapGuard::BloomFilter->new(bits => 131072, hashes => 4),
         foreground      => $opts{foreground} ? 1 : 0,
+        sos_mode        => $opts{sos_mode} ? 1 : 0,
         server_ip_files => $opts{server_ip_files},
         started_at      => int(time()),
         running         => 0,
@@ -736,7 +741,10 @@ sub mitre_for_rule {
     return 'T1110.004' if $t eq 'login_brute' || $t eq 'auth_spray' || $r =~ /login-brute|xmlrpc-brute|auth-spray/;
     return 'T1595.003' if $t eq 'burst_scan' || $t eq 'cross_domain_scan' || $t eq 'entropy_fuzz' || $t eq 'wp_plugin_enum' || $r =~ /burst-scan|entropy-fuzz/;
     return 'T1595.002' if $t eq 'user_agent' || $r =~ /\Aua:/;
-    return 'T1190'     if $t eq 'query' || $r =~ /query:|eval-stdin|_ignition|actuator|jndi|cve/;
+    return 'T1190'     if $t eq 'query' || $t eq 'semantic_waf' || $t eq 'api_sequence' || $r =~ /query:|eval-stdin|_ignition|actuator|jndi|cve|semantic-/;
+    return 'T1059'     if $r =~ /semantic-shell|semantic-php|webshell|blame-/;
+    return 'T1552'     if $t eq 'canary_token' || $r =~ /canary-token/;
+    return 'T1595.002' if $t eq 'ja4_cohort' || $t eq 'cross_tenant_campaign' || $t eq 'catchall_vhost';
     return 'T1552.001' if $r =~ /\.env|id_rsa|credentials|secret|kubeconfig|htpasswd|wp-config/;
     return 'T1498'     if $t eq 'slowloris_408' || $t eq 'wp_flood' || $r =~ /slowloris|wp-ajax-flood|wp-comment-flood/;
     return 'T1087'     if $t eq 'idor_enum' || $t eq 'graphql_abuse' || $r =~ /idor|graphql/;
@@ -925,6 +933,26 @@ sub load_all {
     for my $err (@{$self->{rules}->errors()}) {
         $self->log_msg('warn', "Rule warning: $err");
     }
+
+    my $sos_active = ($self->{sos_mode} || TrapGuard::Config::to_bool($cfg->{sos_mode})) ? 1 : 0;
+    $self->{_sos_active} = $sos_active;
+    $self->{semantic_waf} = TrapGuard::SemanticWAF->new(
+        mode                     => $sos_active ? 'strict' : ($cfg->{semantic_waf_mode} || 'balance'),
+        paranoia_level           => $sos_active ? 3 : int($cfg->{semantic_paranoia_level} || 2),
+        detection_paranoia_level => int($cfg->{semantic_detection_paranoia_level} || 3),
+        block_score              => $sos_active ? 45 : int($cfg->{semantic_block_score} || 60),
+    );
+    $self->{signals} ||= TrapGuard::Signals->new(
+        ja4_min_reqs       => int($cfg->{ja4_cohort_min_reqs} || 30),
+        ja4_4xx_pct        => int($cfg->{ja4_cohort_4xx_pct} || 85),
+        ja4_min_ips        => int($cfg->{ja4_cohort_min_ips} || 2),
+        tenant_domains_min => int($cfg->{cross_tenant_domain_threshold} || 5),
+        tenant_window_sec  => int($cfg->{cross_tenant_window_sec} || 60),
+        catchall_threshold => int($cfg->{catchall_probe_threshold} || 6),
+        catchall_window    => int($cfg->{catchall_window_sec} || 60),
+        seq_window_sec     => int($cfg->{api_sequence_window_sec} || 300),
+        seq_violation_min  => int($cfg->{api_sequence_violation_threshold} || 3),
+    );
 
     my $prev_cooldown = ($self->{fw} && ref($self->{fw}{_cooldown}) eq 'HASH')
         ? $self->{fw}{_cooldown}
@@ -2169,6 +2197,164 @@ sub process_line {
                 delete $self->{_ai_retry_loop}{$entry->{ip}};
                 $is_burst = 1;
                 $match = { rule => "ai-agent-retry-loop:${cnt}/45s", type => 'ai_agent_retry', path => $norm_path_pre, verdict_detail => "AI agent automation client hit $cnt failing paths in 45s" };
+            }
+        }
+
+        # 2ab. v8.0.0 Semantic AST/Tokenizer WAF with dual blocking vs shadow Paranoia Levels (#1601-#1620)
+        if (!$match && !$is_discovery_path && $self->{semantic_waf}
+            && TrapGuard::Config::to_bool($self->{config}{semantic_waf_enabled}))
+        {
+            my $raw_t = $entry->{target} // '';
+            my $q_idx = index($raw_t, '?');
+            my $q_str = $q_idx >= 0 ? substr($raw_t, $q_idx + 1) : '';
+            # Fast prefilter: only invoke semantic parser when query/path/UA contains attack syntax characters
+            if ($q_str ne '' || $raw_t =~ /[%'"<>;|&`\$()\{\}]/ || ($entry->{user_agent} // '') =~ /[\$\{\}<>'";|`]/) {
+                my $wres = $self->{semantic_waf}->analyze_request(
+                    method     => ($entry->{method} // 'GET'),
+                    path       => $norm_path_pre,
+                    query      => $q_str,
+                    user_agent => ($entry->{user_agent} // ''),
+                );
+                if ($wres->{blocked}) {
+                    $is_burst = 1;
+                    $match = {
+                        rule           => $wres->{top_rule} || 'semantic-waf-block',
+                        type           => 'semantic_waf',
+                        path           => $norm_path_pre,
+                        score          => $wres->{attack_score},
+                        verdict_detail => "Semantic WAF score=$wres->{attack_score} ($wres->{top_category})",
+                    };
+                } elsif ($wres->{shadow}) {
+                    $self->{semantic_shadow_hits} = int($self->{semantic_shadow_hits} || 0) + 1;
+                    $self->log_msg('debug', sprintf('SEMANTIC-SHADOW ip=%s score=%d rule=%s path=%s',
+                        $entry->{ip}, $wres->{attack_score}, ($wres->{top_rule} // 'shadow'), $norm_path_pre));
+                }
+            }
+        }
+
+        # 2ac. v8.0.0 Canary Token Exfiltration Tripwire (#1810)
+        if (!$match && TrapGuard::Config::to_bool($self->{config}{canary_tokens_enabled})) {
+            my $c_sec = $self->{config}{canary_secret} || $self->{config}{hmac_secret} || 'trapguard-default-canary';
+            my $probe = ($entry->{target} // '') . ' ' . ($entry->{user_agent} // '');
+            if (index($probe, 'TGCNRY_') >= 0 || index($probe, 'AKIATG') >= 0) {
+                my $chk = TrapGuard::Labyrinth::detect_canary_usage($probe, $c_sec, $entry->{domain} // 'default');
+                if ($chk->{detected}) {
+                    $is_burst = 1;
+                    $match = {
+                        rule           => 'canary-token-exfil:' . ($chk->{kind} // 'generic'),
+                        type           => 'canary_token',
+                        path           => $norm_path_pre,
+                        score          => 99,
+                        verdict_detail => 'Attacker replayed TrapGuard honey-canary credential token',
+                    };
+                }
+            }
+        }
+
+        # 2ad. v8.0.0 JA4 Inter-Request Signals Intelligence, Cross-Layer Consistency, Cross-Tenant, Catch-All & API Sequence (#1701-#1750)
+        if (!$match && !$is_discovery_path && $self->{signals}) {
+            if (TrapGuard::Config::to_bool($self->{config}{ja4_signals_enabled}) && ($entry->{ja4} // '') ne '') {
+                my $ja4_res = $self->{signals}->record_ja4_signal(
+                    ja4    => $entry->{ja4},
+                    ip     => $entry->{ip},
+                    status => ($entry->{status} || 0),
+                    path   => $norm_path_pre,
+                    now    => $now,
+                );
+                if ($ja4_res->{bot_cohort}) {
+                    $is_burst = 1;
+                    $match = {
+                        rule           => "ja4-bot-cohort:$ja4_res->{ja4}",
+                        type           => 'ja4_cohort',
+                        path           => $norm_path_pre,
+                        score          => 90,
+                        verdict_detail => "JA4 cohort $ja4_res->{ja4}: $ja4_res->{ratio_4xx_pct}% 4xx across $ja4_res->{reqs} reqs / $ja4_res->{ips} IPs",
+                    };
+                }
+            }
+            if (!$match && TrapGuard::Config::to_bool($self->{config}{fingerprint_consistency_enabled})
+                && (($entry->{ja4} // '') ne '' || ($entry->{ja4h} // '') ne '' || ($entry->{ja4t} // '') ne '' || defined $entry->{tcp_rtt_ms}))
+            {
+                my $fc = $self->{signals}->score_fingerprint_consistency(
+                    ja4        => $entry->{ja4},
+                    ja4h       => $entry->{ja4h},
+                    ja4t       => $entry->{ja4t},
+                    user_agent => $entry->{user_agent},
+                    tcp_rtt_ms => $entry->{tcp_rtt_ms},
+                    app_rtt_ms => $entry->{app_rtt_ms},
+                );
+                if ($fc->{risk_delta} > 0) {
+                    # Weighted non-blocking risk signal (never hard-blocks on JA4T/RTT alone to avoid NAT/VPN FPs)
+                    my $r = $self->{signals}->add_risk_signal($entry->{ip}, $fc->{risk_delta}, join(',', @{$fc->{reasons}}), $now);
+                    if ($r->{score} >= 85 && ($entry->{status} || 0) >= 400) {
+                        $is_burst = 1;
+                        $match = {
+                            rule           => "fp-consistency-risk:$r->{score}",
+                            type           => 'fp_consistency',
+                            path           => $norm_path_pre,
+                            score          => $r->{score},
+                            verdict_detail => 'Cumulative fingerprint/RTT risk score=' . $r->{score},
+                        };
+                    }
+                }
+            }
+            if (!$match && TrapGuard::Config::to_bool($self->{config}{cross_tenant_campaign_enabled})
+                && defined $entry->{domain} && $entry->{domain} ne '' && $entry->{domain} ne 'unknown'
+                && ($entry->{status} || 0) >= 400)
+            {
+                my $ct = $self->{signals}->record_cross_tenant(
+                    ip     => $entry->{ip},
+                    domain => $entry->{domain},
+                    path   => $norm_path_pre,
+                    now    => $now,
+                );
+                if ($ct->{triggered}) {
+                    $is_burst = 1;
+                    $match = {
+                        rule           => "cross-tenant-campaign:$ct->{domains}-domains",
+                        type           => 'cross_tenant_campaign',
+                        path           => $norm_path_pre,
+                        score          => 92,
+                        verdict_detail => "Probed $norm_path_pre across $ct->{domains} unrelated tenant domains",
+                    };
+                }
+            }
+            if (!$match && TrapGuard::Config::to_bool($self->{config}{catchall_vhost_escalation_enabled})
+                && $entry->{vhost_catchall})
+            {
+                my $ca = $self->{signals}->record_catchall_probe(
+                    ip   => $entry->{ip},
+                    host => ($entry->{domain} // 'catchall'),
+                    now  => $now,
+                );
+                if ($ca->{triggered}) {
+                    $is_burst = 1;
+                    $match = {
+                        rule           => "catchall-vhost-probe:$ca->{count}/60s",
+                        type           => 'catchall_vhost',
+                        path           => $norm_path_pre,
+                        score          => 88,
+                        verdict_detail => "Raw-IP / unknown-Host catch-all probing ($ca->{count} hits)",
+                    };
+                }
+            }
+            if (!$match && TrapGuard::Config::to_bool($self->{config}{api_sequence_analytics_enabled})) {
+                my $sq = $self->{signals}->record_api_sequence(
+                    ip     => $entry->{ip},
+                    method => ($entry->{method} // 'GET'),
+                    path   => $norm_path_pre,
+                    now    => $now,
+                );
+                if ($sq->{triggered}) {
+                    $is_burst = 1;
+                    $match = {
+                        rule           => "api-sequence-bypass:$sq->{violations}",
+                        type           => 'api_sequence',
+                        path           => $norm_path_pre,
+                        score          => 86,
+                        verdict_detail => "Stateful API flow bypass ($sq->{violations} direct step skips)",
+                    };
+                }
             }
         }
 

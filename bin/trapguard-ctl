@@ -2927,6 +2927,136 @@ if ($cmd eq 'c2-audit') {
     exit 0;
 }
 
+if ($cmd eq 'waf-test') {
+    require TrapGuard::SemanticWAF;
+    my ($method, $ua, $mode, $pl, $dpl, $as_json) = ('GET', '', 'balance', 2, 3, 0);
+    GetOptionsFromArray(\@ARGV,
+        'method=s' => \$method,
+        'ua=s'     => \$ua,
+        'mode=s'   => \$mode,
+        'pl=i'     => \$pl,
+        'dpl=i'    => \$dpl,
+        'json'     => \$as_json,
+    );
+    my $uri = shift @ARGV // '';
+    die "Usage: trapguard-ctl waf-test <uri> [--method GET] [--ua STR] [--mode balance|strict|audit] [--pl 2] [--dpl 3] [--json]\n" if $uri eq '';
+    my ($path, $query) = split /\?/, $uri, 2;
+    my $waf = TrapGuard::SemanticWAF->new(mode => $mode, paranoia_level => $pl, detection_paranoia_level => $dpl);
+    my $res = $waf->analyze_request(method => $method, path => $path, query => ($query // ''), user_agent => $ua);
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+    } else {
+        printf "SemanticWAF verdict: %s (score=%d, mode=%s, PL=%d, DPL=%d)\n",
+            uc($res->{action}), $res->{attack_score}, $res->{mode}, $res->{paranoia_level}, $res->{detection_paranoia_level};
+        for my $f (@{$res->{findings}}) {
+            printf "  [%s] %s (%s) weight=%d PL=%d: %s\n",
+                ($f->{shadow_only} ? 'SHADOW' : 'BLOCK'), $f->{rule}, $f->{category}, $f->{weight}, $f->{pl}, $f->{detail};
+        }
+    }
+    exit($res->{blocked} ? 2 : 0);
+}
+
+if ($cmd eq 'blame') {
+    require TrapGuard::Blamer;
+    my ($logs_csv, $win, $as_json) = ('', 60, 0);
+    GetOptionsFromArray(\@ARGV, 'logs=s' => \$logs_csv, 'window=i' => \$win, 'json' => \$as_json);
+    my $file = shift @ARGV // '';
+    die "Usage: trapguard-ctl blame <file> [--logs f1,f2] [--window 60] [--json]\n" if $file eq '';
+    my @logs = grep { length $_ } split /,/, $logs_csv;
+    my $res  = TrapGuard::Blamer::blame_file($file, log_files => \@logs, window_sec => $win);
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+    } else {
+        my $fa = $res->{file} || {};
+        printf "File: %s | verdict=%s (score=%d)\n", $file, ($fa->{verdict} // 'unknown'), int($fa->{score} || 0);
+        if (my $top = $res->{primary_suspect}) {
+            printf "Top Suspect: IP=%s method=%s target=%s confidence=%d delta=%ds\n",
+                $top->{ip}, $top->{method}, $top->{target}, $top->{confidence}, $top->{delta_sec};
+        } else {
+            print "Top Suspect: none correlated in access logs\n";
+        }
+        if ($res->{virtual_patch}) {
+            printf "Suggested Virtual Patch: %s\n", $res->{virtual_patch};
+        }
+    }
+    exit(0);
+}
+
+if ($cmd eq 'osm-check') {
+    require TrapGuard::Blamer;
+    my ($per_min, $per_hr, $as_json) = (60, 500, 0);
+    GetOptionsFromArray(\@ARGV, 'per-min=i' => \$per_min, 'per-hour=i' => \$per_hr, 'json' => \$as_json);
+    my $log = shift @ARGV // '/var/log/exim_mainlog';
+    my $res = TrapGuard::Blamer::evaluate_mail_log($log, per_minute_limit => $per_min, per_hour_limit => $per_hr);
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+    } else {
+        my $alerts = $res->{alerts} || [];
+        printf "Outgoing Spam Monitor: parsed=%d alerts=%d\n", int($res->{parsed_events} || 0), scalar(@{$alerts});
+        for my $a (@{$alerts}) {
+            printf "  [ALERT] actor=%s window=%s count=%d limit=%d\n",
+                $a->{actor}, $a->{window}, $a->{count}, $a->{limit};
+        }
+    }
+    exit(@{$res->{alerts} || []} ? 2 : 0);
+}
+
+if ($cmd eq 'cms-inventory') {
+    require TrapGuard::Blamer;
+    my $as_json = 0;
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $root = shift @ARGV // '/home';
+    my $inv  = TrapGuard::Blamer::inventory_webroot($root);
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($inv);
+    } else {
+        my $cms = $inv->{cms} || [];
+        printf "Discovered %d CMS/framework(s) in %s:\n", scalar(@{$cms}), $root;
+        for my $c (@{$cms}) {
+            printf "  - %-14s v%s\n", $c->{name}, $c->{version};
+        }
+    }
+    exit 0;
+}
+
+if ($cmd eq 'labyrinth-preview') {
+    require TrapGuard::Labyrinth;
+    my ($seed, $canary_env, $domain) = ('preview-seed', 0, 'example.com');
+    GetOptionsFromArray(\@ARGV, 'seed=s' => \$seed, 'canary-env' => \$canary_env, 'domain=s' => \$domain);
+    if ($canary_env) {
+        print TrapGuard::Labyrinth::render_canary_env('preview-secret', $domain, '/_tg_lab');
+    } else {
+        print TrapGuard::Labyrinth::render_labyrinth_page(secret => $seed, path => '/tg-archive/preview', link_count => 6);
+    }
+    exit 0;
+}
+
+if ($cmd eq 'uam-check') {
+    require TrapGuard::Labyrinth;
+    my ($method, $accept, $as_json) = ('GET', 'text/html', 0);
+    GetOptionsFromArray(\@ARGV, 'method=s' => \$method, 'accept=s' => \$accept, 'json' => \$as_json);
+    my $domain = shift @ARGV // '';
+    my $path   = shift @ARGV // '/';
+    die "Usage: trapguard-ctl uam-check <domain> <path> [--method GET] [--accept MIME] [--json]\n" if $domain eq '';
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $res = TrapGuard::Labyrinth::evaluate_uam(
+        enabled           => 1,
+        protected_domains => ($cfg->{uam_protected_domains} && @{$cfg->{uam_protected_domains}} ? $cfg->{uam_protected_domains} : [$domain]),
+        protected_paths   => ($cfg->{uam_protected_paths} || []),
+        domain            => $domain,
+        path              => $path,
+        method            => $method,
+        accept            => $accept,
+    );
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+    } else {
+        printf "UAM decision for %s%s (%s): action=%s status=%d reason=%s\n",
+            $domain, $path, $method, $res->{action}, $res->{status}, $res->{reason};
+    }
+    exit 0;
+}
+
 if ($cmd eq 'reload') {
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "$rmsg\n";
@@ -2990,6 +3120,12 @@ Diagnostics, Migration & Reporting:
   trapguard-ctl why-allowed <ip> | history <ip>     Explain IP protection or view local block history
   trapguard-ctl export-blocks [--format txt|csv|json|nginx|apache|nftables]
   trapguard-ctl benchmark [--lines N]               Benchmark LogParser + RuleEngine throughput
+  trapguard-ctl waf-test <uri> [--pl 2] [--json]    Test v8 Semantic AST WAF & shadow paranoia level
+  trapguard-ctl blame <file> [--logs f1,f2]         Post-exploit webshell/polyglot blame & virtual patch
+  trapguard-ctl osm-check [mail.log]                Outgoing Spam Monitor (Exim/Postfix CWD flood audit)
+  trapguard-ctl cms-inventory [webroot]             Auto-discover WordPress/Joomla/Drupal/Laravel/Magento
+  trapguard-ctl labyrinth-preview [--canary-env]    Preview SEO-safe AI Labyrinth maze or honey-canary .env
+  trapguard-ctl uam-check <domain> <path>           Preview scoped Under Attack Mode (ACME/API fail-open)
   trapguard-ctl metrics | bundle | detect | discover-logs [--apply] | validate | reload
 HELP
 exit($cmd eq 'help' || $cmd eq '-h' || $cmd eq '--help' ? 0 : 1);

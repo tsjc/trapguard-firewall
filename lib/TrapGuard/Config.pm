@@ -9,7 +9,7 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '7.7.0';
+our $VERSION = '8.0.0';
 
 # Strict JSON decode guard enforcing max payload size, control-char hygiene & max nesting depth (#873, #888)
 sub decode_json_safe {
@@ -286,6 +286,45 @@ sub defaults {
         ],
         max_history_entries    => 5000,
         log_level              => 'info',
+        # v8.0.0 Apex Active-Defense Edition settings
+        semantic_waf_enabled               => JSON::PP::true,
+        semantic_waf_mode                  => 'balance',
+        semantic_paranoia_level            => 2,
+        semantic_detection_paranoia_level  => 3,
+        semantic_block_score               => 60,
+        ja4_signals_enabled                => JSON::PP::true,
+        ja4_cohort_min_reqs                => 30,
+        ja4_cohort_4xx_pct                 => 85,
+        ja4_cohort_min_ips                 => 2,
+        cross_tenant_campaign_enabled      => JSON::PP::true,
+        cross_tenant_domain_threshold      => 5,
+        cross_tenant_window_sec            => 60,
+        catchall_vhost_escalation_enabled  => JSON::PP::true,
+        catchall_probe_threshold           => 6,
+        catchall_window_sec                => 60,
+        api_sequence_analytics_enabled     => JSON::PP::true,
+        api_sequence_window_sec            => 300,
+        api_sequence_violation_threshold   => 3,
+        fingerprint_consistency_enabled    => JSON::PP::true,
+        labyrinth_enabled                  => JSON::PP::true,
+        labyrinth_prefix                   => '/_tg_lab',
+        canary_tokens_enabled              => JSON::PP::true,
+        canary_secret                      => '',
+        tarpit_enabled                     => JSON::PP::false,
+        uam_enabled                        => JSON::PP::false,
+        uam_protected_domains              => [],
+        uam_protected_paths                => [],
+        uam_difficulty_bits                => 18,
+        blamer_enabled                     => JSON::PP::true,
+        blamer_window_sec                  => 60,
+        osm_enabled                        => JSON::PP::true,
+        osm_per_minute_limit               => 60,
+        osm_per_hour_limit                 => 500,
+        osm_allow_cwd_prefixes             => [],
+        sos_mode                           => JSON::PP::false,
+        csf_overflow_nftables_enabled      => JSON::PP::true,
+        csf_deny_soft_limit                => 4800,
+        self_compromise_canary_enabled     => JSON::PP::true,
     };
 }
 

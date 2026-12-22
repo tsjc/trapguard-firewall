@@ -6196,4 +6196,212 @@ final class Store
             'generated_at'       => gmdate('Y-m-d\TH:i:s\Z'),
         ];
     }
+
+    /**
+     * v8.0.0 Predictive Threat Forecast Blocklist (#2201):
+     * Ranks active & rising attackers by multi-node velocity, recency, hit intensity & proxy/Tor signals
+     * so fleet servers can preemptively block imminent campaigns before arrival.
+     */
+    public function getThreatForecast(int $limit = 500, int $minScore = 55): array
+    {
+        $limit = max(1, min(5000, $limit));
+        $minScore = max(1, min(100, $minScore));
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $now = time();
+        $subnetCounts = [];
+        foreach ($bl as $ip => $rec) {
+            if (!is_array($rec)) continue;
+            if (($rec['status'] ?? '') === 'unbanned') continue;
+            if (preg_match('/^(\d+\.\d+\.\d+)\.\d+$/', (string)$ip, $m)) {
+                $subnetCounts[$m[1]] = ($subnetCounts[$m[1]] ?? 0) + 1;
+            }
+        }
+        $items = [];
+        foreach ($bl as $ip => $rec) {
+            if (!is_array($rec)) continue;
+            $status = (string)($rec['status'] ?? '');
+            if ($status === 'unbanned') continue;
+            [$prot] = $this->isProtectedIp((string)$ip, '', null, true);
+            if ($prot) continue;
+
+            $hits  = max(1, (int)($rec['hit_count'] ?? 1));
+            $nodes = is_array($rec['nodes'] ?? null) ? count($rec['nodes']) : 1;
+            $last  = (int)($rec['last_ts'] ?? $rec['first_ts'] ?? 0);
+            $ageH  = $last > 0 ? max(0.0, ($now - $last) / 3600.0) : 72.0;
+
+            $score = ($status === 'blocked') ? 45 : 30;
+            $score += min(25, $nodes * 12);
+            $score += min(20, (int)round(log($hits + 1, 2) * 5));
+            if ($ageH <= 1.0)      $score += 18;
+            elseif ($ageH <= 6.0)  $score += 12;
+            elseif ($ageH <= 24.0) $score += 6;
+            elseif ($ageH > 72.0)  $score -= 15;
+
+            $subDensity = 0;
+            if (preg_match('/^(\d+\.\d+\.\d+)\.\d+$/', (string)$ip, $m)) {
+                $subDensity = (int)($subnetCounts[$m[1]] ?? 0);
+                if ($subDensity >= 3) $score += min(15, $subDensity * 3);
+            }
+            if (!empty($rec['is_proxy']) || !empty($rec['is_tor'])) $score += 10;
+            $score = max(1, min(99, $score));
+            if ($score < $minScore) continue;
+
+            $items[] = [
+                'ip'             => (string)$ip,
+                'forecast_score' => $score,
+                'status'         => $status,
+                'nodes'          => $nodes,
+                'hits'           => $hits,
+                'subnet_peers'   => $subDensity,
+                'age_hours'      => round($ageH, 2),
+                'country'        => (string)($rec['country'] ?? ''),
+                'asn'            => (string)($rec['asn'] ?? ''),
+                'last_rule'      => (string)($rec['last_rule'] ?? $rec['rule'] ?? ''),
+            ];
+        }
+        usort($items, static function (array $a, array $b): int {
+            return ($b['forecast_score'] <=> $a['forecast_score'])
+                ?: ($b['nodes'] <=> $a['nodes'])
+                ?: ($b['hits'] <=> $a['hits']);
+        });
+        $items = array_slice($items, 0, $limit);
+        return [
+            'generated_at' => gmdate('Y-m-d\TH:i:s\Z'),
+            'count'        => count($items),
+            'min_score'    => $minScore,
+            'items'        => $items,
+        ];
+    }
+
+    /**
+     * v8.0.0 "Am I Attacking?" Fleet Self-Compromise Canary (#2202):
+     * Detects whether any registered fleet server's IP appears in active attack reports
+     * from peer servers, indicating outbound bot/webshell compromise.
+     */
+    public function checkSelfCompromise(): array
+    {
+        $nodes = $this->readJsonHash($this->nodesFile);
+        $bl    = $this->readJsonHash($this->blacklistFile);
+        $alerts = [];
+        $checked = 0;
+        foreach ($nodes as $nodeName => $nd) {
+            if (!is_array($nd)) continue;
+            $ips = [];
+            foreach (['ip', 'last_ip', 'public_ip'] as $k) {
+                $v = trim((string)($nd[$k] ?? ''));
+                if ($v !== '' && filter_var($v, FILTER_VALIDATE_IP)) {
+                    $ips[$v] = true;
+                }
+            }
+            foreach (array_keys($ips) as $nip) {
+                $checked++;
+                if (!isset($bl[$nip]) || !is_array($bl[$nip])) continue;
+                $rec = $bl[$nip];
+                $st = (string)($rec['status'] ?? '');
+                if ($st === 'unbanned') continue;
+                $reporters = is_array($rec['nodes'] ?? null) ? array_keys($rec['nodes']) : [];
+                $otherReporters = array_values(array_filter($reporters, static fn($r) => (string)$r !== (string)$nodeName));
+                $alerts[] = [
+                    'node'            => (string)$nodeName,
+                    'ip'              => $nip,
+                    'status'          => $st,
+                    'hit_count'       => (int)($rec['hit_count'] ?? 0),
+                    'last_rule'       => (string)($rec['last_rule'] ?? $rec['rule'] ?? ''),
+                    'reported_by'     => $otherReporters ?: $reporters,
+                    'severity'        => count($otherReporters) > 0 ? 'critical' : 'warning',
+                    'recommendation'  => 'Investigate outbound web-worker/PHP processes immediately via trapguard-ctl c2-audit & osm-check.',
+                ];
+            }
+        }
+        return [
+            'ok'               => true,
+            'checked_node_ips' => $checked,
+            'compromised_cnt'  => count($alerts),
+            'alerts'           => $alerts,
+            'generated_at'     => gmdate('Y-m-d\TH:i:s\Z'),
+        ];
+    }
+
+    /**
+     * v8.0.0 Explainable CTI Decision Breakdown (#2203):
+     * Returns transparent per-IP verdict, signal weights, protection immunity & appeal path.
+     */
+    public function explainIpDecision(string $ip): array
+    {
+        $ip = trim($ip);
+        if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+            return ['ok' => false, 'error' => 'Invalid IP address'];
+        }
+        [$prot, $protReason] = $this->isProtectedIp($ip, '', null, true);
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $rec = is_array($bl[$ip] ?? null) ? $bl[$ip] : null;
+        $signals = [];
+        $score = 0;
+
+        if ($prot) {
+            $signals[] = ['signal' => 'protected_infrastructure', 'weight' => -100, 'detail' => (string)$protReason];
+            return [
+                'ok'          => true,
+                'ip'          => $ip,
+                'verdict'     => 'allow_protected',
+                'risk_score'  => 0,
+                'signals'     => $signals,
+                'appeal_url'  => null,
+                'explained_at'=> gmdate('Y-m-d\TH:i:s\Z'),
+            ];
+        }
+
+        if ($rec) {
+            $st = (string)($rec['status'] ?? 'pending');
+            $hits = (int)($rec['hit_count'] ?? 0);
+            $nodes = is_array($rec['nodes'] ?? null) ? count($rec['nodes']) : 1;
+            if ($st === 'blocked') {
+                $score += 55;
+                $signals[] = ['signal' => 'active_blacklist', 'weight' => 55, 'detail' => 'Confirmed malicious probes on TrapGuard fleet'];
+            } elseif ($st === 'pending') {
+                $score += 25;
+                $signals[] = ['signal' => 'pending_quorum', 'weight' => 25, 'detail' => 'Observed suspicious activity awaiting multi-node quorum'];
+            }
+            if ($nodes > 1) {
+                $w = min(25, $nodes * 8);
+                $score += $w;
+                $signals[] = ['signal' => 'multi_node_corroboration', 'weight' => $w, 'detail' => "Reported independently by $nodes fleet servers"];
+            }
+            if ($hits > 1) {
+                $w = min(15, (int)round(log($hits + 1, 2) * 3));
+                $score += $w;
+                $signals[] = ['signal' => 'repeat_volume', 'weight' => $w, 'detail' => "$hits total exploit/scanner hits recorded"];
+            }
+            if (!empty($rec['is_proxy'])) {
+                $score += 10;
+                $signals[] = ['signal' => 'verified_open_proxy', 'weight' => 10, 'detail' => 'Observed acting as an open proxy/relay'];
+            }
+            if (!empty($rec['is_tor'])) {
+                $score += 5;
+                $signals[] = ['signal' => 'tor_exit', 'weight' => 5, 'detail' => 'Known Tor exit node'];
+            }
+            $score = min(99, $score);
+            $verdict = ($st === 'blocked') ? 'block' : (($st === 'unbanned') ? 'unbanned' : 'monitor');
+        } else {
+            $verdict = 'clean';
+            $signals[] = ['signal' => 'no_incidents', 'weight' => 0, 'detail' => 'No active malicious sightings in TrapGuard CTI'];
+        }
+
+        return [
+            'ok'          => true,
+            'ip'          => $ip,
+            'verdict'     => $verdict,
+            'risk_score'  => $score,
+            'record'      => $rec ? [
+                'status'    => (string)($rec['status'] ?? ''),
+                'hit_count' => (int)($rec['hit_count'] ?? 0),
+                'last_rule' => (string)($rec['last_rule'] ?? $rec['rule'] ?? ''),
+                'country'   => (string)($rec['country'] ?? ''),
+                'asn'       => (string)($rec['asn'] ?? ''),
+            ] : null,
+            'signals'     => $signals,
+            'appeal_url'  => ($verdict === 'block') ? ('/appeal?ip=' . rawurlencode($ip)) : null,
+            'explained_at'=> gmdate('Y-m-d\TH:i:s\Z'),
+        ];
+    }
 }

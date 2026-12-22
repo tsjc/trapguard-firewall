@@ -356,6 +356,18 @@ $assert(($gTel['privacy_mode'] ?? '') === 'anonymous_aggregate_only' && isset($g
 $stHtml = \TrapGuard\PortalViews::renderStatusPage($store, 'https://trapguardfirewall.com', 'TrapGuard');
 $assert(strpos($stHtml, 'Anonymous Global Fleet Telemetry') !== false && strpos($stHtml, 'Core Web Vitals (RUM P75)') !== false && strpos($stHtml, '/api/rum') !== false, 'PortalViews::renderStatusPage renders RUM P75 & Anonymous Global Telemetry cards');
 
+// v8.0.0 Predictive Threat Forecast (#2201), Fleet Self-Compromise Canary (#2202) & Explainable CTI (#2203)
+$fc = $store->getThreatForecast(100, 40);
+$assert(isset($fc['items']) && is_array($fc['items']) && isset($fc['generated_at']), 'Store::getThreatForecast returns ranked predictive threat items');
+$sc = $store->checkSelfCompromise();
+$assert(!empty($sc['ok']) && isset($sc['compromised_cnt']) && is_array($sc['alerts']), 'Store::checkSelfCompromise checks fleet nodes for outbound compromise');
+$expProt = $store->explainIpDecision('8.8.8.8');
+$assert(!empty($expProt['ok']) && ($expProt['verdict'] ?? '') === 'allow_protected' && ($expProt['risk_score'] ?? -1) === 0, 'Store::explainIpDecision explains protected infrastructure immunity');
+$expClean = $store->explainIpDecision('198.51.100.77');
+$assert(!empty($expClean['ok']) && ($expClean['verdict'] ?? '') === 'clean' && is_array($expClean['signals']), 'Store::explainIpDecision explains clean IP with transparent signals');
+$expBad = $store->explainIpDecision('not-an-ip');
+$assert(empty($expBad['ok']), 'Store::explainIpDecision rejects invalid IP input');
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }

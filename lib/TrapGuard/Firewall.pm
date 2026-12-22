@@ -321,10 +321,16 @@ sub new {
         iptables_state_file => File::Spec->catfile(
             ($opts{data_dir} || TrapGuard::Config::default_paths()->{data_dir}), 'iptables_state.json'),
         max_history_entries => $cfg->{max_history_entries} || 5000,
+        csf_overflow_nftables_enabled => defined $cfg->{csf_overflow_nftables_enabled}
+            ? (TrapGuard::Config::to_bool($cfg->{csf_overflow_nftables_enabled}) ? 1 : 0)
+            : 1,
+        csf_deny_soft_limit => int($cfg->{csf_deny_soft_limit} || 4800),
+        (defined $opts{csf_deny_file} ? (csf_deny_file => $opts{csf_deny_file}) : ()),
         logger              => $opts{logger} || \&_log2,
         _cooldown           => {},
         _ipt_expiry         => {},
         _writes_since_trim  => 0,
+        _overflow_spills    => 0,
     }, $class;
 
     $self->_load_iptables_state();
@@ -819,6 +825,14 @@ sub _csf_deny_has_ip {
     return $self->{_csf_deny_cache}{$ip} ? 1 : 0;
 }
 
+sub csf_deny_count {
+    my ($self) = @_;
+    $self->_csf_deny_has_ip('0.0.0.0');
+    return ref($self->{_csf_deny_cache}) eq 'HASH' ? scalar(keys %{$self->{_csf_deny_cache}}) : 0;
+}
+
+sub overflow_spill_count { return int($_[0]->{_overflow_spills} || 0); }
+
 sub _ban_csf {
     my ($self, $ip, $ban_mode, $comment, $args) = @_;
     $args ||= {};
@@ -826,6 +840,18 @@ sub _ban_csf {
     # Fast-path: skip spawning slow `/usr/sbin/csf -d` when IP is already permanently in csf.deny
     if ($ban_mode eq 'permanent' && $self->_csf_deny_has_ip($ip)) {
         return (1, 'already_blocked', $ban_mode, 'Already present in csf.deny (cached)');
+    }
+
+    # v8.0.0 CSF DENY_IP_LIMIT overflow spill-over into native nftables set (#1501)
+    if ($self->{csf_overflow_nftables_enabled} && defined $self->{nft_bin} && $self->{csf_deny_soft_limit} > 0) {
+        my $cnt = $self->csf_deny_count();
+        if ($cnt >= $self->{csf_deny_soft_limit}) {
+            my ($ok, $st, $act, $msg) = $self->_ban_nftables($ip, $ban_mode);
+            if ($ok) {
+                $self->{_overflow_spills}++;
+                return ($ok, $st, $act, "spilled to nftables (csf.deny=$cnt >= $self->{csf_deny_soft_limit}): $msg");
+            }
+        }
     }
 
     my $csf = TrapGuard::CSF->new(

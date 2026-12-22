@@ -1716,6 +1716,33 @@ if ($path === '/api/telemetry-map') {
     sendJson(200, ['ok' => true, 'telemetry' => $store->getGlobalAnonymousTelemetry()], true);
 }
 
+// v8.0.0 Predictive Threat Forecast Blocklist API & Plain-Text Feed (#2201)
+if ($path === '/api/threat-forecast') {
+    $lim = max(1, min(5000, (int)($_GET['limit'] ?? 500)));
+    $min = max(1, min(100, (int)($_GET['min_score'] ?? 55)));
+    sendJson(200, ['ok' => true, 'forecast' => $store->getThreatForecast($lim, $min)], true);
+}
+if ($path === '/feeds/forecast.txt') {
+    $fc = $store->getThreatForecast(2000, 60);
+    $lines = ["# TrapGuard v8.0.0 Predictive Threat Forecast Blocklist", "# Generated: " . $fc['generated_at'] . " | Count: " . $fc['count']];
+    foreach ($fc['items'] as $it) {
+        $lines[] = $it['ip'];
+    }
+    sendCachedBody('text/plain; charset=utf-8', implode("\n", $lines) . "\n", 180, true);
+}
+
+// v8.0.0 "Am I Attacking?" Fleet Self-Compromise Canary (#2202)
+if ($path === '/api/self-compromise') {
+    sendJson(200, $store->checkSelfCompromise(), true);
+}
+
+// v8.0.0 Explainable CTI Decision Breakdown (#2203)
+if ($path === '/api/explain') {
+    $ipQ = trim((string)($_GET['ip'] ?? ''));
+    $exp = $store->explainIpDecision($ipQ);
+    sendJson(!empty($exp['ok']) ? 200 : 400, $exp, !empty($exp['ok']));
+}
+
 // Multi-node push config template preview (#390, #752)
 if ($path === '/api/push-template') {
     $grp = trim((string)($_GET['group'] ?? 'default'));

@@ -330,10 +330,19 @@ sub _parse_json_line {
     my $dom = _clean_vhost($req->{host} // $obj->{host} // $obj->{ClientRequestHost} // $obj->{server_name} // $obj->{RequestHost} // '');
     $dom = infer_domain_from_path($source_path) if $dom eq '';
 
-    my $ja3 = lc($obj->{ja3} // $obj->{ssl_ja3} // $obj->{tls_ja3} // $obj->{ClientRequestJA3} // '');
-    my $ja4 = lc($obj->{ja4} // $obj->{ssl_ja4} // $obj->{tls_ja4} // $obj->{ClientRequestJA4} // '');
-    $ja3 = '' unless $ja3 =~ /\A[0-9a-f]{32}\z/;
-    $ja4 = '' unless $ja4 =~ /\A[a-z0-9_]{10,64}\z/;
+    my $ja3  = lc($obj->{ja3}  // $obj->{ssl_ja3}  // $obj->{tls_ja3}  // $obj->{ClientRequestJA3}  // '');
+    my $ja4  = lc($obj->{ja4}  // $obj->{ssl_ja4}  // $obj->{tls_ja4}  // $obj->{ClientRequestJA4}  // '');
+    my $ja4h = lc($obj->{ja4h} // $obj->{http_ja4h} // $obj->{ClientRequestJA4H} // '');
+    my $ja4t = lc($obj->{ja4t} // $obj->{tcp_ja4t}  // $obj->{ClientRequestJA4T} // '');
+    $ja3  = '' unless $ja3  =~ /\A[0-9a-f]{32}\z/;
+    $ja4  = '' unless $ja4  =~ /\A[a-z0-9_]{10,64}\z/;
+    $ja4h = '' unless $ja4h =~ /\A[a-z0-9_]{8,64}\z/;
+    $ja4t = '' unless $ja4t =~ /\A[0-9_\-]{5,64}\z/;
+    my $tcp_rtt = defined $obj->{tcp_rtt_ms} ? ($obj->{tcp_rtt_ms} + 0) : undef;
+    my $app_rtt = defined $obj->{app_rtt_ms} ? ($obj->{app_rtt_ms} + 0) : undef;
+    my $catchall = $obj->{vhost_catchall} ? 1 : 0;
+    my $sig_input = $obj->{signature_input} // $obj->{'http_signature_input'} // '';
+    my $sig_agent = $obj->{signature_agent} // $obj->{'http_signature_agent'} // '';
 
     return {
         ip         => $ip,
@@ -344,8 +353,15 @@ sub _parse_json_line {
         protocol   => ($req->{proto} // $obj->{ClientRequestProtocol} // $obj->{RequestProtocol} // 'HTTP/1.1'),
         status     => $status,
         user_agent => $ua,
-        ($ja3 ne '' ? (ja3 => $ja3) : ()),
-        ($ja4 ne '' ? (ja4 => $ja4) : ()),
+        ($ja3  ne '' ? (ja3  => $ja3)  : ()),
+        ($ja4  ne '' ? (ja4  => $ja4)  : ()),
+        ($ja4h ne '' ? (ja4h => $ja4h) : ()),
+        ($ja4t ne '' ? (ja4t => $ja4t) : ()),
+        (defined $tcp_rtt ? (tcp_rtt_ms => $tcp_rtt) : ()),
+        (defined $app_rtt ? (app_rtt_ms => $app_rtt) : ()),
+        ($catchall ? (vhost_catchall => 1) : ()),
+        ($sig_input ne '' ? (signature_input => $sig_input) : ()),
+        ($sig_agent ne '' ? (signature_agent => $sig_agent) : ()),
         source     => defined $source_path ? $source_path : '',
     };
 }
@@ -455,7 +471,7 @@ sub parse_line_into {
                                     my $bytes = 0;
                                     my $referer = '';
                                     my $ua = '';
-                                    my ($ja3, $ja4, $dur) = ('', '', undef);
+                                    my ($ja3, $ja4, $ja4h, $ja4t, $dur, $tcp_rtt, $app_rtt) = ('', '', '', '', undef, undef, undef);
                                     if ($st_sp > 0) {
                                         my $after_st = substr($tail, $st_sp + 1);
                                         my $bsp = index($after_st, ' ');
@@ -466,9 +482,13 @@ sub parse_line_into {
                                                 ($referer, $ua) = ($1, $2);
                                                 $ua =~ s/\\"/"/g if index($ua, '\\"') >= 0;
                                             }
-                                            $ja3 = lc($1) if index($after_st, 'ja3=') >= 0 && $after_st =~ /\bja3=([0-9a-fA-F]{32})\b/i;
-                                            $ja4 = lc($1) if index($after_st, 'ja4=') >= 0 && $after_st =~ /\bja4=([a-z0-9_]{10,64})\b/i;
-                                            $dur = $1 + 0 if $after_st =~ /\b(?:rt|request_time|duration)=([0-9]+(?:\.[0-9]+)?)\b/i;
+                                            $ja3  = lc($1) if index($after_st, 'ja3=')  >= 0 && $after_st =~ /\bja3=([0-9a-fA-F]{32})\b/i;
+                                            $ja4  = lc($1) if index($after_st, 'ja4=')  >= 0 && $after_st =~ /\bja4=([a-z0-9_]{10,64})\b/i;
+                                            $ja4h = lc($1) if index($after_st, 'ja4h=') >= 0 && $after_st =~ /\bja4h=([a-z0-9_]{8,64})\b/i;
+                                            $ja4t = lc($1) if index($after_st, 'ja4t=') >= 0 && $after_st =~ /\bja4t=([0-9_\-]{5,64})\b/i;
+                                            $dur     = $1 + 0 if $after_st =~ /\b(?:rt|request_time|duration)=([0-9]+(?:\.[0-9]+)?)\b/i;
+                                            $tcp_rtt = $1 + 0 if index($after_st, 'tcp_rtt=') >= 0 && $after_st =~ /\btcp_rtt=([0-9]+(?:\.[0-9]+)?)\b/i;
+                                            $app_rtt = $1 + 0 if index($after_st, 'app_rtt=') >= 0 && $after_st =~ /\bapp_rtt=([0-9]+(?:\.[0-9]+)?)\b/i;
                                         }
                                     }
                                     my $domain;
@@ -495,9 +515,13 @@ sub parse_line_into {
                                         user_agent => $ua,
                                         source     => defined $source_path ? $source_path : '',
                                     );
-                                    $out->{ja3} = $ja3 if $ja3 ne '';
-                                    $out->{ja4} = $ja4 if $ja4 ne '';
-                                    $out->{duration_sec} = $dur if defined $dur;
+                                    $out->{ja3}  = $ja3  if $ja3  ne '';
+                                    $out->{ja4}  = $ja4  if $ja4  ne '';
+                                    $out->{ja4h} = $ja4h if $ja4h ne '';
+                                    $out->{ja4t} = $ja4t if $ja4t ne '';
+                                    $out->{duration_sec} = $dur     if defined $dur;
+                                    $out->{tcp_rtt_ms}   = $tcp_rtt if defined $tcp_rtt;
+                                    $out->{app_rtt_ms}   = $app_rtt if defined $app_rtt;
                                     return $out;
                                 }
                             }

@@ -9,11 +9,11 @@
 [![TrapGuard CI](https://github.com/tsjc/trapguard-firewall/actions/workflows/ci.yml/badge.svg)](https://github.com/tsjc/trapguard-firewall/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/Perl%205-Zero%20CPAN%20Dependencies-blue.svg)](#one-installer-for-everything)
-[![Rules](https://img.shields.io/badge/Curated%20Rules-776%20Active%20%2B%2056%20Exclusions-rose.svg)](config/rules.conf)
+[![Rules](https://img.shields.io/badge/Curated%20Rules-817%20Active%20%2B%2056%20Exclusions-rose.svg)](config/rules.conf)
 [![Throughput](https://img.shields.io/badge/Throughput-33%2C000%2B%20lines%2Fsec-orange.svg)](#zero-risk-evaluation--cli)
 [![Website](https://img.shields.io/badge/Live%20Threat%20Portal-trapguardfirewall.com-0f172a.svg)](https://trapguardfirewall.com/)
 
-[**Live Website & Blocklist**](https://trapguardfirewall.com/) · [**One-Line Install**](https://trapguardfirewall.com/install) · [**Master Rules & Playground**](https://trapguardfirewall.com/rules) · [**API & Feeds**](https://trapguardfirewall.com/feeds) · [**1,500-Item Roadmap**](ROADMAP_1500_IMPROVEMENTS.md)
+[**Live Website & Blocklist**](https://trapguardfirewall.com/) · [**One-Line Install**](https://trapguardfirewall.com/install) · [**Master Rules & Playground**](https://trapguardfirewall.com/rules) · [**API & Feeds**](https://trapguardfirewall.com/feeds) · [**1,500-Item Roadmap**](ROADMAP_1500_IMPROVEMENTS.md) · [**v8.0+ Next-Gen 1,000-Item Blueprint**](ROADMAP_2500_IMPROVEMENTS.md)
 
 </div>
 
