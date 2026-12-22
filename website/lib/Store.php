@@ -953,27 +953,66 @@ final class Store
             return [true, 'cloudflare_edge'];
         }
         // Check dynamically synced official Cloudflare + Search/AI Bot CIDRs (daily cron)
-        static $syncedCache = null;
-        static $syncedMtime = -1;
+        // Indexed by IPv4 first-octet bucket for O(1) lookup across 3,000+ CIDRs.
+        static $syncedIndex = [];
         $syncFile = $this->dataDir . '/synced_whitelists.json';
         if (is_file($syncFile)) {
             $mt = (int)@filemtime($syncFile);
-            if ($syncedCache === null || $mt !== $syncedMtime) {
+            if (!isset($syncedIndex[$syncFile]) || $syncedIndex[$syncFile]['mt'] !== $mt) {
                 $d = $this->readJsonHash($syncFile);
-                $syncedCache = is_array($d['cidrs'] ?? null) ? $d['cidrs'] : [];
-                $syncedMtime = $mt;
+                $rawCidrs = is_array($d['cidrs'] ?? null) ? $d['cidrs'] : [];
+                $v4Buckets = [];
+                $v4Wide = [];
+                $v6List = [];
+                foreach ($rawCidrs as $sc) {
+                    if (!is_string($sc) || $sc === '') continue;
+                    if (str_contains($sc, ':')) {
+                        $v6List[] = $sc;
+                    } elseif (preg_match('/^(\d+)\.\d+\.\d+\.\d+(?:\/(\d+))?$/', $sc, $mm)) {
+                        $prefix = isset($mm[2]) && $mm[2] !== '' ? (int)$mm[2] : 32;
+                        if ($prefix >= 8) {
+                            $v4Buckets[(int)$mm[1]][] = $sc;
+                        } else {
+                            $v4Wide[] = $sc;
+                        }
+                    } else {
+                        $v4Wide[] = $sc;
+                    }
+                }
+                $syncedIndex[$syncFile] = ['mt' => $mt, 'v4' => $v4Buckets, 'v4w' => $v4Wide, 'v6' => $v6List];
             }
-            foreach ($syncedCache as $sc) {
-                if (is_string($sc) && self::ipInCidr($ip, $sc)) {
-                    return [true, "synced_official_whitelist:$sc"];
+            $idx = $syncedIndex[$syncFile];
+            if (str_contains($ip, ':')) {
+                foreach ($idx['v6'] as $sc) {
+                    if (self::ipInCidr($ip, $sc)) return [true, "synced_official_whitelist:$sc"];
+                }
+            } else {
+                $dot = strpos($ip, '.');
+                $firstOctet = $dot !== false ? (int)substr($ip, 0, $dot) : -1;
+                foreach ($idx['v4'][$firstOctet] ?? [] as $sc) {
+                    if (self::ipInCidr($ip, $sc)) return [true, "synced_official_whitelist:$sc"];
+                }
+                foreach ($idx['v4w'] as $sc) {
+                    if (self::ipInCidr($ip, $sc)) return [true, "synced_official_whitelist:$sc"];
                 }
             }
         }
-        if (is_file($this->allowlistFile)) {
-            $lines = @file($this->allowlistFile, FILE_IGNORE_NEW_LINES) ?: [];
-            foreach ($lines as $raw) {
-                $line = trim((string)preg_replace('/#.*$/', '', $raw));
-                if ($line !== '' && self::ipInCidr($ip, $line)) {
+        static $allowCache = [];
+        $alFile = $this->allowlistFile;
+        clearstatcache(true, $alFile);
+        if (is_file($alFile)) {
+            $alSig = ((int)@filemtime($alFile)) . ':' . ((int)@filesize($alFile));
+            if (!isset($allowCache[$alFile]) || $allowCache[$alFile]['sig'] !== $alSig) {
+                $parsed = [];
+                $lines = @file($alFile, FILE_IGNORE_NEW_LINES) ?: [];
+                foreach ($lines as $raw) {
+                    $line = trim((string)preg_replace('/#.*$/', '', $raw));
+                    if ($line !== '') $parsed[] = $line;
+                }
+                $allowCache[$alFile] = ['sig' => $alSig, 'lines' => $parsed];
+            }
+            foreach ($allowCache[$alFile]['lines'] as $line) {
+                if (self::ipInCidr($ip, $line)) {
                     return [true, "master_allowlist:$line"];
                 }
             }
@@ -6221,8 +6260,6 @@ final class Store
             if (!is_array($rec)) continue;
             $status = (string)($rec['status'] ?? '');
             if ($status === 'unbanned') continue;
-            [$prot] = $this->isProtectedIp((string)$ip, '', null, true);
-            if ($prot) continue;
 
             $hits  = max(1, (int)($rec['hit_count'] ?? 1));
             $nodes = is_array($rec['nodes'] ?? null) ? count($rec['nodes']) : 1;
@@ -6245,6 +6282,9 @@ final class Store
             if (!empty($rec['is_proxy']) || !empty($rec['is_tor'])) $score += 10;
             $score = max(1, min(99, $score));
             if ($score < $minScore) continue;
+
+            [$prot] = $this->isProtectedIp((string)$ip, '', null, true);
+            if ($prot) continue;
 
             $items[] = [
                 'ip'             => (string)$ip,
