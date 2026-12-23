@@ -1743,6 +1743,61 @@ if ($path === '/api/explain') {
     sendJson(!empty($exp['ok']) ? 200 : 400, $exp, !empty($exp['ok']));
 }
 
+// v8.1.0 Delta Blocklist Feed (#2006)
+if ($path === '/feeds/blocklist.delta') {
+    $since = max(0, (int)($_GET['since'] ?? 0));
+    $delta = $store->getDeltaFeed($since);
+    if (($_GET['format'] ?? '') === 'json') {
+        sendJson(200, $delta, true);
+    }
+    $lines = ["# TrapGuard v8.1.0 Delta Feed | since=$since | cursor=" . $delta['cursor']];
+    foreach ($delta['added'] as $ip)   $lines[] = "+$ip";
+    foreach ($delta['removed'] as $ip) $lines[] = "-$ip";
+    sendCachedBody('text/plain; charset=utf-8', implode("\n", $lines) . "\n", 60, true);
+}
+
+// v8.1.0 Score-Tiered Blocklist Feeds (#2007)
+if ($path === '/feeds/blocklist-critical.txt' || $path === '/feeds/blocklist-high.txt') {
+    $tier = ($path === '/feeds/blocklist-critical.txt') ? 'critical' : 'high';
+    $tf = $store->getTieredFeed($tier, 3000);
+    $lines = ["# TrapGuard v8.1.0 Tiered Blocklist ($tier) | count=" . $tf['count']];
+    foreach ($tf['items'] as $it) $lines[] = $it['ip'];
+    sendCachedBody('text/plain; charset=utf-8', implode("\n", $lines) . "\n", 180, true);
+}
+
+// v8.1.0 Vendor-Native Edge Feeds (#2009)
+if ($path === '/feeds/nftables.nft' || $path === '/feeds/nginx-deny.conf' || $path === '/feeds/mikrotik.rsc') {
+    $fmt = match ($path) {
+        '/feeds/nginx-deny.conf' => 'nginx',
+        '/feeds/mikrotik.rsc'    => 'mikrotik',
+        default                  => 'nftables',
+    };
+    sendCachedBody('text/plain; charset=utf-8', $store->exportVendorFeed($fmt, 3000), 180, true);
+}
+
+// v8.1.0 STIX 2.1, OCSF v1.3, ASN Scorecard, Trending CVEs & IP History (#2015, #2018, #2021, #2023, #2025)
+if ($path === '/api/stix') {
+    $lim = max(1, min(1000, (int)($_GET['limit'] ?? 250)));
+    sendJson(200, $store->exportStixBundle($lim), true);
+}
+if ($path === '/api/ocsf') {
+    $lim = max(1, min(1000, (int)($_GET['limit'] ?? 200)));
+    sendJson(200, $store->exportOcsfEvents($lim), true);
+}
+if ($path === '/api/asn-scorecard') {
+    $lim = max(1, min(200, (int)($_GET['limit'] ?? 50)));
+    sendJson(200, $store->getAsnScorecard($lim), true);
+}
+if ($path === '/api/trending-cves') {
+    $lim = max(1, min(100, (int)($_GET['limit'] ?? 30)));
+    sendJson(200, $store->getTrendingCves($lim), true);
+}
+if ($path === '/api/ip-history') {
+    $ipQ = trim((string)($_GET['ip'] ?? ''));
+    $res = $store->getIpHistory($ipQ);
+    sendJson(!empty($res['ok']) ? 200 : 400, $res, !empty($res['ok']));
+}
+
 // Multi-node push config template preview (#390, #752)
 if ($path === '/api/push-template') {
     $grp = trim((string)($_GET['group'] ?? 'default'));
@@ -1756,6 +1811,11 @@ if (in_array($path, ['/es', '/de', '/fr', '/ar'], true)) {
 
 if ($path === '/status' || $path === '/stats') {
     echo PortalViews::renderStatusPage($store, $pubUrl, $siteName);
+    exit;
+}
+
+if ($path === '/cves') {
+    echo PortalViews::renderCvesPage($store, $pubUrl, $siteName);
     exit;
 }
 

@@ -1,0 +1,64 @@
+#!/usr/bin/env perl
+# TrapGuard v8.1.0 Bounded-Memory Loopback Deception, AI Labyrinth & Slow-Drip Tarpit Responder (#1825, #1830)
+# Listens ONLY on 127.0.0.1 (never public interfaces — preserves trapguardd zero-listening-ports guarantee!).
+# Designed to sit behind Nginx/Apache/LiteSpeed reverse proxy for trapped hostile scrapers.
+use strict;
+use warnings;
+use FindBin;
+use lib "$FindBin::Bin/../lib";
+use IO::Socket::INET;
+use Getopt::Long qw(GetOptions);
+use TrapGuard::Labyrinth;
+
+my ($host, $port, $max_conns, $prefix, $check) = ('127.0.0.1', 8977, 128, '/trapguard-labyrinth', 0);
+GetOptions(
+    'host=s'      => \$host,
+    'port=i'      => \$port,
+    'max-conns=i' => \$max_conns,
+    'prefix=s'    => \$prefix,
+    'check'       => \$check,
+) or die "Usage: $0 [--host 127.0.0.1] [--port 8977] [--max-conns 128] [--check]\n";
+
+die "Security policy: trapguard-tarpit may only bind to loopback (127.0.0.1 or ::1)\n"
+    unless $host eq '127.0.0.1' || $host eq '::1';
+
+if ($check) {
+    my $sample = TrapGuard::Labyrinth::render_labyrinth_response(seed => 'selftest', depth => 2, prefix => $prefix, format => 'html');
+    print "trapguard-tarpit check OK (loopback=$host:$port max_conns=$max_conns sample_bytes=" . length($sample->{body}) . ")\n";
+    exit 0;
+}
+
+my $srv = IO::Socket::INET->new(
+    LocalAddr => $host,
+    LocalPort => $port,
+    Proto     => 'tcp',
+    Listen    => $max_conns,
+    ReuseAddr => 1,
+) or die "Failed to bind $host:$port: $!\n";
+
+$SIG{PIPE} = 'IGNORE';
+print "trapguard-tarpit listening on http://$host:$port$prefix (max_conns=$max_conns)\n";
+
+while (my $client = $srv->accept()) {
+    $client->timeout(5);
+    my $req = <$client> // '';
+    my ($path) = ($req =~ m{^[A-Z]+\s+(\S+)\s+HTTP/});
+    $path ||= $prefix;
+    my $fmt = ($path =~ /\.json\z/i) ? 'json' : ($path =~ /\.csv\z/i) ? 'csv' : ($path =~ /\.xml\z/i) ? 'xml' : 'html';
+    my ($depth) = ($path =~ m{/d(\d+)/});
+    $depth ||= 1;
+    my $res = TrapGuard::Labyrinth::render_labyrinth_response(
+        seed   => $path,
+        depth  => $depth,
+        prefix => $prefix,
+        format => $fmt,
+    );
+    my $body = $res->{body};
+    print $client "HTTP/1.1 $res->{status} OK\r\n"
+                . "Content-Type: $res->{content_type}\r\n"
+                . "Content-Length: " . length($body) . "\r\n"
+                . "X-Robots-Tag: noindex, nofollow, noarchive\r\n"
+                . "Connection: close\r\n\r\n"
+                . $body;
+    close $client;
+}

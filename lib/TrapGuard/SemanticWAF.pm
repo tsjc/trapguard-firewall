@@ -96,6 +96,12 @@ sub decode_payload {
         $s =~ s/&amp;/&/gi;
     }
 
+    # Unicode fullwidth ASCII homoglyph normalization (UTF-8 EF BC 81 .. EF BD 9E -> ASCII 0x21..0x7E) (#1609)
+    if (index($s, "\xef\xbc") >= 0 || index($s, "\xef\xbd") >= 0) {
+        $s =~ s/\xef\xbc([\x81-\xbf])/chr(ord($1) - 0x60)/ge;
+        $s =~ s/\xef\xbd([\x80-\x9e])/chr(ord($1) - 0x20)/ge;
+    }
+
     $s =~ tr/\x00//d;
     return $s;
 }
@@ -419,14 +425,26 @@ sub analyze_request {
     my $raw = $extra ne '' ? ($target . "\n" . $extra) : $target;
     my $decoded = decode_payload($raw);
 
+    # CMS-aware false-positive exclusion profile (#1654)
+    my $cms_profile = lc($req{cms_profile} // $self->{cms_profile} // '');
+    my %skip_cats;
+    if ($cms_profile eq 'wordpress_editor' && $target =~ m{^/(?:wp-json/wp/v2/|wp-admin/post\.php)}) {
+        $skip_cats{xss} = 1; # Gutenberg/Elementor legitimately POST HTML markup
+    }
+    elsif ($cms_profile eq 'graphql_api' && $target =~ m{^/graphql\b}i) {
+        $skip_cats{graphql_introspection} = 1;
+    }
+
     my @all_hits;
     for my $chunk ($decoded, @{_extract_base64_fragments($target)}) {
         push @all_hits, @{analyze_sql($chunk)};
         push @all_hits, @{analyze_shell($chunk)};
         push @all_hits, @{analyze_php($chunk)};
         push @all_hits, @{analyze_nosql($chunk)};
-        push @all_hits, @{analyze_xss($chunk)};
+        push @all_hits, @{analyze_xss($chunk)} unless $skip_cats{xss};
         push @all_hits, @{analyze_ssti_xxe($chunk)};
+        push @all_hits, @{analyze_ssrf($chunk)};
+        push @all_hits, @{analyze_protocol_and_api($chunk, \%req, \%skip_cats)};
     }
 
     # Filter by detection_paranoia_level and compute continuous 1..99 score
@@ -460,6 +478,11 @@ sub analyze_request {
     my %cats = map { $_->{category} => 1 } (@blocking_hits, @shadow_hits);
     if (scalar(keys %cats) >= 2) {
         $score += 7;
+        $score = 99 if $score > 99;
+    }
+    # Context-aware endpoint sensitivity boost (#1653)
+    if ((@blocking_hits || @shadow_hits) && $target =~ m{^/(?:wp-admin|wp-login|admin|api/admin|checkout|graphql|oauth|v\d+/auth)}i) {
+        $score += 5;
         $score = 99 if $score > 99;
     }
 
@@ -556,10 +579,30 @@ sub inspect_file_content {
         $score += 35;
     }
 
-    # 5. SVG carrying inline <script> or onload/onerror event handlers
-    if ($ext eq 'svg' && $bytes =~ /(?:<\s*script\b|\bon(?:load|error|mouseover|click)\s*=)/i) {
+    # 5. SVG carrying inline <script>, javascript: href, or onload/onerror event handlers (#1638)
+    if ($ext eq 'svg' && $bytes =~ /(?:<\s*script\b|\bon(?:load|error|mouseover|click)\s*=|xlink:href\s*=\s*["']?\s*javascript:)/i) {
         push @reasons, 'svg-embedded-script';
         $score += 90;
+    }
+
+    # 6. PDF active exploit triggers (/JavaScript, /Launch, /OpenAction, /AA) (#1637)
+    if ($ext eq 'pdf' && $bytes =~ m{/(?:JavaScript|JS|Launch|OpenAction|RichMedia)\b}) {
+        push @reasons, 'pdf-active-script-action';
+        $score += 85;
+    }
+
+    # 7. Mach-O & Windows PE/MZ executables disguised as media/docs (#1640)
+    my $is_pe    = (substr($head, 0, 2) eq 'MZ');
+    my $is_macho = (substr($head, 0, 4) eq "\xcf\xfa\xed\xfe" || substr($head, 0, 4) eq "\xfe\xed\xfa\xcf");
+    if (($is_pe || $is_macho) && $ext =~ /\A(?:jpe?g|png|gif|webp|pdf|txt|css|js|html?|php|svg)\z/) {
+        push @reasons, ($is_pe ? "pe-binary-disguised-as-$ext" : "macho-binary-disguised-as-$ext");
+        $score += 95;
+    }
+
+    # 8. ZIP Slip path traversal entry inside PK archive bytes (#1639)
+    if ($ext =~ /\A(?:zip|docx|xlsx|pptx|jar|apk|epub)\z/ && substr($head, 0, 2) eq 'PK' && $bytes =~ m{(?:\.\./|\.\.\\)}) {
+        push @reasons, 'zip-slip-path-traversal';
+        $score += 92;
     }
 
     $score = 100 if $score > 100;
@@ -570,6 +613,211 @@ sub inspect_file_content {
         score      => $score,
         reasons    => \@reasons,
         ext        => $ext,
+    };
+}
+
+# SSRF Cloud Metadata & Loopback Obfuscation Analyzer (#1612)
+sub analyze_ssrf {
+    my ($input) = @_;
+    return [] unless defined $input && length($input) >= 7;
+    my @hits;
+    if ($input =~ /(?:169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|fd00:ec2::254|metadata\.google\.internal|metadata\.azure\.internal)/i) {
+        push @hits, { rule => 'semantic-ssrf-cloud-imds', category => 'ssrf', score => 96, pl => 1,
+                      detail => 'Cloud IMDS metadata SSRF target detected' };
+    }
+    if ($input =~ /\b(?:gopher|dict|ldap|ldaps|tftp|netdoc):\/\/[^\s]{2,}/i
+        || $input =~ /file:\/\/\/(?:etc\/(?:passwd|shadow|hosts)|proc\/self\/environ|windows\/win\.ini)/i) {
+        push @hits, { rule => 'semantic-ssrf-dangerous-scheme', category => 'ssrf', score => 92, pl => 1,
+                      detail => 'Dangerous internal URI scheme (gopher/dict/file) in parameter' };
+    }
+    if ($input =~ /https?:\/\/(?:0x7f000001|2130706433|0177\.0\.0\.1|\[::ffff:127\.0\.0\.1\]|127\.0\.0\.1:\d{2,5})/i) {
+        push @hits, { rule => 'semantic-ssrf-loopback-obfuscation', category => 'ssrf', score => 84, pl => 2,
+                      detail => 'Obfuscated loopback SSRF endpoint' };
+    }
+    return \@hits;
+}
+
+# Protocol, API, Auth & Framework Semantic Analyzer (#1613-#1626)
+sub analyze_protocol_and_api {
+    my ($input, $req, $skip) = @_;
+    return [] unless defined $input && length($input) >= 4;
+    $req  ||= {};
+    $skip ||= {};
+    my @hits;
+
+    # CRLF HTTP Response Splitting / Header Injection (#1613)
+    if ($input =~ /(?:%0d%0a|\r\n|\n)\s*(?:Set-Cookie|Location|Content-Length|Transfer-Encoding|X-Forwarded-For)\s*:/i) {
+        push @hits, { rule => 'semantic-crlf-header-injection', category => 'protocol', score => 92, pl => 1,
+                      detail => 'CRLF header injection / response splitting payload' };
+    }
+
+    # JavaScript Prototype Pollution (#1614)
+    if ($input =~ /(?:__proto__|constructor\s*(?:\[|\.)\s*["']?prototype|prototype\s*(?:\[|\.)\s*["']?(?:isAdmin|polluted|shell))/i) {
+        push @hits, { rule => 'semantic-prototype-pollution', category => 'api', score => 90, pl => 1,
+                      detail => 'JavaScript prototype pollution key (__proto__/constructor.prototype)' };
+    }
+
+    # Open Redirect in redirect/next/return_url params (#1615)
+    if ($input =~ /[?&](?:redirect|redirect_uri|next|return|return_url|url|goto|dest)=(?:https?:\/\/|\/\/|\/\\)[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/i) {
+        push @hits, { rule => 'semantic-open-redirect', category => 'redirect', score => 68, pl => 2,
+                      detail => 'External URL in redirect parameter' };
+    }
+
+    # JWT alg:none / jku / x5u tampering (#1617)
+    if ($input =~ /\b(eyJ[A-Za-z0-9_\-]{6,})\.eyJ[A-Za-z0-9_\-]{6,}\./) {
+        my $hdr_b64 = $1;
+        $hdr_b64 =~ tr/-_/+\//;
+        $hdr_b64 .= '=' x ((4 - length($hdr_b64) % 4) % 4);
+        my $hdr = eval { decode_base64($hdr_b64) } // '';
+        if ($hdr =~ /"alg"\s*:\s*"none"/i || $hdr =~ /"(?:jku|x5u)"\s*:\s*"https?:\/\//i) {
+            push @hits, { rule => 'semantic-jwt-tampering', category => 'auth', score => 95, pl => 1,
+                          detail => 'JWT alg:none or external jku/x5u header attack' };
+        }
+    }
+
+    # GraphQL Introspection & Alias-Batching DoS (#1618)
+    # Single introspection query is PL=3 (shadow-logged at default PL=2/DPL=3 so legitimate
+    # GraphQL tooling isn't solo-blocked while repeated bursts trigger Daemon's graphql-abuse).
+    if (!$skip->{graphql_introspection} && $input =~ /\b__schema\b|\b__type\s*\(/i) {
+        push @hits, { rule => 'semantic-graphql-introspection', category => 'api', score => 55, pl => 3,
+                      detail => 'GraphQL schema introspection probe' };
+    }
+    my @gql_aliases = ($input =~ /\b[a-zA-Z_]\w*\s*:\s*[a-zA-Z_]\w*\s*\(/g);
+    if (@gql_aliases >= 12) {
+        push @hits, { rule => 'semantic-graphql-alias-batching', category => 'api', score => 88, pl => 1,
+                      detail => 'GraphQL alias batching DoS (' . scalar(@gql_aliases) . ' aliases)' };
+    }
+
+    # HTTP Request Smuggling (CL.TE / TE.CL indicators) (#1619)
+    if ($input =~ /Transfer-Encoding\s*:\s*chunked/i && $input =~ /Content-Length\s*:\s*\d+/i) {
+        push @hits, { rule => 'semantic-http-smuggling-cl-te', category => 'protocol', score => 96, pl => 1,
+                      detail => 'Dual Content-Length and Transfer-Encoding smuggling payload' };
+    }
+
+    # LDAP & XPath Injection (#1620)
+    if ($input =~ /\)\(\|\(\w+=\*\)|'?\s+or\s+count\(\/\/\*|\/\*\[local-name\(\)/i) {
+        push @hits, { rule => 'semantic-ldap-xpath-injection', category => 'injection', score => 88, pl => 1,
+                      detail => 'LDAP filter or XPath axis injection syntax' };
+    }
+
+    # SpEL / OGNL / Python __mro__ / Ruby ERB RCE (#1621)
+    if ($input =~ /T\(java\.lang\.Runtime\)|#context\[|__class__\.__mro__|__subclasses__\s*\(\)|<%=\s*(?:system|`|IO\.popen)/i) {
+        push @hits, { rule => 'semantic-framework-rce-expr', category => 'rce', score => 97, pl => 1,
+                      detail => 'SpEL/OGNL/Python-MRO/ERB remote code execution expression' };
+    }
+
+    # Out-of-Band SQLi DNS/UNC exfiltration (#1624)
+    if ($input =~ /\b(?:xp_dirtree|UTL_HTTP\.REQUEST|UTL_INADDR\.GET_HOST_ADDRESS|LOAD_FILE\s*\(\s*['"]\\\\)/i) {
+        push @hits, { rule => 'semantic-sqli-oob-exfil', category => 'sqli', score => 95, pl => 1,
+                      detail => 'Out-of-band SQLi DNS/UNC exfiltration primitive' };
+    }
+
+    # Method-override & Cache-Poisoning header abuse (#1625, #1626)
+    my $hdrs = ref($req->{headers}) eq 'HASH' ? $req->{headers} : {};
+    for my $hk (keys %$hdrs) {
+        my $lk = lc($hk);
+        my $hv = $hdrs->{$hk} // '';
+        if ($lk eq 'x-http-method-override' && $hv =~ /\A(?:DELETE|PUT|PATCH|TRACE)\z/i
+            && uc($req->{method} // 'GET') eq 'GET')
+        {
+            push @hits, { rule => 'semantic-method-override-bypass', category => 'protocol', score => 82, pl => 1,
+                          detail => "GET request attempting $hk: $hv bypass" };
+        }
+        if (($lk eq 'x-original-url' || $lk eq 'x-rewrite-url') && $hv =~ m{^/(?:admin|wp-admin|api/admin|internal)}i) {
+            push @hits, { rule => 'semantic-cache-acl-header-override', category => 'protocol', score => 90, pl => 1,
+                          detail => "Privilege bypass attempt via $hk: $hv" };
+        }
+    }
+
+    return \@hits;
+}
+
+# Export findings to SARIF v2.1.0 for GitHub Advanced Security / CI pipelines (#1669)
+sub to_sarif {
+    my ($records) = @_;
+    $records = [] unless ref($records) eq 'ARRAY';
+    my @results;
+    for my $r (@$records) {
+        next unless ref($r) eq 'HASH';
+        for my $f (@{ $r->{findings} || [] }) {
+            push @results, {
+                ruleId  => $f->{rule} // 'semantic-waf',
+                level   => (int($f->{score} // 0) >= 80 ? 'error' : 'warning'),
+                message => { text => ($f->{detail} // $f->{rule} // 'Semantic WAF finding') },
+                properties => {
+                    category => $f->{category} // 'waf',
+                    score    => int($f->{score} // 0),
+                    pl       => int($f->{pl} // 1),
+                    target   => $r->{target} // '',
+                },
+            };
+        }
+    }
+    return {
+        '$schema' => 'https://json.schemastore.org/sarif-2.1.0.json',
+        version   => '2.1.0',
+        runs      => [{
+            tool    => { driver => { name => 'TrapGuard SemanticWAF', version => '8.1.0' } },
+            results => \@results,
+        }],
+    };
+}
+
+# Shadow-mode Access Log Replay & DPL->PL Promotion Advisor (#1663, #1666)
+sub replay_access_log {
+    my ($self, $lines_or_path, %opts) = @_;
+    my $lines = [];
+    if (ref($lines_or_path) eq 'ARRAY') {
+        $lines = $lines_or_path;
+    } elsif (defined $lines_or_path && !ref($lines_or_path) && -r $lines_or_path) {
+        my $limit = int($opts{limit} || 50000);
+        if (open my $fh, '<', $lines_or_path) {
+            while (my $l = <$fh>) {
+                chomp $l;
+                push @$lines, $l;
+                last if @$lines >= $limit;
+            }
+            close $fh;
+        }
+    }
+    my ($total, $blocked, $shadow) = (0, 0, 0);
+    my (%rule_hits, %shadow_hits);
+
+    for my $line (@$lines) {
+        next unless defined $line && length $line;
+        $total++;
+        my ($method, $target) = ('GET', $line);
+        if ($line =~ /"([A-Z]{3,10})\s+(\S+)\s+HTTP\/[\d.]+"/) {
+            ($method, $target) = ($1, $2);
+        }
+        my $res = $self->analyze_request(method => $method, target => $target);
+        if ($res->{blocked}) {
+            $blocked++;
+            $rule_hits{ $_->{rule} }++ for @{ $res->{blocking_hits} || [] };
+        }
+        if ($res->{shadow}) {
+            $shadow++;
+            $shadow_hits{ $_->{rule} }++ for @{ $res->{shadow_hits} || [] };
+        }
+    }
+
+    my @promote;
+    for my $r (sort { $shadow_hits{$b} <=> $shadow_hits{$a} } keys %shadow_hits) {
+        my $rate = $total > 0 ? ($shadow_hits{$r} / $total) : 0;
+        push @promote, {
+            rule          => $r,
+            shadow_hits   => $shadow_hits{$r},
+            hit_rate_pct  => sprintf('%.3f', $rate * 100) + 0,
+            recommendation => ($rate < 0.01 ? 'SAFE_TO_PROMOTE_TO_BLOCKING' : 'REVIEW_FOR_FP_FIRST'),
+        };
+    }
+
+    return {
+        total_requests      => $total,
+        blocked_requests    => $blocked,
+        shadow_requests     => $shadow,
+        blocking_rule_hits  => \%rule_hits,
+        promotion_candidates => \@promote,
     };
 }
 

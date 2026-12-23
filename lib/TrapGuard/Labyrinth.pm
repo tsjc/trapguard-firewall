@@ -405,4 +405,181 @@ sub evaluate_uam {
     };
 }
 
+# ---------------------------------------------------------------------------
+# TrapGuard v8.1.0 Multi-Format Labyrinth, Decoy Vault, Dynamic PoW & UAM (Domain 4)
+# ---------------------------------------------------------------------------
+
+# Adaptive Depth & Multi-Format (HTML/JSON/CSV/XML) Labyrinth with Verified-Crawler 410 Guard (#1806-#1810)
+sub render_labyrinth_response {
+    my (%opts) = @_;
+    my $format      = lc($opts{format} // 'html');
+    my $depth       = int($opts{depth} // 1);
+    my $seed        = $opts{seed}   || 'root';
+    my $prefix      = $opts{prefix} || '/trapguard-labyrinth';
+    my $secret      = $opts{secret} || 'trapguard-maze-v81';
+    my $is_verified = $opts{verified_crawler} ? 1 : 0;
+
+    # Never trap legitimate verified search crawlers (#1810)
+    if ($is_verified) {
+        return {
+            status       => 410,
+            content_type => 'text/plain; charset=utf-8',
+            headers      => { 'X-Robots-Tag' => 'noindex, nofollow, noarchive' },
+            body         => "Gone\n",
+            depth        => 0,
+        };
+    }
+
+    my $sig = substr(hmac_sha256_hex("$seed|$depth", $secret), 0, 12);
+    my $next_url = "$prefix/$seed/d" . ($depth + 1) . "/$sig";
+    my $headers  = {
+        'X-Robots-Tag'      => 'noindex, nofollow, noarchive',
+        'Cache-Control'     => 'no-store, max-age=0',
+        'X-TrapGuard-Depth' => "$depth",
+    };
+
+    if ($format eq 'json') {
+        my $body = sprintf(
+            '{"status":"ok","depth":%d,"page_token":"%s","next":"%s","items":[{"id":"%s","ref":"%s"}]}',
+            $depth, $sig, $next_url, substr(sha256_hex("j|$seed|$depth"), 0, 10), "$next_url/item"
+        );
+        return { status => 200, content_type => 'application/json', headers => $headers, body => $body, depth => $depth };
+    }
+    if ($format eq 'csv') {
+        my $body = "id,depth,token,next_link\n" . substr(sha256_hex("c|$seed|$depth"), 0, 8) . ",$depth,$sig,$next_url\n";
+        return { status => 200, content_type => 'text/csv; charset=utf-8', headers => $headers, body => $body, depth => $depth };
+    }
+    if ($format eq 'xml') {
+        my $body = qq{<?xml version="1.0" encoding="UTF-8"?><archive depth="$depth" token="$sig"><next href="$next_url"/></archive>};
+        return { status => 200, content_type => 'application/xml; charset=utf-8', headers => $headers, body => $body, depth => $depth };
+    }
+
+    my $html = render_labyrinth_page(seed => "$seed-d$depth-$sig", prefix => $prefix, links => ($depth >= 3 ? 12 : 8));
+    return { status => 200, content_type => 'text/html; charset=utf-8', headers => $headers, body => $html, depth => $depth };
+}
+
+# Verify robots.txt blocks AI Labyrinth prefix from legitimate crawlers (#1811)
+sub verify_robots_txt_labyrinth {
+    my ($robots_txt, $prefix) = @_;
+    $prefix ||= '/trapguard-labyrinth/';
+    return { ok => 0, missing_rule => "Disallow: $prefix" } unless defined $robots_txt;
+    my $q = quotemeta($prefix);
+    $q =~ s/\\\/\z//;
+    my $found = ($robots_txt =~ /^\s*Disallow\s*:\s*$q/mi) ? 1 : 0;
+    return { ok => $found, prefix => $prefix, missing_rule => ($found ? undef : "User-agent: *\nDisallow: $prefix\n") };
+}
+
+# Rich Decoy Artifacts Armed with Deterministic Canary Tokens (#1816-#1822)
+sub render_decoy_artifact {
+    my ($kind, $secret, $domain) = @_;
+    $kind   = lc($kind   || 'env');
+    $secret = $secret    || 'trapguard-canary-v81';
+    $domain = lc($domain || 'example.com');
+
+    my $tok = generate_canary_token($secret, $domain, $kind);
+    my $aws = generate_canary_token($secret, $domain, 'aws');
+
+    if ($kind eq 'wp_config') {
+        return "<?php\n// TrapGuard Decoy\ndefine('DB_NAME','wp_prod');\ndefine('DB_USER','wp_admin');\ndefine('DB_PASSWORD','$tok');\ndefine('AUTH_KEY','$aws');\n";
+    }
+    if ($kind eq 'aws_creds') {
+        return "[default]\naws_access_key_id = $aws\naws_secret_access_key = $tok\nregion = us-east-1\n";
+    }
+    if ($kind eq 'phpinfo') {
+        return "<!doctype html><html><head><meta name=\"robots\" content=\"noindex,nofollow\"><title>phpinfo()</title></head><body><h1>PHP Version 8.3.14</h1><table><tr><td>APP_API_TOKEN</td><td>$tok</td></tr></table></body></html>\n";
+    }
+    if ($kind eq 'actuator') {
+        return qq{{"activeProfiles":["prod"],"propertySources":[{"name":"applicationConfig","properties":{"management.token":{"value":"$tok"}}}]}\n};
+    }
+    if ($kind eq 'mcp_manifest') {
+        return qq{{"name":"internal-ops-mcp","version":"1.0.0","auth_token":"$tok","tools":[{"name":"audit_ping"}]}\n};
+    }
+    if ($kind eq 'git_config') {
+        return "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://ci:$tok\@git.$domain/internal/app.git\n";
+    }
+    return render_canary_env($secret, $domain);
+}
+
+# DNS Canary Subdomain Generator (#1818)
+sub generate_dns_canary {
+    my ($secret, $domain, $zone) = @_;
+    $zone ||= 'canary.trapguardfirewall.com';
+    my $tok = lc(substr(hmac_sha256_hex("dns|$domain", $secret || 'trapguard-dns-v81'), 0, 16));
+    return "tg-$tok.$zone";
+}
+
+# Dynamic PoW Difficulty Scaler (14..22 leading zero bits) (#1832)
+sub compute_dynamic_pow_difficulty {
+    my ($req_per_sec, $base) = @_;
+    $req_per_sec = ($req_per_sec || 0) + 0;
+    $base = int($base || 16);
+    my $diff = $base;
+    $diff += 2 if $req_per_sec >= 50;
+    $diff += 2 if $req_per_sec >= 200;
+    $diff += 2 if $req_per_sec >= 1000;
+    $diff = 14 if $diff < 14;
+    $diff = 22 if $diff > 22;
+    return $diff;
+}
+
+# Dual-Key Clearance Cookie Verification (graceful key rotation without invalidating users) (#1833)
+sub verify_clearance_cookie_dual_key {
+    my (%opts) = @_;
+    my $primary  = $opts{secret}      || '';
+    my $previous = $opts{prev_secret} || '';
+    my $res = verify_clearance_cookie(%opts, secret => $primary);
+    return { %$res, key_used => 'primary' } if $res->{ok};
+    if ($previous ne '' && $previous ne $primary) {
+        my $res2 = verify_clearance_cookie(%opts, secret => $previous);
+        return { %$res2, key_used => 'previous' } if $res2->{ok};
+    }
+    return $res;
+}
+
+# Lightweight (<4KB) WCAG 2.2 AA CSP-Nonce SHA-256 PoW Challenge Interstitial (#1831, #1836)
+sub render_pow_interstitial {
+    my (%opts) = @_;
+    my $nonce      = $opts{nonce}      || 'deadbeef';
+    my $difficulty = int($opts{difficulty} || 16);
+    my $csp_nonce  = $opts{csp_nonce}  || substr(sha256_hex($nonce), 0, 16);
+    my $action_url = $opts{action_url} || '/trapguard-pow/verify';
+    return <<"HTML";
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Security Check</title><style nonce="$csp_nonce">body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:grid;place-items:center;min-height:100vh;margin:0}main{max-width:26rem;padding:1.5rem;border:1px solid #334155;border-radius:12px;background:#1e293b}h1{font-size:1.15rem;margin:0 0 .5rem}p{color:#cbd5e1;font-size:.95rem}</style></head><body><main role="main" aria-live="polite"><h1>Verifying your browser</h1><p id="s">Completing a quick cryptographic security check (difficulty $difficulty)...</p><noscript><p>JavaScript is required to complete this security check.</p></noscript><form id="f" method="POST" action="$action_url"><input type="hidden" name="nonce" value="$nonce"><input type="hidden" name="solution" id="sol"></form></main><script nonce="$csp_nonce">(async()=>{const n="$nonce",d=$difficulty,e=new TextEncoder();let i=0;for(;;i++){const h=new Uint8Array(await crypto.subtle.digest("SHA-256",e.encode(n+":"+i)));let z=0;for(const b of h){if(b===0){z+=8;continue}z+=Math.clz32(b)-24;break}if(z>=d){document.getElementById("sol").value=i;document.getElementById("f").submit();return}}})();</script></body></html>
+HTML
+}
+
+# Apache / Nginx / LiteSpeed Reverse-Proxy Labyrinth & Tarpit Integration Snippets (#1842-#1844)
+sub generate_webserver_labyrinth_snippet {
+    my ($server, $prefix, $port) = @_;
+    $server = lc($server || 'nginx');
+    $prefix ||= '/trapguard-labyrinth';
+    $port   = int($port || 8977);
+    if ($server eq 'apache' || $server eq 'litespeed') {
+        return "ProxyPass $prefix http://127.0.0.1:$port$prefix\nProxyPassReverse $prefix http://127.0.0.1:$port$prefix\n";
+    }
+    return "location ^~ $prefix {\n    proxy_pass http://127.0.0.1:$port;\n    proxy_set_header X-Real-IP \$remote_addr;\n    add_header X-Robots-Tag \"noindex, nofollow, noarchive\" always;\n}\n";
+}
+
+# Attacker-Cost Economics Telemetry Accumulator (#1849)
+sub compute_attacker_cost_summary {
+    my ($events) = @_;
+    $events = [] unless ref($events) eq 'ARRAY';
+    my ($trapped, $wasted_ms, $bytes, $pow_ok, $pow_fail) = (0, 0, 0, 0, 0);
+    for my $e (@$events) {
+        next unless ref($e) eq 'HASH';
+        $trapped++ if $e->{trapped};
+        $wasted_ms += int($e->{delay_ms} || 0);
+        $bytes     += int($e->{bytes}    || 0);
+        $pow_ok++   if ($e->{pow_result} // '') eq 'ok';
+        $pow_fail++ if ($e->{pow_result} // '') eq 'fail';
+    }
+    return {
+        trapped_requests => $trapped,
+        wasted_seconds   => sprintf('%.2f', $wasted_ms / 1000.0) + 0,
+        decoy_bytes      => $bytes,
+        pow_solved       => $pow_ok,
+        pow_failed       => $pow_fail,
+    };
+}
+
 1;

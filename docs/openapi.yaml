@@ -1,0 +1,107 @@
+openapi: 3.1.0
+info:
+  title: TrapGuard Firewall Master & CTI API
+  version: 8.1.0
+  description: Predictive threat intelligence, explainable CTI, delta & vendor-native blocklists, STIX 2.1, OCSF v1.3, and fleet health APIs.
+servers:
+  - url: https://trapguardfirewall.com
+paths:
+  /api/health:
+    get:
+      summary: Portal health check
+      responses:
+        '200': { description: Healthy }
+  /api/threat-forecast:
+    get:
+      summary: Predictive Threat Forecast Blocklist
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 500 }
+        - name: min_score
+          in: query
+          schema: { type: integer, default: 55 }
+      responses:
+        '200': { description: Ranked predictive threat indicators }
+  /api/self-compromise:
+    get:
+      summary: Fleet Self-Compromise Canary ("Am I Attacking?")
+      responses:
+        '200': { description: Fleet compromise status }
+  /api/explain:
+    get:
+      summary: Explainable CTI Decision Breakdown for an IP
+      parameters:
+        - name: ip
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Verdict, risk score, signal weights, and appeal path }
+  /api/stix:
+    get:
+      summary: STIX 2.1 Threat Intelligence Bundle
+      responses:
+        '200': { description: STIX 2.1 JSON bundle }
+  /api/ocsf:
+    get:
+      summary: OCSF v1.3.0 Network Activity Events
+      responses:
+        '200': { description: OCSF v1.3.0 event stream }
+  /api/asn-scorecard:
+    get:
+      summary: Top Hostile ASNs & Networks Scorecard
+      responses:
+        '200': { description: Ranked ASN hostility metrics }
+  /api/trending-cves:
+    get:
+      summary: Live Trending CVEs & Exploit Rules Leaderboard
+      responses:
+        '200': { description: Trending exploit signatures }
+  /api/ip-history:
+    get:
+      summary: IP Reputation History Timeline
+      parameters:
+        - name: ip
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Timeline of sightings and verdict }
+  /feeds/blocklist.delta:
+    get:
+      summary: Incremental +IP/-IP Delta Blocklist Feed
+      parameters:
+        - name: since
+          in: query
+          schema: { type: integer, default: 0 }
+        - name: format
+          in: query
+          schema: { type: string, enum: [text, json], default: text }
+      responses:
+        '200': { description: Delta feed }
+  /feeds/blocklist-critical.txt:
+    get:
+      summary: Critical-tier Blocklist Feed (score >= 85)
+      responses:
+        '200': { description: Plain-text IP list }
+  /feeds/blocklist-high.txt:
+    get:
+      summary: High-tier Blocklist Feed (score >= 65)
+      responses:
+        '200': { description: Plain-text IP list }
+  /feeds/nftables.nft:
+    get:
+      summary: Native nftables atomic set feed
+      responses:
+        '200': { description: nftables ruleset }
+  /feeds/nginx-deny.conf:
+    get:
+      summary: Native Nginx/OpenResty deny list
+      responses:
+        '200': { description: nginx deny directives }
+  /feeds/mikrotik.rsc:
+    get:
+      summary: MikroTik RouterOS address-list script
+      responses:
+        '200': { description: RouterOS script }

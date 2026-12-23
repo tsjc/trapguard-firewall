@@ -6444,4 +6444,318 @@ final class Store
             'explained_at'=> gmdate('Y-m-d\TH:i:s\Z'),
         ];
     }
+
+    /**
+     * v8.1.0 Incremental Delta Blocklist Feed (#2006):
+     * Returns +IP additions and -IP removals since a UNIX timestamp cursor.
+     */
+    public function getDeltaFeed(int $sinceTs = 0, int $limit = 5000): array
+    {
+        $sinceTs = max(0, $sinceTs);
+        $limit   = max(1, min(20000, $limit));
+        $bl      = $this->readJsonHash($this->blacklistFile);
+        $now     = time();
+        $adds    = [];
+        $removes = [];
+        foreach ($bl as $ip => $rec) {
+            if (!is_array($rec)) continue;
+            $status = (string)($rec['status'] ?? '');
+            $ts     = (int)($rec['last_ts'] ?? $rec['updated_ts'] ?? $rec['first_ts'] ?? 0);
+            if ($sinceTs > 0 && $ts > 0 && $ts < $sinceTs) continue;
+            if ($status === 'blocked') {
+                [$prot] = $this->isProtectedIp((string)$ip, '', null, true);
+                if ($prot) continue;
+                $adds[] = (string)$ip;
+            } elseif ($status === 'unbanned') {
+                $removes[] = (string)$ip;
+            }
+            if ((count($adds) + count($removes)) >= $limit) break;
+        }
+        sort($adds);
+        sort($removes);
+        return [
+            'ok'          => true,
+            'since'       => $sinceTs,
+            'cursor'      => $now,
+            'added_count' => count($adds),
+            'removed_count' => count($removes),
+            'added'       => $adds,
+            'removed'     => $removes,
+            'generated_at'=> gmdate('Y-m-d\TH:i:s\Z'),
+        ];
+    }
+
+    /**
+     * v8.1.0 Score-Tiered Blocklist Feeds (#2007):
+     * 'critical' (score >= 85), 'high' (>= 65), 'standard' (>= 45).
+     */
+    public function getTieredFeed(string $tier = 'high', int $limit = 3000): array
+    {
+        $tier = strtolower(trim($tier));
+        $minScore = match ($tier) {
+            'critical' => 85,
+            'high'     => 65,
+            default    => 45,
+        };
+        $fc = $this->getThreatForecast($limit, $minScore);
+        $fc['tier'] = in_array($tier, ['critical', 'high', 'standard'], true) ? $tier : 'standard';
+        return $fc;
+    }
+
+    /**
+     * v8.1.0 Vendor-Native Edge Feeds (#2009):
+     * Exports active blocklist as nftables set, nginx deny rules, or MikroTik RouterOS script.
+     */
+    public function exportVendorFeed(string $format = 'nftables', int $limit = 3000): string
+    {
+        $format = strtolower(trim($format));
+        $fc = $this->getThreatForecast($limit, 55);
+        $v4 = [];
+        $v6 = [];
+        foreach ($fc['items'] as $it) {
+            $ip = (string)($it['ip'] ?? '');
+            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) $v4[] = $ip;
+            elseif (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) $v6[] = $ip;
+        }
+        $ts = gmdate('Y-m-d\TH:i:s\Z');
+        if ($format === 'nginx') {
+            $out = ["# TrapGuard v8.1.0 Nginx/OpenResty deny list ($ts)"];
+            foreach (array_merge($v4, $v6) as $ip) {
+                $out[] = "deny $ip;";
+            }
+            return implode("\n", $out) . "\n";
+        }
+        if ($format === 'mikrotik') {
+            $out = ["# TrapGuard v8.1.0 MikroTik RouterOS address-list ($ts)", "/ip firewall address-list"];
+            foreach ($v4 as $ip) {
+                $out[] = "add list=trapguard_block address=$ip timeout=1d";
+            }
+            if ($v6) {
+                $out[] = "/ipv6 firewall address-list";
+                foreach ($v6 as $ip) {
+                    $out[] = "add list=trapguard_block6 address=$ip timeout=1d";
+                }
+            }
+            return implode("\n", $out) . "\n";
+        }
+        // Default: nftables atomic set update
+        $out = [
+            "# TrapGuard v8.1.0 nftables edge feed ($ts)",
+            "table inet trapguard_feed {",
+            "  set block_v4 {",
+            "    type ipv4_addr;",
+            "    flags interval;",
+        ];
+        if ($v4) $out[] = "    elements = { " . implode(", ", $v4) . " }";
+        $out[] = "  }";
+        $out[] = "  set block_v6 {";
+        $out[] = "    type ipv6_addr;";
+        $out[] = "    flags interval;";
+        if ($v6) $out[] = "    elements = { " . implode(", ", $v6) . " }";
+        $out[] = "  }";
+        $out[] = "}";
+        return implode("\n", $out) . "\n";
+    }
+
+    /**
+     * v8.1.0 STIX 2.1 Threat Intelligence Bundle Exporter (#2015).
+     */
+    public function exportStixBundle(int $limit = 500): array
+    {
+        $fc = $this->getThreatForecast($limit, 55);
+        $now = gmdate('Y-m-d\TH:i:s.000\Z');
+        $objects = [];
+        foreach ($fc['items'] as $it) {
+            $ip = (string)$it['ip'];
+            $isV6 = str_contains($ip, ':');
+            $pattern = $isV6 ? "[ipv6-addr:value = '$ip']" : "[ipv4-addr:value = '$ip']";
+            $uuid = vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(substr(hash('sha256', "trapguard-stix-$ip"), 0, 32), 4));
+            $objects[] = [
+                'type'            => 'indicator',
+                'spec_version'    => '2.1',
+                'id'              => "indicator--$uuid",
+                'created'         => $now,
+                'modified'        => $now,
+                'name'            => "TrapGuard Malicious IP $ip",
+                'pattern'         => $pattern,
+                'pattern_type'    => 'stix',
+                'valid_from'      => $now,
+                'confidence'      => (int)$it['forecast_score'],
+                'indicator_types' => ['malicious-activity'],
+                'labels'          => array_values(array_filter(['trapguard', (string)($it['country'] ?? ''), (string)($it['last_rule'] ?? '')])),
+            ];
+        }
+        $bundleUuid = vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(substr(hash('sha256', "trapguard-bundle-$now"), 0, 32), 4));
+        return [
+            'type'    => 'bundle',
+            'id'      => "bundle--$bundleUuid",
+            'objects' => $objects,
+        ];
+    }
+
+    /**
+     * v8.1.0 OCSF v1.3.0 Security Finding / Network Activity Exporter (#2018).
+     */
+    public function exportOcsfEvents(int $limit = 200): array
+    {
+        $fc = $this->getThreatForecast($limit, 55);
+        $nowMs = (int)round(microtime(true) * 1000);
+        $events = [];
+        foreach ($fc['items'] as $it) {
+            $score = (int)$it['forecast_score'];
+            $sevId = $score >= 85 ? 5 : ($score >= 70 ? 4 : 3);
+            $events[] = [
+                'class_uid'    => 4001,
+                'class_name'   => 'Network Activity',
+                'category_uid' => 4,
+                'activity_id'  => 5,
+                'activity_name'=> 'Refuse',
+                'severity_id'  => $sevId,
+                'time'         => $nowMs,
+                'metadata'     => [
+                    'version' => '1.3.0',
+                    'product' => ['name' => 'TrapGuard Firewall', 'vendor_name' => 'TrapGuard', 'version' => '8.1.0'],
+                ],
+                'src_endpoint' => ['ip' => (string)$it['ip']],
+                'action_id'    => 2,
+                'action'       => 'Denied',
+                'risk_score'   => $score,
+                'message'      => 'TrapGuard CTI block (' . (string)($it['last_rule'] ?: 'fleet_threat') . ')',
+            ];
+        }
+        return ['ok' => true, 'schema' => 'ocsf-1.3.0', 'count' => count($events), 'events' => $events];
+    }
+
+    /**
+     * v8.1.0 Hostile ASN Scorecard (#2023):
+     * Ranks networks/ASNs by active malicious IP volume, hits & multi-node spread.
+     */
+    public function getAsnScorecard(int $limit = 50): array
+    {
+        $limit = max(1, min(500, $limit));
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $asns = [];
+        foreach ($bl as $ip => $rec) {
+            if (!is_array($rec) || ($rec['status'] ?? '') !== 'blocked') continue;
+            $asn = trim((string)($rec['asn'] ?? 'UNKNOWN'));
+            if ($asn === '') $asn = 'UNKNOWN';
+            if (!isset($asns[$asn])) {
+                $asns[$asn] = ['asn' => $asn, 'blocked_ips' => 0, 'total_hits' => 0, 'countries' => []];
+            }
+            $asns[$asn]['blocked_ips']++;
+            $asns[$asn]['total_hits'] += max(1, (int)($rec['hit_count'] ?? 1));
+            $cc = (string)($rec['country'] ?? '');
+            if ($cc !== '') $asns[$asn]['countries'][$cc] = true;
+        }
+        $rows = [];
+        foreach ($asns as $a) {
+            $a['countries'] = array_keys($a['countries']);
+            $rows[] = $a;
+        }
+        usort($rows, static fn($x, $y) => ($y['blocked_ips'] <=> $x['blocked_ips']) ?: ($y['total_hits'] <=> $x['total_hits']));
+        $rows = array_slice($rows, 0, $limit);
+        return ['ok' => true, 'count' => count($rows), 'asns' => $rows, 'generated_at' => gmdate('Y-m-d\TH:i:s\Z')];
+    }
+
+    /**
+     * v8.1.0 Live Trending CVEs & Exploit Rules Leaderboard (#2021).
+     */
+    public function getTrendingCves(int $limit = 30): array
+    {
+        $limit = max(1, min(200, $limit));
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $rules = [];
+        foreach ($bl as $ip => $rec) {
+            if (!is_array($rec) || ($rec['status'] ?? '') === 'unbanned') continue;
+            $rule = trim((string)($rec['last_rule'] ?? $rec['rule'] ?? ''));
+            if ($rule === '') continue;
+            if (!isset($rules[$rule])) {
+                $rules[$rule] = ['rule' => $rule, 'unique_ips' => 0, 'total_hits' => 0, 'cves' => []];
+            }
+            $rules[$rule]['unique_ips']++;
+            $rules[$rule]['total_hits'] += max(1, (int)($rec['hit_count'] ?? 1));
+            if (preg_match_all('/CVE-\d{4}-\d{4,7}/i', $rule . ' ' . (string)($rec['reason'] ?? ''), $m)) {
+                foreach ($m[0] as $c) $rules[$rule]['cves'][strtoupper($c)] = true;
+            }
+        }
+        $rows = [];
+        foreach ($rules as $r) {
+            $r['cves'] = array_keys($r['cves']);
+            $rows[] = $r;
+        }
+        usort($rows, static fn($x, $y) => ($y['unique_ips'] <=> $x['unique_ips']) ?: ($y['total_hits'] <=> $x['total_hits']));
+        $rows = array_slice($rows, 0, $limit);
+        return ['ok' => true, 'count' => count($rows), 'trending' => $rows, 'generated_at' => gmdate('Y-m-d\TH:i:s\Z')];
+    }
+
+    /**
+     * v8.1.0 IP Reputation History Timeline (#2025).
+     */
+    public function getIpHistory(string $ip): array
+    {
+        $ip = trim($ip);
+        if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+            return ['ok' => false, 'error' => 'Invalid IP'];
+        }
+        $exp = $this->explainIpDecision($ip);
+        $bl  = $this->readJsonHash($this->blacklistFile);
+        $rec = is_array($bl[$ip] ?? null) ? $bl[$ip] : null;
+        $timeline = [];
+        if ($rec) {
+            if (!empty($rec['first_ts'])) {
+                $timeline[] = ['ts' => (int)$rec['first_ts'], 'iso' => gmdate('Y-m-d\TH:i:s\Z', (int)$rec['first_ts']), 'event' => 'first_seen', 'rule' => (string)($rec['rule'] ?? '')];
+            }
+            if (!empty($rec['last_ts']) && (int)$rec['last_ts'] !== (int)($rec['first_ts'] ?? 0)) {
+                $timeline[] = ['ts' => (int)$rec['last_ts'], 'iso' => gmdate('Y-m-d\TH:i:s\Z', (int)$rec['last_ts']), 'event' => 'last_seen', 'rule' => (string)($rec['last_rule'] ?? $rec['rule'] ?? '')];
+            }
+        }
+        return [
+            'ok'         => true,
+            'ip'         => $ip,
+            'verdict'    => $exp['verdict'] ?? 'clean',
+            'risk_score' => $exp['risk_score'] ?? 0,
+            'nodes'      => is_array($rec['nodes'] ?? null) ? array_values($rec['nodes']) : [],
+            'timeline'   => $timeline,
+        ];
+    }
+
+    /**
+     * v8.1.0 Multi-Tenant Anti-Poisoning Quorum & Undo-Storm Circuit Breaker (#2027, #2028).
+     */
+    public static function evaluateAntiPoisoningQuorum(array $reporters, int $minDistinctOrgs = 2, float $minTrustScore = 1.5): array
+    {
+        $orgs = [];
+        $trustSum = 0.0;
+        foreach ($reporters as $rep) {
+            if (!is_array($rep)) continue;
+            $org   = trim((string)($rep['org'] ?? $rep['node'] ?? ''));
+            $trust = max(0.0, min(1.0, (float)($rep['trust'] ?? 0.5)));
+            if ($org === '') continue;
+            if (!isset($orgs[$org]) || $trust > $orgs[$org]) {
+                $orgs[$org] = $trust;
+            }
+        }
+        foreach ($orgs as $t) $trustSum += $t;
+        $accepted = (count($orgs) >= $minDistinctOrgs) && ($trustSum >= $minTrustScore);
+        return [
+            'accepted'       => $accepted,
+            'distinct_orgs'  => count($orgs),
+            'trust_sum'      => round($trustSum, 3),
+            'required_orgs'  => $minDistinctOrgs,
+            'required_trust' => $minTrustScore,
+        ];
+    }
+
+    public static function checkUndoStormCircuitBreaker(int $recentUndos, int $activeRuleBans, float $maxUndoRatio = 0.25, int $minUndos = 5): array
+    {
+        $denom = max(1, $activeRuleBans + $recentUndos);
+        $ratio = $recentUndos / $denom;
+        $tripped = ($recentUndos >= $minUndos) && ($ratio >= $maxUndoRatio);
+        return [
+            'tripped'        => $tripped,
+            'recent_undos'   => $recentUndos,
+            'undo_ratio'     => round($ratio, 4),
+            'action'         => $tripped ? 'downgrade_rule_to_monitor' : 'normal',
+        ];
+    }
 }

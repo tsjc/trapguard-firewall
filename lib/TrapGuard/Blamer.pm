@@ -407,4 +407,358 @@ sub inventory_webroot {
     };
 }
 
+# ---------------------------------------------------------------------------
+# TrapGuard v8.1.0 Quarantine Vault, PHP De-obfuscator, Hygiene Auditors & Kill-Chain (Domain 5)
+# ---------------------------------------------------------------------------
+
+use Digest::SHA qw(sha256_hex);
+use File::Basename qw(basename dirname);
+use File::Copy qw(move);
+use File::Find ();
+use File::Path qw(make_path);
+use JSON::PP qw(encode_json decode_json);
+use MIME::Base64 qw(decode_base64);
+
+# Multi-layer PHP de-obfuscation unpacker (base64_decode / str_rot13 / hex escapes) (#1916)
+sub deobfuscate_php {
+    my ($src) = @_;
+    return '' unless defined $src;
+    my $out = $src;
+    for my $pass (1 .. 3) {
+        my $changed = 0;
+        if ($out =~ s/base64_decode\s*\(\s*['"]([A-Za-z0-9+\/=]{16,})['"]\s*\)/eval { decode_base64($1) } || ''/gei) {
+            $changed = 1;
+        }
+        if ($out =~ s/str_rot13\s*\(\s*['"]([^'"]{8,})['"]\s*\)/do { my $s=$1; $s =~ tr[a-zA-Z][n-za-mN-ZA-M]; $s }/gei) {
+            $changed = 1;
+        }
+        if ($out =~ s/\\x([0-9a-fA-F]{2})/chr(hex($1))/ge) {
+            $changed = 1;
+        }
+        last unless $changed;
+    }
+    return $out;
+}
+
+# Known Webshell Family Attribution (#1917)
+sub identify_webshell_family {
+    my ($src) = @_;
+    return 'unknown' unless defined $src && length $src;
+    my $plain = deobfuscate_php($src);
+    return 'WSO/FilesMan'  if $plain =~ /FilesMan|WSO_VERSION|wsoEx|Web Shell by oRb/i;
+    return 'AlfaShell'     if $plain =~ /Alfa-Team|solevisible|alfa_data/i;
+    return 'b374k'         if $plain =~ /b374k/i;
+    return 'c99/r57'       if $plain =~ /c99shell|r57shell|c99_buff_prepare/i;
+    return 'ChinaChopper'  if $plain =~ /\@eval\s*\(\s*\$_(?:POST|REQUEST)\s*\[[^\]]+\]\s*\)/i;
+    return 'IndoXploit'    if $plain =~ /IndoXploit/i;
+    return 'GenericEval'   if $plain =~ /(?:eval|assert|system|shell_exec|passthru)\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE)/i;
+    return 'unknown';
+}
+
+# Safe Quarantine Vault with chmod 0000 & Atomic Metadata Manifest (#1912)
+sub quarantine_file {
+    my ($file_path, %opts) = @_;
+    return { ok => 0, error => "File not found: $file_path" } unless defined $file_path && -f $file_path;
+    my $vault_dir = $opts{vault_dir} || '/var/lib/trapguard/quarantine';
+    make_path($vault_dir, { mode => 0700 }) unless -d $vault_dir;
+
+    my @st = stat($file_path);
+    my $orig_mode = @st ? ($st[2] & 07777) : 0644;
+    my $bytes = '';
+    if (open my $rfh, '<:raw', $file_path) {
+        local $/;
+        $bytes = <$rfh> // '';
+        close $rfh;
+    }
+    my $sha = sha256_hex($bytes);
+    my $id  = time() . '-' . substr($sha, 0, 12);
+    my $dst = "$vault_dir/$id.quarantined";
+    my $meta_file = "$vault_dir/$id.json";
+
+    move($file_path, $dst) or return { ok => 0, error => "Failed to move $file_path to $dst: $!" };
+    chmod(0000, $dst);
+
+    my $meta = {
+        id             => $id,
+        original_path  => $file_path,
+        original_mode  => sprintf('%04o', $orig_mode),
+        sha256         => $sha,
+        size           => length($bytes),
+        reason         => $opts{reason} || 'webshell_detected',
+        quarantined_at => time(),
+        vault_file     => $dst,
+    };
+    if (open my $mfh, '>', $meta_file) {
+        print $mfh encode_json($meta) . "\n";
+        close $mfh;
+        chmod(0600, $meta_file);
+    }
+    return { ok => 1, %$meta };
+}
+
+# Safe Quarantine Restore with Mandatory Malware Recheck (#1913)
+sub restore_quarantined_file {
+    my ($id, %opts) = @_;
+    my $vault_dir = $opts{vault_dir} || '/var/lib/trapguard/quarantine';
+    my $meta_file = "$vault_dir/$id.json";
+    return { ok => 0, error => "Quarantine ID not found: $id" } unless -f $meta_file;
+
+    open my $mfh, '<', $meta_file or return { ok => 0, error => "Cannot read $meta_file: $!" };
+    local $/;
+    my $meta = eval { decode_json(<$mfh>) };
+    close $mfh;
+    return { ok => 0, error => 'Corrupt quarantine metadata' } unless ref($meta) eq 'HASH';
+
+    my $qfile = $meta->{vault_file};
+    return { ok => 0, error => "Vault file missing: $qfile" } unless defined $qfile && -f $qfile;
+
+    chmod(0400, $qfile);
+    my $recheck = analyze_file($qfile);
+    if ($recheck->{suspicious} && !$opts{force}) {
+        chmod(0000, $qfile);
+        return {
+            ok      => 0,
+            blocked => 1,
+            error   => 'Refusing restore: file still triggers webshell analyzer (pass force => 1 to override)',
+            verdict => $recheck->{verdict},
+            score   => $recheck->{score},
+        };
+    }
+
+    my $orig = $opts{restore_to} || $meta->{original_path};
+    my $parent = dirname($orig);
+    make_path($parent) unless -d $parent;
+    move($qfile, $orig) or return { ok => 0, error => "Failed to restore to $orig: $!" };
+    chmod(oct($meta->{original_mode} || '0644'), $orig);
+    unlink $meta_file;
+    return { ok => 1, restored_to => $orig, id => $id };
+}
+
+# Webroot Security Hygiene Auditor: .htaccess, .user.ini, Exposed Secrets, WP Hardening (#1920-#1924)
+sub audit_webroot_hygiene {
+    my ($root) = @_;
+    return { ok => 0, error => 'directory not found', findings => [] } unless defined $root && -d $root;
+    my @findings;
+
+    # 1. Malicious .htaccess / .user.ini directives (#1920, #1921)
+    for my $f ('.htaccess', '.user.ini', 'php.ini') {
+        my $p = "$root/$f";
+        next unless -f $p && -r $p;
+        if (open my $fh, '<', $p) {
+            local $/;
+            my $txt = <$fh> // '';
+            close $fh;
+            if ($txt =~ /(?:auto_prepend_file|auto_append_file)\s*=?\s*\S+/i) {
+                push @findings, { severity => 'critical', file => $p, check => 'php_auto_prepend_hijack',
+                                  detail => "$f contains auto_prepend_file/auto_append_file persistence" };
+            }
+            if ($txt =~ /Add(?:Type|Handler)\s+application\/x-httpd-php.*\.(?:jpg|jpeg|png|gif|ico|txt)/i) {
+                push @findings, { severity => 'critical', file => $p, check => 'htaccess_polyglot_handler',
+                                  detail => "$f executes image/text extensions as PHP" };
+            }
+            if ($txt =~ /RewriteRule\s+.*\s+https?:\/\/[^\s]+\s+\[[^\]]*R=30[12]/i && $txt =~ /HTTP_REFERER.*google|bing/i) {
+                push @findings, { severity => 'high', file => $p, check => 'htaccess_seo_spam_redirect',
+                                  detail => "$f contains search-engine referer hijacking redirect" };
+            }
+        }
+    }
+
+    # 2. Publicly exposed sensitive dotfiles & DB dumps (#1922)
+    for my $bad ('.env', '.git/config', 'backup.sql', 'dump.sql', 'database.sql', 'wp-config.php.bak', 'wp-config.php~') {
+        if (-f "$root/$bad") {
+            push @findings, { severity => 'high', file => "$root/$bad", check => 'exposed_sensitive_file',
+                              detail => "Sensitive file '$bad' is present inside webroot" };
+        }
+    }
+
+    # 3. WordPress Hardening checks (#1923, #1924)
+    if (-f "$root/wp-config.php" && open my $wfh, '<', "$root/wp-config.php") {
+        local $/;
+        my $wpc = <$wfh> // '';
+        close $wfh;
+        if ($wpc !~ /DISALLOW_FILE_EDIT['"]\s*,\s*true/i) {
+            push @findings, { severity => 'medium', file => "$root/wp-config.php", check => 'wp_file_edit_enabled',
+                              detail => 'WordPress DISALLOW_FILE_EDIT is not enabled' };
+        }
+    }
+    if (-d "$root/wp-content/uploads") {
+        if (opendir my $udh, "$root/wp-content/uploads") {
+            for my $entry (readdir($udh)) {
+                if ($entry =~ /\.php[3-8]?\z/i && -f "$root/wp-content/uploads/$entry") {
+                    push @findings, { severity => 'critical', file => "$root/wp-content/uploads/$entry",
+                                      check => 'php_in_uploads', detail => 'PHP script found inside wp-content/uploads' };
+                }
+            }
+            closedir $udh;
+        }
+    }
+
+    return { ok => 1, root => $root, findings_count => scalar(@findings), findings => \@findings };
+}
+
+# Persistence Auditor for Cron & SSH authorized_keys (#1926, #1927)
+sub audit_persistence {
+    my (%opts) = @_;
+    my @findings;
+    for my $f (@{ $opts{cron_files} || [] }) {
+        next unless -f $f && -r $f && open my $fh, '<', $f;
+        while (my $line = <$fh>) {
+            next if $line =~ /^\s*#/;
+            if ($line =~ /(?:curl|wget)[^\n]*\|\s*(?:ba)?sh|\/dev\/tcp\/|base64\s+-d[^\n]*\|/i) {
+                push @findings, { severity => 'critical', file => $f, check => 'suspicious_cron_payload',
+                                  detail => 'Cron entry pipes remote/base64 payload to shell' };
+            }
+        }
+        close $fh;
+    }
+    for my $ak (@{ $opts{authorized_keys_files} || [] }) {
+        next unless -f $ak && -r $ak && open my $fh, '<', $ak;
+        while (my $line = <$fh>) {
+            if ($line =~ /command="[^"]*(?:bash|sh|nc|python|curl)/i) {
+                push @findings, { severity => 'high', file => $ak, check => 'ssh_forced_command_key',
+                                  detail => 'SSH authorized_keys contains forced shell/network command' };
+            }
+        }
+        close $fh;
+    }
+    return { ok => 1, findings_count => scalar(@findings), findings => \@findings };
+}
+
+# Known High-Risk CMS & Plugin CVE Matcher (#1932)
+sub match_cms_cves {
+    my ($inv) = @_;
+    return [] unless ref($inv) eq 'HASH';
+    my @advisories;
+    my %risky_plugins = (
+        'wp-file-manager'   => 'CVE-2020-25213 (RCE in old wp-file-manager — verify >= 6.9)',
+        'bricks'            => 'CVE-2024-25600 (Bricks Builder RCE — verify >= 1.9.6.1)',
+        'litespeed-cache'   => 'CVE-2024-28000 (LiteSpeed Cache priv-esc — verify >= 6.4)',
+        'really-simple-ssl' => 'CVE-2024-10924 (Auth bypass — verify >= 9.1.2)',
+        'give'              => 'CVE-2024-5932 (GiveWP PHP object injection — verify >= 3.14.2)',
+        'elementor'         => 'Review Elementor & Pro patch level against recent RCE/XSS advisories',
+    );
+    for my $p (@{ $inv->{plugins} || [] }) {
+        if (exists $risky_plugins{$p}) {
+            push @advisories, { component => $p, advisory => $risky_plugins{$p} };
+        }
+    }
+    return \@advisories;
+}
+
+# Memory-Bounded Streaming Webroot Scanner + Per-Account Risk Score (#1930, #1938)
+sub scan_webroot_streaming {
+    my ($root, %opts) = @_;
+    return { ok => 0, error => 'directory not found' } unless defined $root && -d $root;
+    my $max_files = int($opts{max_files} // 5000);
+    my $scanned   = 0;
+    my @malicious;
+
+    File::Find::find({
+        no_chdir => 1,
+        wanted   => sub {
+            return if $scanned >= $max_files;
+            return unless -f $_ && /\.(?:php[3-8]?|phtml|phar|py|js|jsp|jspx)\z/i;
+            $scanned++;
+            my $res = analyze_file($_);
+            if ($res->{suspicious}) {
+                my $raw = '';
+                if (open my $fh, '<:raw', $_) { read($fh, $raw, 65536); close $fh; }
+                $res->{family} = identify_webshell_family($raw);
+                push @malicious, $res;
+            }
+        },
+    }, $root);
+
+    my $hygiene = audit_webroot_hygiene($root);
+    my $risk = scalar(@malicious) * 35 + scalar(@{ $hygiene->{findings} || [] }) * 15;
+    $risk = 100 if $risk > 100;
+
+    return {
+        ok                 => 1,
+        root               => $root,
+        files_scanned      => $scanned,
+        malicious_files    => \@malicious,
+        hygiene_findings   => $hygiene->{findings},
+        account_risk_score => $risk,
+    };
+}
+
+# O(log N) Binary Search Log Seek Near Epoch Timestamp (#1943, #2347)
+sub seek_log_near_timestamp {
+    my ($fh, $target_epoch) = @_;
+    return 0 unless defined $fh && defined $target_epoch && $target_epoch > 0;
+    seek($fh, 0, 2);
+    my $size = tell($fh);
+    if ($size < 262144) {
+        seek($fh, 0, 0);
+        return 0;
+    }
+    my ($lo, $hi, $best) = (0, $size, 0);
+    for (1 .. 24) {
+        my $mid = int(($lo + $hi) / 2);
+        seek($fh, $mid, 0);
+        <$fh> if $mid > 0; # align to next line boundary
+        my $pos  = tell($fh);
+        my $line = <$fh>;
+        last unless defined $line;
+        my $ts;
+        if ($line =~ /\[(\d{2}\/[A-Za-z]{3}\/\d{4}:\d{2}:\d{2}:\d{2}\s+[+\-]\d{4})\]/) {
+            $ts = parse_clf_timestamp($1);
+        }
+        if (!defined $ts) {
+            $lo = $pos;
+            next;
+        }
+        if ($ts < $target_epoch) {
+            $best = $pos;
+            $lo   = $pos + 1;
+        } else {
+            $hi = $mid;
+        }
+        last if ($hi - $lo) < 8192;
+    }
+    seek($fh, $best, 0);
+    return $best;
+}
+
+# Export Structured Incident Bundle (JSON + Markdown Summary) (#1939)
+sub export_incident_bundle {
+    my ($blame, %opts) = @_;
+    $blame = {} unless ref($blame) eq 'HASH';
+    my $md = join("\n",
+        '# TrapGuard Forensic Blamer Incident Report',
+        '',
+        '- **File:** `' . ($blame->{file} // 'unknown') . '`',
+        '- **Suspect IP:** `' . ($blame->{blamed_ip} // 'unattributed') . '`',
+        '- **Upload Endpoint:** `' . ($blame->{blamed_path} // 'n/a') . '`',
+        '- **Confidence:** `' . ($blame->{confidence} // 'low') . '`',
+        '- **Virtual Patch:** `' . ($blame->{virtual_patch} // 'none') . '`',
+        '',
+    );
+    return { ok => 1, json => encode_json($blame), markdown => $md };
+}
+
+# Autonomous Post-Exploitation Kill-Chain: Analyze -> Blame -> Quarantine -> VirtualPatch (#1949)
+sub execute_kill_chain {
+    my ($file_path, %opts) = @_;
+    my $analysis = analyze_file($file_path);
+    return { ok => 1, triggered => 0, analysis => $analysis } unless $analysis->{suspicious};
+
+    my $blame = blame_file($file_path, log_files => ($opts{log_files} || []), window_sec => ($opts{window_sec} || 120));
+    my $quar;
+    if ($opts{quarantine} && !$opts{dry_run}) {
+        $quar = quarantine_file($file_path, vault_dir => $opts{vault_dir}, reason => 'blamer_kill_chain');
+    }
+    return {
+        ok            => 1,
+        triggered     => 1,
+        analysis      => $analysis,
+        blame         => $blame,
+        quarantined   => ($quar && $quar->{ok} ? 1 : 0),
+        quarantine    => $quar,
+        virtual_patch => $blame->{virtual_patch},
+        blamed_ip     => $blame->{blamed_ip},
+    };
+}
+
 1;

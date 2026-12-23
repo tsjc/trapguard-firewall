@@ -1,0 +1,137 @@
+#!/usr/bin/env perl
+# TrapGuard v8.1.0 Read-Only MCP (Model Context Protocol) Server over stdio (#2460)
+# Exposes safe, non-destructive security diagnostics for AI assistants & SOC tooling.
+use strict;
+use warnings;
+use FindBin;
+use lib "$FindBin::Bin/../../lib";
+use JSON::PP qw(decode_json encode_json);
+
+use TrapGuard::Config;
+use TrapGuard::SemanticWAF;
+use TrapGuard::Compliance;
+use TrapGuard::Playbooks;
+
+if (@ARGV && $ARGV[0] eq '--check') {
+    print "OK: trapguard-mcp v$TrapGuard::Config::VERSION ready (read-only stdio MCP)\n";
+    exit 0;
+}
+
+my $TOOLS = [
+    {
+        name        => 'trapguard_waf_test',
+        description => 'Evaluate an HTTP path/query/user-agent with TrapGuard SemanticWAF (read-only).',
+        inputSchema => {
+            type       => 'object',
+            properties => {
+                path       => { type => 'string' },
+                query      => { type => 'string' },
+                user_agent => { type => 'string' },
+                mode       => { type => 'string', enum => ['audit', 'balance', 'strict'] },
+            },
+            required => ['path'],
+        },
+    },
+    {
+        name        => 'trapguard_apex_score',
+        description => 'Compute the unified 0-1000 TrapGuard Apex Defense Score for a posture profile.',
+        inputSchema => {
+            type       => 'object',
+            properties => {
+                xdp_enabled        => { type => 'boolean' },
+                nftables_available => { type => 'boolean' },
+                semantic_waf       => { type => 'boolean' },
+                labyrinth_enabled  => { type => 'boolean' },
+                blamer_enabled     => { type => 'boolean' },
+                fleet_sync         => { type => 'boolean' },
+                rules_count        => { type => 'integer' },
+            },
+        },
+    },
+    {
+        name        => 'trapguard_list_playbooks',
+        description => 'List all built-in TrapGuard autonomous incident response playbooks.',
+        inputSchema => { type => 'object', properties => {} },
+    },
+    {
+        name        => 'trapguard_compliance_report',
+        description => 'Generate a TrapGuard compliance mapping report (pci, soc2, iso27001, hipaa, gdpr).',
+        inputSchema => {
+            type       => 'object',
+            properties => {
+                framework => { type => 'string', enum => ['pci', 'soc2', 'iso27001', 'hipaa', 'gdpr'] },
+            },
+        },
+    },
+];
+
+sub _reply {
+    my ($id, $result, $err) = @_;
+    my %resp = (jsonrpc => '2.0', id => $id);
+    if ($err) { $resp{error}  = $err; }
+    else      { $resp{result} = $result; }
+    print STDOUT encode_json(\%resp) . "\n";
+    STDOUT->flush();
+}
+
+sub _handle_tool {
+    my ($name, $args) = @_;
+    $args ||= {};
+    if ($name eq 'trapguard_waf_test') {
+        my $waf = TrapGuard::SemanticWAF->new(mode => ($args->{mode} || 'balance'), paranoia_level => 2, detection_paranoia_level => 3);
+        return $waf->analyze_request(
+            path       => $args->{path} || '/',
+            query      => $args->{query} || '',
+            user_agent => $args->{user_agent} || '',
+        );
+    }
+    if ($name eq 'trapguard_apex_score') {
+        return TrapGuard::Compliance::compute_apex_score(%$args);
+    }
+    if ($name eq 'trapguard_list_playbooks') {
+        return { playbooks => TrapGuard::Playbooks::builtin_playbooks() };
+    }
+    if ($name eq 'trapguard_compliance_report') {
+        return TrapGuard::Compliance::generate_report(
+            framework => ($args->{framework} || 'pci'),
+            config    => TrapGuard::Config::defaults(),
+        );
+    }
+    return undef;
+}
+
+$| = 1;
+while (my $line = <STDIN>) {
+    $line =~ s/^\s+|\s+$//g;
+    next if $line eq '';
+    my $req = eval { decode_json($line) };
+    next unless ref($req) eq 'HASH';
+    my $id     = $req->{id};
+    my $method = $req->{method} // '';
+    my $params = ref($req->{params}) eq 'HASH' ? $req->{params} : {};
+
+    if ($method eq 'initialize') {
+        _reply($id, {
+            protocolVersion => '2024-11-05',
+            capabilities    => { tools => {} },
+            serverInfo      => { name => 'trapguard-mcp', version => $TrapGuard::Config::VERSION },
+        });
+    } elsif ($method eq 'tools/list') {
+        _reply($id, { tools => $TOOLS });
+    } elsif ($method eq 'tools/call') {
+        my $tname = $params->{name} // '';
+        my $targs = ref($params->{arguments}) eq 'HASH' ? $params->{arguments} : {};
+        my $out   = _handle_tool($tname, $targs);
+        if (!defined $out) {
+            _reply($id, undef, { code => -32601, message => "Unknown tool: $tname" });
+        } else {
+            _reply($id, {
+                content => [{ type => 'text', text => encode_json($out) }],
+                isError => JSON::PP::false,
+            });
+        }
+    } elsif (defined $id) {
+        _reply($id, undef, { code => -32601, message => "Method not found: $method" });
+    }
+}
+exit 0;

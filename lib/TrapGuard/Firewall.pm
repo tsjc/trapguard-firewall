@@ -2209,4 +2209,312 @@ sub sqlite_history_schema {
     ) . "\n";
 }
 
+# ---------------------------------------------------------------------------
+# TrapGuard v8.1.0 L3/L4 Kernel, CSF->nftables Migration, Socket Kill & SOS
+# ---------------------------------------------------------------------------
+
+# Canonicalize IPv4-mapped IPv6 (::ffff:185.99.254.4 or ::ffff:c000:0209 -> IPv4) (#2289)
+sub canonicalize_v4_mapped {
+    my ($ip) = @_;
+    return undef unless defined $ip;
+    my $s = $ip;
+    $s =~ s/^\s+|\s+$//g;
+    if ($s =~ /\A::ffff:(\d{1,3}(?:\.\d{1,3}){3})\z/i) {
+        return $1;
+    }
+    if ($s =~ /\A::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\z/i) {
+        my ($hi, $lo) = (hex($1), hex($2));
+        return sprintf('%d.%d.%d.%d', ($hi >> 8) & 0xff, $hi & 0xff, ($lo >> 8) & 0xff, $lo & 0xff);
+    }
+    return $s;
+}
+
+# Emergency bypass marker check: instant safety brake without killing daemon (#1549)
+sub is_emergency_bypass_active {
+    my ($marker_path) = @_;
+    $marker_path ||= '/etc/trapguard/EMERGENCY_BYPASS';
+    return (-e $marker_path) ? 1 : 0;
+}
+
+# Adaptive ban TTL escalation ladder: 1st=1h, 2nd=24h, 3rd=7d, 4th+=30d/permanent (#1543)
+sub compute_adaptive_ban_ttl {
+    my ($offense_count, %opts) = @_;
+    my $n = int($offense_count || 1);
+    $n = 1 if $n < 1;
+    my $perm_threshold = int($opts{permanent_threshold} // 4);
+    return { offense => $n, ttl_sec => 0, mode => 'permanent', label => 'permanent' }
+        if $n >= $perm_threshold;
+    my @ladder = (3600, 86400, 604800, 2592000);
+    my $ttl = $ladder[$n - 1] // 2592000;
+    my @labels = ('1h', '24h', '7d', '30d');
+    return {
+        offense => $n,
+        ttl_sec => $ttl,
+        mode    => 'temp',
+        label   => $labels[$n - 1] // '30d',
+    };
+}
+
+# Build safe `ss -K` command to immediately kill established TCP sockets of a banned IP (#1539)
+sub build_active_socket_kill_cmd {
+    my ($ip, $ss_bin) = @_;
+    my $norm = TrapGuard::IP::normalize_ip(canonicalize_v4_mapped($ip));
+    return undef unless defined $norm;
+    $ss_bin ||= '/usr/sbin/ss';
+    return [$ss_bin, '-K', 'dst', $norm];
+}
+
+# Aggregate rotating IPv6 attackers into /56 (or /48) subnet notation (#1529)
+sub aggregate_ipv6_prefix {
+    my ($ip6, $prefix) = @_;
+    $prefix = int($prefix || 56);
+    $prefix = 56 unless $prefix == 48 || $prefix == 56 || $prefix == 64;
+    my $norm = TrapGuard::IP::normalize_ip($ip6);
+    return undef unless defined $norm && index($norm, ':') >= 0;
+    require Socket;
+    my $bin = Socket::inet_pton(Socket::AF_INET6(), $norm);
+    return undef unless defined $bin && length($bin) == 16;
+    my $bits = unpack('B128', $bin);
+    substr($bits, $prefix) = '0' x (128 - $prefix);
+    my $masked = pack('B128', $bits);
+    my $short = Socket::inet_ntop(Socket::AF_INET6(), $masked);
+    return defined($short) ? "$short/$prefix" : undef;
+}
+
+# CSF -> Native nftables Migration Planner (#1525)
+sub plan_csf_to_nftables_migration {
+    shift if ref($_[0]) && eval { $_[0]->isa(__PACKAGE__) };
+    my (%opts) = @_;
+    my $csf_conf  = $opts{csf_conf}  || '/etc/csf/csf.conf';
+    my $csf_deny  = $opts{csf_deny}  || $opts{deny_file} || '/etc/csf/csf.deny';
+    my $csf_allow = $opts{csf_allow} || '/etc/csf/csf.allow';
+
+    my %ports = (
+        tcp_in  => [qw(22 25 53 80 110 143 443 465 587 993 995 2082 2083 2086 2087)],
+        udp_in  => [qw(53 443)],
+    );
+    if (-r $csf_conf && open(my $fh, '<', $csf_conf)) {
+        while (my $line = <$fh>) {
+            if ($line =~ /^\s*TCP_IN\s*=\s*"([^"]+)"/) {
+                my @p = grep { /^\d+(?::\d+)?$/ } map { s/^\s+|\s+$//gr } split /,/, $1;
+                $ports{tcp_in} = [ map { s/:/-/gr } @p ] if @p;
+            }
+            elsif ($line =~ /^\s*UDP_IN\s*=\s*"([^"]+)"/) {
+                my @p = grep { /^\d+(?::\d+)?$/ } map { s/^\s+|\s+$//gr } split /,/, $1;
+                $ports{udp_in} = [ map { s/:/-/gr } @p ] if @p;
+            }
+        }
+        close $fh;
+    }
+
+    my (@allow4, @allow6, @deny4, @deny6);
+    my %seen;
+    my $read_list = sub {
+        my ($file, $v4, $v6) = @_;
+        return unless defined $file && -r $file && open(my $lfh, '<', $file);
+        while (my $l = <$lfh>) {
+            $l =~ s/#.*$//;
+            $l =~ s/^\s+|\s+$//g;
+            next unless length $l;
+            my ($tok) = split /\s+/, $l;
+            next unless defined $tok;
+            my ($addr, $cidr) = split m{/}, $tok, 2;
+            my $norm = TrapGuard::IP::normalize_ip($addr);
+            next unless defined $norm;
+            my $entry = defined($cidr) && $cidr =~ /^\d{1,3}$/ ? "$norm/$cidr" : $norm;
+            next if $seen{"$file|$entry"}++;
+            if (index($norm, ':') >= 0) { push @$v6, $entry; }
+            else                        { push @$v4, $entry; }
+        }
+        close $lfh;
+    };
+    $read_list->($csf_allow, \@allow4, \@allow6);
+    $read_list->($csf_deny,  \@deny4,  \@deny6);
+
+    my $tcp_set = join(', ', @{ $ports{tcp_in} });
+    my $udp_set = join(', ', @{ $ports{udp_in} });
+
+    my @nft = (
+        '#!/usr/sbin/nft -f',
+        '# TrapGuard v8.1.0 CSF -> Native nftables Migration Ruleset (#1525)',
+        'table inet trapguard_migrated {',
+        '    set allow_v4 { type ipv4_addr; flags interval; auto-merge; ' . (@allow4 ? 'elements = { ' . join(', ', @allow4) . ' }; ' : '') . '}',
+        '    set allow_v6 { type ipv6_addr; flags interval; auto-merge; ' . (@allow6 ? 'elements = { ' . join(', ', @allow6) . ' }; ' : '') . '}',
+        '    set deny_v4  { type ipv4_addr; flags interval, timeout; auto-merge; ' . (@deny4 ? 'elements = { ' . join(', ', @deny4) . ' }; ' : '') . '}',
+        '    set deny_v6  { type ipv6_addr; flags interval, timeout; auto-merge; ' . (@deny6 ? 'elements = { ' . join(', ', @deny6) . ' }; ' : '') . '}',
+        '    chain input {',
+        '        type filter hook input priority -10; policy drop;',
+        '        iifname "lo" accept',
+        '        ct state established,related accept',
+        '        ct state invalid drop',
+        '        ip saddr @allow_v4 accept',
+        '        ip6 saddr @allow_v6 accept',
+        '        ip saddr @deny_v4 counter drop',
+        '        ip6 saddr @deny_v6 counter drop',
+        '        ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 20/second accept',
+        '        ip6 nexthdr icmpv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, echo-request, packet-too-big } accept',
+        "        tcp dport { $tcp_set } accept",
+        "        udp dport { $udp_set } accept",
+        '    }',
+        '}',
+    );
+
+    return {
+        tcp_in_count => scalar(@{ $ports{tcp_in} }),
+        udp_in_count => scalar(@{ $ports{udp_in} }),
+        allow_v4     => scalar(@allow4),
+        allow_v6     => scalar(@allow6),
+        deny_v4      => scalar(@deny4),
+        deny_v6      => scalar(@deny6),
+        nft_script   => join("\n", @nft) . "\n",
+    };
+}
+
+# Automated csf.deny Compactor: deduplicate, drop invalid lines & optional /24 rollup (#1526)
+sub compact_csf_deny {
+    shift if ref($_[0]) && eval { $_[0]->isa(__PACKAGE__) };
+    my ($path, %opts) = @_;
+    return { ok => 0, error => "File not readable: " . ($path // '') } unless defined $path && -r $path;
+    my $dry_run     = exists $opts{dry_run} ? ($opts{dry_run} ? 1 : 0) : 1;
+    my $rollup_min  = int($opts{rollup_24_threshold} // 0); # e.g. 16 IPs in same /24 -> collapse to /24
+
+    open my $fh, '<', $path or return { ok => 0, error => "Cannot read $path: $!" };
+    my @lines = <$fh>;
+    close $fh;
+
+    my %seen;
+    my @kept;
+    my %slash24_ips;
+    my $total_in = 0;
+    my $dups = 0;
+
+    for my $raw (@lines) {
+        chomp $raw;
+        $total_in++;
+        if ($raw =~ /^\s*$/ || $raw =~ /^\s*#/) {
+            push @kept, $raw;
+            next;
+        }
+        my ($tok, $rest) = split /\s+/, $raw, 2;
+        my ($addr, $cidr) = split m{/}, ($tok // ''), 2;
+        my $norm = TrapGuard::IP::normalize_ip($addr);
+        if (!defined $norm) {
+            push @kept, $raw;
+            next;
+        }
+        my $key = defined($cidr) ? "$norm/$cidr" : $norm;
+        if ($seen{$key}++) {
+            $dups++;
+            next;
+        }
+        if ($rollup_min > 0 && !defined($cidr) && $norm =~ /^(\d+\.\d+\.\d+)\.\d+$/) {
+            push @{ $slash24_ips{$1} }, $norm;
+        }
+        push @kept, defined($rest) ? "$key $rest" : $key;
+    }
+
+    my $rolled_up = 0;
+    if ($rollup_min > 0) {
+        my %collapse;
+        for my $p24 (keys %slash24_ips) {
+            if (@{ $slash24_ips{$p24} } >= $rollup_min) {
+                $collapse{$p24} = scalar(@{ $slash24_ips{$p24} });
+            }
+        }
+        if (%collapse) {
+            my @rebuilt;
+            my %emitted_24;
+            for my $line (@kept) {
+                if ($line =~ /^(\d+\.\d+\.\d+)\.\d+(?:\s|$)/ && $collapse{$1}) {
+                    my $p24 = $1;
+                    $rolled_up++;
+                    if (!$emitted_24{$p24}++) {
+                        push @rebuilt, "$p24.0/24 # TrapGuard compacted ($collapse{$p24} hostile hosts)";
+                    }
+                    next;
+                }
+                push @rebuilt, $line;
+            }
+            @kept = @rebuilt;
+        }
+    }
+
+    if (!$dry_run) {
+        TrapGuard::Config::atomic_write($path, join("\n", @kept) . "\n");
+    }
+
+    return {
+        ok         => 1,
+        dry_run    => $dry_run,
+        lines_in   => $total_in,
+        lines_out  => scalar(@kept),
+        duplicates => $dups,
+        rolled_up  => $rolled_up,
+    };
+}
+
+# Generate nftables SOS Mode & Bogon/Invalid-Flag Drop Ruleset (#1530, #1531, #1535)
+sub generate_nftables_sos_ruleset {
+    my (%opts) = @_;
+    my $syn_rate  = $opts{syn_rate}  || '50/second';
+    $syn_rate .= '/second' if $syn_rate =~ /^\d+$/;
+    my $syn_burst = int($opts{syn_burst} || 100);
+    return join("\n",
+        '#!/usr/sbin/nft -f',
+        '# TrapGuard v8.1.0 nftables SOS DDoS & Bogon Shield (#1530, #1531, #1535)',
+        'table inet trapguard_sos {',
+        '    set bogons_v4 {',
+        '        type ipv4_addr; flags interval;',
+        '        elements = { 0.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 }',
+        '    }',
+        '    chain prerouting {',
+        '        type filter hook prerouting priority raw; policy accept;',
+        '        tcp flags & (fin|syn|rst|psh|ack|urg) == 0 counter drop',
+        '        tcp flags & (fin|syn) == (fin|syn) counter drop',
+        '        tcp flags & (syn|rst) == (syn|rst) counter drop',
+        '        tcp flags & (fin|psh|urg) == (fin|psh|urg) counter drop',
+        "        tcp flags syn limit rate over $syn_rate burst $syn_burst packets counter drop",
+        '    }',
+        '}',
+    ) . "\n";
+}
+
+# Linux Kernel sysctl L3/L4 DDoS Hardening Plan (#1545)
+sub generate_sysctl_hardening_plan {
+    my %kv = (
+        'net.ipv4.tcp_syncookies'              => 1,
+        'net.ipv4.tcp_max_syn_backlog'         => 8192,
+        'net.core.netdev_max_backlog'          => 16384,
+        'net.ipv4.conf.all.rp_filter'          => 1,
+        'net.ipv4.conf.default.rp_filter'      => 1,
+        'net.ipv4.tcp_rfc1337'                 => 1,
+        'net.ipv4.conf.all.accept_redirects'   => 0,
+        'net.ipv6.conf.all.accept_redirects'   => 0,
+        'net.ipv4.conf.all.send_redirects'     => 0,
+        'net.ipv4.icmp_echo_ignore_broadcasts' => 1,
+    );
+    my $conf = "# TrapGuard v8.1.0 Kernel L3/L4 Hardening Plan\n"
+             . join("\n", map { "$_ = $kv{$_}" } sort keys %kv) . "\n";
+    return { %kv, sysctl_conf => $conf };
+}
+
+# L3/L4 Defense Posture Scorecard (0-100) (#1550)
+sub l3_l4_posture_scorecard {
+    shift if ref($_[0]) && eval { $_[0]->isa(__PACKAGE__) };
+    my (%s) = @_;
+    my $score = 0;
+    my @checks;
+    my $add = sub {
+        my ($name, $pts, $ok, $note) = @_;
+        $score += $pts if $ok;
+        push @checks, { check => $name, points => $pts, ok => ($ok ? 1 : 0), note => $note };
+    };
+    $add->('Active firewall driver',    25, $s{driver_active},       $s{driver} || 'unknown');
+    $add->('nftables backend/overflow', 20, $s{nftables_available},  'Unlimited O(log N) kernel sets');
+    $add->('eBPF XDP pre-sk_buff drop', 25, $s{xdp_available},       'Line-rate packet drop');
+    $add->('eBPF BPF LSM runtime guard',15, $s{bpf_lsm_available},   'SMTP/IMDS/shell kernel guard');
+    $add->('Own-IP + IPv4-mapped shield',15, ($s{own_ips} // 0) > 0, 'Self-lockout immunity');
+    return { score => $score, max_score => 100, checks => \@checks };
+}
+
 1;

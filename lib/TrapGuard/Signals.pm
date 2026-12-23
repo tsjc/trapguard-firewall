@@ -592,4 +592,284 @@ sub gc {
     return 1;
 }
 
+# ---------------------------------------------------------------------------
+# TrapGuard v8.1.0 Advanced Bot, Abuse, Subnet & Campaign Signals (Domain 3)
+# ---------------------------------------------------------------------------
+
+# Credential Stuffing (1 IP -> N users) & Password Spraying (M IPs -> 1 user) (#1711, #1712)
+sub record_credential_attempt {
+    my ($self, %ev) = @_;
+    my $ip   = $ev{ip}       // '';
+    my $user = lc($ev{username} // '');
+    my $ok   = $ev{success} ? 1 : 0;
+    my $now  = int($ev{now} || CORE::time());
+    return { triggered => 0 } unless $ip ne '' && $user ne '';
+    return { triggered => 0 } if $ok;
+
+    my $by_ip = $self->{_cred_by_ip}{$ip} ||= { users => {}, first_ts => $now, last_ts => $now, fails => 0 };
+    if (($now - $by_ip->{first_ts}) > 600) {
+        %$by_ip = ( users => {}, first_ts => $now, last_ts => $now, fails => 0 );
+    }
+    $by_ip->{users}{$user} = 1;
+    $by_ip->{fails}++;
+    $by_ip->{last_ts} = $now;
+
+    my $by_user = $self->{_cred_by_user}{$user} ||= { ips => {}, first_ts => $now, last_ts => $now, fails => 0 };
+    if (($now - $by_user->{first_ts}) > 600) {
+        %$by_user = ( ips => {}, first_ts => $now, last_ts => $now, fails => 0 );
+    }
+    $by_user->{ips}{$ip} = 1;
+    $by_user->{fails}++;
+    $by_user->{last_ts} = $now;
+
+    my $distinct_users = scalar(keys %{ $by_ip->{users} });
+    my $distinct_ips   = scalar(keys %{ $by_user->{ips} });
+    my $stuff_thresh   = int($ev{stuffing_threshold} // 6);
+    my $spray_thresh   = int($ev{spraying_threshold} // 5);
+
+    if ($distinct_users >= $stuff_thresh) {
+        return {
+            triggered      => 1,
+            attack_type    => 'credential_stuffing',
+            distinct_users => $distinct_users,
+            fails          => $by_ip->{fails},
+            risk_delta     => 55,
+        };
+    }
+    if ($distinct_ips >= $spray_thresh) {
+        return {
+            triggered    => 1,
+            attack_type  => 'password_spraying',
+            username     => $user,
+            distinct_ips => $distinct_ips,
+            fails        => $by_user->{fails},
+            risk_delta   => 45,
+        };
+    }
+    return { triggered => 0, distinct_users => $distinct_users, distinct_ips => $distinct_ips };
+}
+
+# Payment/Checkout Carding & SMS/OTP Pumping Detectors (#1714, #1715)
+sub record_checkout_attempt {
+    my ($self, %ev) = @_;
+    my $ip     = $ev{ip}     // '';
+    my $status = int($ev{status} || 200);
+    my $now    = int($ev{now}    || CORE::time());
+    return { triggered => 0 } unless $ip ne '';
+    my $b = $self->{_carding}{$ip} ||= { fails => 0, total => 0, first_ts => $now };
+    %$b = ( fails => 0, total => 0, first_ts => $now ) if ($now - $b->{first_ts}) > 300;
+    $b->{total}++;
+    $b->{fails}++ if $status == 400 || $status == 402 || $status == 422 || $status == 403;
+    my $thresh = int($ev{threshold} // 5);
+    if ($b->{fails} >= $thresh) {
+        return { triggered => 1, attack_type => 'carding_abuse', fails => $b->{fails}, risk_delta => 65 };
+    }
+    return { triggered => 0, fails => $b->{fails} };
+}
+
+sub record_otp_attempt {
+    my ($self, %ev) = @_;
+    my $ip     = $ev{ip}     // '';
+    my $target = $ev{target} // '';
+    my $now    = int($ev{now} || CORE::time());
+    return { triggered => 0 } unless $ip ne '';
+    my $b = $self->{_otp}{$ip} ||= { count => 0, targets => {}, first_ts => $now };
+    %$b = ( count => 0, targets => {}, first_ts => $now ) if ($now - $b->{first_ts}) > 300;
+    $b->{count}++;
+    $b->{targets}{$target} = 1 if $target ne '';
+    my $thresh = int($ev{threshold} // 5);
+    if ($b->{count} >= $thresh) {
+        return { triggered => 1, attack_type => 'sms_otp_pumping', count => $b->{count},
+                 distinct_targets => scalar(keys %{$b->{targets}}), risk_delta => 60 };
+    }
+    return { triggered => 0, count => $b->{count} };
+}
+
+# Cross-Protocol Pivot Detector (SSH/SMTP/FTP brute -> HTTP/panel exploit) (#1716)
+sub record_protocol_pivot {
+    my ($self, %ev) = @_;
+    my $ip    = $ev{ip}    // '';
+    my $proto = lc($ev{protocol} // 'http');
+    my $now   = int($ev{now} || CORE::time());
+    return { triggered => 0 } unless $ip ne '';
+    my $b = $self->{_protos}{$ip} ||= { seen => {}, first_ts => $now };
+    %$b = ( seen => {}, first_ts => $now ) if ($now - $b->{first_ts}) > 900;
+    $b->{seen}{$proto} = $now;
+    my @protos = sort keys %{ $b->{seen} };
+    if (@protos >= 2 && ($b->{seen}{http} || $b->{seen}{panel}) && ($b->{seen}{ssh} || $b->{seen}{smtp} || $b->{seen}{ftp})) {
+        return { triggered => 1, attack_type => 'cross_protocol_pivot', protocols => \@protos, risk_delta => 50 };
+    }
+    return { triggered => 0, protocols => \@protos };
+}
+
+# Autonomous /24 (IPv4) & /48 (IPv6) Subnet Escalation with CGNAT/Starlink Safety Shield (#1719)
+sub record_subnet_offense {
+    my ($self, %ev) = @_;
+    my $ip  = $ev{ip}  // '';
+    my $asn = uc($ev{asn} // '');
+    my $now = int($ev{now} || CORE::time());
+    return { escalated => 0 } unless $ip ne '';
+
+    # Safety shield: never aggregate CGNAT (100.64.0.0/10) or major carrier/Starlink/mobile NAT ASNs
+    my %safe_nat_asn = map { $_ => 1 } qw(AS14593 AS7922 AS20057 AS21928 AS22394 AS7018 AS13335);
+    if ($ip =~ /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./ || ($asn ne '' && $safe_nat_asn{$asn})) {
+        return { escalated => 0, skipped_reason => 'cgnat_or_carrier_nat_shield' };
+    }
+
+    my $subnet;
+    if ($ip =~ /^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/) {
+        $subnet = "$1.0/24";
+    } elsif (index($ip, ':') >= 0) {
+        my @parts = split /:/, lc($ip);
+        $subnet = join(':', ($parts[0]||'0'), ($parts[1]||'0'), ($parts[2]||'0')) . '::/48';
+    } else {
+        return { escalated => 0 };
+    }
+
+    my $b = $self->{_subnets}{$subnet} ||= { ips => {}, first_ts => $now };
+    %$b = ( ips => {}, first_ts => $now ) if ($now - $b->{first_ts}) > 3600;
+    $b->{ips}{$ip} = $now;
+    my $hosts = scalar(keys %{ $b->{ips} });
+    my $thresh = int($ev{threshold} // 5);
+    return {
+        escalated     => ($hosts >= $thresh ? 1 : 0),
+        subnet        => $subnet,
+        hostile_hosts => $hosts,
+        threshold     => $thresh,
+    };
+}
+
+# Residential Proxy Swarm Rotation Detector (1 JA4H/session across N IPs/ASNs) (#1720)
+sub detect_residential_proxy_cohort {
+    my ($self, %ev) = @_;
+    my $fp  = $ev{ja4h} // $ev{ja4} // '';
+    my $ip  = $ev{ip}   // '';
+    my $asn = $ev{asn}  // '';
+    my $now = int($ev{now} || CORE::time());
+    return { triggered => 0 } unless $fp ne '' && $ip ne '';
+    my $b = $self->{_res_proxy}{$fp} ||= { ips => {}, asns => {}, first_ts => $now };
+    %$b = ( ips => {}, asns => {}, first_ts => $now ) if ($now - $b->{first_ts}) > 600;
+    $b->{ips}{$ip} = 1;
+    $b->{asns}{$asn} = 1 if $asn ne '';
+    my $n_ips  = scalar(keys %{ $b->{ips} });
+    my $n_asns = scalar(keys %{ $b->{asns} });
+    my $triggered = ($n_ips >= int($ev{min_ips} // 8) && ($n_asns == 0 || $n_asns >= int($ev{min_asns} // 4))) ? 1 : 0;
+    return { triggered => $triggered, fingerprint => $fp, distinct_ips => $n_ips, distinct_asns => $n_asns,
+             risk_delta => ($triggered ? 50 : 0) };
+}
+
+# Inter-Arrival Time (IAT) Metronomic Bot Periodicity Detector (#1722)
+sub analyze_inter_arrival_cadence {
+    my ($timestamps) = @_;
+    return { robotic => 0, cv => 1.0, samples => 0 }
+        unless ref($timestamps) eq 'ARRAY' && @$timestamps >= 6;
+    my @sorted = sort { $a <=> $b } @$timestamps;
+    my @gaps;
+    for my $i (1 .. $#sorted) {
+        my $d = $sorted[$i] - $sorted[$i - 1];
+        push @gaps, $d if $d > 0;
+    }
+    return { robotic => 0, cv => 1.0, samples => scalar(@gaps) } if @gaps < 5;
+    my $sum = 0; $sum += $_ for @gaps;
+    my $mean = $sum / @gaps;
+    return { robotic => 0, cv => 1.0, samples => scalar(@gaps) } if $mean <= 0;
+    my $var = 0; $var += ($_ - $mean) ** 2 for @gaps;
+    my $std = sqrt($var / @gaps);
+    my $cv  = $std / $mean;
+    return {
+        robotic   => ($cv < 0.12 ? 1 : 0),
+        cv        => sprintf('%.4f', $cv) + 0,
+        mean_sec  => sprintf('%.3f', $mean) + 0,
+        samples   => scalar(@gaps),
+        risk_delta => ($cv < 0.12 ? 35 : 0),
+    };
+}
+
+# Sequential Numeric / IDOR / BOLA Object Enumeration Detector (#1724)
+sub record_idor_probe {
+    my ($self, %ev) = @_;
+    my $ip   = $ev{ip}   // '';
+    my $path = $ev{path} // '';
+    my $now  = int($ev{now} || CORE::time());
+    return { triggered => 0 } unless $ip ne '' && $path =~ m{^(.*)/(\d{1,12})(?:[/?]|$)};
+    my ($prefix, $id) = (lc($1), int($2));
+    my $key = "$ip|$prefix";
+    my $b = $self->{_idor}{$key} ||= { ids => {}, seq_steps => 0, last_id => undef, first_ts => $now };
+    %$b = ( ids => {}, seq_steps => 0, last_id => undef, first_ts => $now ) if ($now - $b->{first_ts}) > 300;
+    $b->{ids}{$id} = 1;
+    if (defined $b->{last_id} && abs($id - $b->{last_id}) == 1) {
+        $b->{seq_steps}++;
+    }
+    $b->{last_id} = $id;
+    my $distinct = scalar(keys %{ $b->{ids} });
+    my $triggered = ($distinct >= int($ev{threshold} // 10) && $b->{seq_steps} >= 5) ? 1 : 0;
+    return { triggered => $triggered, prefix => $prefix, distinct_ids => $distinct,
+             sequential_steps => $b->{seq_steps}, risk_delta => ($triggered ? 45 : 0) };
+}
+
+# Verified Bot, Payment Webhook & AI Crawler Policy Registry (#1732, #1733, #1737)
+sub check_verified_bot_registry {
+    my (%ev) = @_;
+    my $ua = $ev{user_agent} // '';
+    my %catalog = (
+        googlebot     => { re => qr/Googlebot\//i,       category => 'search',  fcrdns => ['googlebot.com', 'google.com'] },
+        bingbot       => { re => qr/bingbot\//i,         category => 'search',  fcrdns => ['search.msn.com'] },
+        applebot      => { re => qr/Applebot\//i,        category => 'search',  fcrdns => ['applebot.apple.com'] },
+        stripe        => { re => qr/Stripe\/1\.0/i,      category => 'webhook', fcrdns => ['stripe.com'] },
+        paypal        => { re => qr/PayPal/i,            category => 'webhook', fcrdns => ['paypal.com'] },
+        github_hook   => { re => qr/GitHub-Hookshot\//i, category => 'webhook', fcrdns => ['github.com'] },
+        oai_search    => { re => qr/OAI-SearchBot/i,     category => 'ai_search', fcrdns => ['openai.com'] },
+        gptbot        => { re => qr/GPTBot\//i,          category => 'ai_train',  fcrdns => ['openai.com'] },
+        claudebot     => { re => qr/ClaudeBot\//i,       category => 'ai_train',  fcrdns => ['anthropic.com'] },
+    );
+    for my $name (sort keys %catalog) {
+        if ($ua =~ $catalog{$name}{re}) {
+            return {
+                matched  => 1,
+                bot_id   => $name,
+                category => $catalog{$name}{category},
+                fcrdns_suffixes => $catalog{$name}{fcrdns},
+            };
+        }
+    }
+    return { matched => 0, bot_id => undef, category => 'unknown', fcrdns_suffixes => [] };
+}
+
+# Opportunistic Mass Scanner vs Targeted Single-Tenant Attacker Triage (#1745)
+sub classify_scanner_vs_targeted {
+    my (%ev) = @_;
+    my $tenants = int($ev{distinct_tenants} // 1);
+    my $generic = int($ev{generic_probe_hits} // 0);
+    my $custom  = int($ev{custom_app_hits} // 0);
+    if ($tenants >= 4 && $generic >= 3) {
+        return { profile => 'opportunistic_mass_scanner', priority => 'medium', recommended_ttl => 86400 };
+    }
+    if ($tenants <= 2 && $custom >= 2) {
+        return { profile => 'targeted_attacker', priority => 'critical', recommended_ttl => 604800 };
+    }
+    return { profile => 'ambiguous', priority => 'low', recommended_ttl => 3600 };
+}
+
+# Top-N Live Signals Snapshot for CLI & UI (#1747)
+sub top_signals {
+    my ($self, $limit) = @_;
+    $limit = int($limit || 10);
+    my @risk = sort { ($self->{_risk_scores}{$b}{score}||0) <=> ($self->{_risk_scores}{$a}{score}||0) }
+               keys %{ $self->{_risk_scores} || {} };
+    @risk = splice(@risk, 0, $limit) if @risk > $limit;
+    my @top_ips = map {
+        { ip => $_, score => $self->{_risk_scores}{$_}{score}, reasons => $self->{_risk_scores}{$_}{reasons} }
+    } @risk;
+
+    my @ja4s;
+    for my $fp (keys %{ $self->{_ja4_cohorts} || {} }) {
+        my $ev = $self->evaluate_ja4_cohort($fp);
+        push @ja4s, { ja4 => $fp, %$ev };
+    }
+    @ja4s = sort { ($b->{score}||0) <=> ($a->{score}||0) } @ja4s;
+    @ja4s = splice(@ja4s, 0, $limit) if @ja4s > $limit;
+
+    return { top_risk_ips => \@top_ips, top_ja4_cohorts => \@ja4s };
+}
+
 1;

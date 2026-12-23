@@ -734,6 +734,32 @@ HTML;
             . '<div><div class="tp-kicker">TRIGGERED SIGNATURES</div><div class="tp-chips">' . implode('', array_map(fn($r) => '<span class="tp-rule">' . self::esc($r) . '</span>', $pub['reasons'])) . '</div></div>'
             . '</div></div>';
 
+        // Explainable CTI Verdict & Signal Weights Card (#2024, #2419)
+        $exp = $store->explainIpDecision($ip);
+        if (is_array($exp)) {
+            $sigItems = '';
+            foreach ((array)($exp['signals'] ?? []) as $sg) {
+                if (!is_array($sg)) continue;
+                $w = (int)($sg['weight'] ?? 0);
+                $pct = min(100, max(5, $w));
+                $sigItems .= '<div style="margin:6px 0"><div style="display:flex;justify-content:space-between;font-size:13px"><span>'
+                    . self::esc((string)($sg['signal'] ?? $sg['factor'] ?? 'signal')) . '</span><strong class="tp-mono">+' . $w . '</strong></div>'
+                    . '<div style="height:6px;background:rgba(148,163,184,0.2);border-radius:4px;overflow:hidden">'
+                    . '<div style="width:' . $pct . '%;height:100%;background:#dc2626"></div></div></div>';
+            }
+            if ($sigItems === '') {
+                $sigItems = '<p class="tp-muted">No active threat signals recorded for this IP.</p>';
+            }
+            $h .= '<div class="tp-card tp-mb"><div class="tp-card-head"><div>'
+                . '<h2>Explainable CTI Verdict</h2>'
+                . '<p class="tp-muted" style="margin:0">Verdict: <strong>' . self::esc(strtoupper((string)($exp['verdict'] ?? 'clean')))
+                . '</strong> · Score: <strong class="tp-mono">' . (int)($exp['risk_score'] ?? 0) . '/100</strong></p></div>'
+                . '<div class="tp-chips">'
+                . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/explain?ip=' . rawurlencode($ip) . '">Explain JSON</a>'
+                . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/ip-history?ip=' . rawurlencode($ip) . '">Timeline JSON</a>'
+                . '</div></div>' . $sigItems . '</div>';
+        }
+
         // Network Type (ISP / Datacenter / Mobile / VPN) & Open Proxy Scan Card
         $intel = $store->getIpIntel($ip);
         if (is_array($intel)) {
@@ -1370,9 +1396,90 @@ HTML;
             . '<div class="tp-meta-tile"><span>P75 LCP</span><strong class="tp-mono">' . self::esc($lcpTxt) . '</strong></div>'
             . '<div class="tp-meta-tile"><span>P75 CLS</span><strong class="tp-mono">' . self::esc($clsTxt) . '</strong></div>'
             . '<div class="tp-meta-tile"><span>P75 INP</span><strong class="tp-mono">' . self::esc($inpTxt) . '</strong></div>'
+            . '</div></div></div>';
+
+        // Predictive Threat Forecast & Trending CVEs Cards (#2418)
+        $fc = $store->getThreatForecast(10, 60);
+        $trCves = $store->getTrendingCves(6);
+        $fcRows = '';
+        foreach (array_slice((array)($fc['items'] ?? []), 0, 5) as $fi) {
+            if (!is_array($fi)) continue;
+            $fip = (string)($fi['ip'] ?? '');
+            $fcRows .= '<tr><td class="tp-mono"><a href="/ip/' . rawurlencode($fip) . '">' . self::esc($fip) . '</a></td>'
+                . '<td class="tp-mono">' . (int)($fi['forecast_score'] ?? 0) . '</td>'
+                . '<td>' . self::esc((string)($fi['category'] ?? 'multi')) . '</td></tr>';
+        }
+        if ($fcRows === '') {
+            $fcRows = '<tr><td colspan="3" class="tp-muted">No high-velocity forecast candidates right now.</td></tr>';
+        }
+        $cveChips = '';
+        foreach (array_slice((array)($trCves['trending'] ?? []), 0, 8) as $tc) {
+            if (!is_array($tc)) continue;
+            $cveChips .= '<span class="tp-rule">' . self::esc((string)($tc['rule'] ?? 'rule')) . ' (' . (int)($tc['hits'] ?? 0) . ')</span>';
+        }
+        if ($cveChips === '') {
+            $cveChips = '<span class="tp-chip">Monitoring 2025–2026 CVE signatures &amp; SemanticWAF AST classes</span>';
+        }
+        $h .= '<div class="tp-grid-2 tp-mb">'
+            . '<div class="tp-card"><div class="tp-card-head"><div><h2>Predictive Threat Forecast</h2>'
+            . '<p class="tp-muted" style="margin:0">High-velocity attackers ranked for proactive pre-banning before first touch.</p></div>'
+            . '<div class="tp-chips"><a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/forecast.txt">Feed</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/threat-forecast">JSON</a></div></div>'
+            . '<table class="tp-table"><thead><tr><th>IP</th><th>Score</th><th>Vector</th></tr></thead><tbody>' . $fcRows . '</tbody></table></div>'
+            . '<div class="tp-card"><div class="tp-card-head"><div><h2>Trending CVEs &amp; Zero-Day Defense</h2>'
+            . '<p class="tp-muted" style="margin:0">Live exploit velocity plus STIX 2.1, OCSF v1.3, and delta blocklist feeds.</p></div>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/cves">CVE Matrix &rarr;</a></div>'
+            . '<div class="tp-chips" style="margin-top:8px">' . $cveChips . '</div>'
+            . '<div class="tp-chips" style="margin-top:12px">'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/stix">STIX 2.1</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/ocsf">OCSF v1.3</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/nftables.nft">nftables</a>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/feeds/blocklist.delta">Delta Feed</a>'
             . '</div></div></div></div>';
 
         return self::shell("Threat Stats, Worst Countries & System Status — $siteName", 'status', $h, $siteName);
+    }
+
+    public static function renderCvesPage(Store $store, string $pubUrl, string $siteName): string
+    {
+        [$rulesTxt] = $store->getMasterRules();
+        $entries = [];
+        $pending = null;
+        foreach (preg_split('/\r?\n/', (string)$rulesTxt) as $line) {
+            if (preg_match('/^#\s*@cve\s+(CVE-\d{4}-\d+)\s*\|\s*cvss:([0-9.]+)\s*\|\s*kev:(\w+)\s*\|\s*(.+)$/i', $line, $m)) {
+                $pending = [
+                    'cve'     => strtoupper($m[1]),
+                    'cvss'    => (float)$m[2],
+                    'kev'     => strtolower($m[3]) === 'yes',
+                    'summary' => trim($m[4]),
+                    'rule'    => '',
+                ];
+            } elseif ($pending !== null && trim($line) !== '' && !str_starts_with(trim($line), '#')) {
+                $pending['rule'] = trim($line);
+                $entries[] = $pending;
+                $pending = null;
+            }
+        }
+        $rows = '';
+        foreach ($entries as $e) {
+            $badge = $e['kev'] ? '<span class="tp-badge tp-badge-red">CISA KEV</span>' : '<span class="tp-chip">Active</span>';
+            $rows .= '<tr><td class="tp-mono"><strong>' . self::esc($e['cve']) . '</strong></td>'
+                . '<td class="tp-mono">' . number_format($e['cvss'], 1) . '</td>'
+                . '<td>' . $badge . '</td>'
+                . '<td>' . self::esc($e['summary']) . '</td>'
+                . '<td class="tp-mono">' . self::esc($e['rule']) . '</td></tr>';
+        }
+        if ($rows === '') {
+            $rows = '<tr><td colspan="5" class="tp-muted">Syncing CVE metadata from rules.conf...</td></tr>';
+        }
+        $h = '<div class="tp-container tp-main">'
+            . '<div class="tp-card tp-mb"><div class="tp-card-head"><div>'
+            . '<h1>CVE &amp; CISA KEV Coverage Matrix</h1>'
+            . '<p class="tp-muted">Zero-false-positive static exploit signatures backed by TrapGuard v8.1 SemanticWAF AST analysis for unknown zero-days (SQLi, RCE, SSRF, XSS, SSTI, XXE, NoSQL, JWT, GraphQL, HTTP Smuggling).</p></div>'
+            . '<a class="tp-btn tp-btn-sm tp-btn-outline" href="/api/trending-cves">Trending JSON</a></div>'
+            . '<pre class="tp-code">' . self::esc("trapguard-ctl cve-status CVE-2025-3248 --json\ntrapguard-ctl waf-test \"/api/v1/validate/code?x=' UNION SELECT 1--\"") . '</pre>'
+            . '<table class="tp-table"><thead><tr><th>CVE</th><th>CVSS</th><th>Status</th><th>Description</th><th>Signature</th></tr></thead><tbody>' . $rows . '</tbody></table></div></div>';
+        return self::shell("CVE & CISA KEV Coverage Matrix — $siteName", 'cves', $h, $siteName);
     }
 
     public static function renderWorldAttackMapSvg(Store $store): string

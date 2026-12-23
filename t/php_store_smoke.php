@@ -368,6 +368,38 @@ $assert(!empty($expClean['ok']) && ($expClean['verdict'] ?? '') === 'clean' && i
 $expBad = $store->explainIpDecision('not-an-ip');
 $assert(empty($expBad['ok']), 'Store::explainIpDecision rejects invalid IP input');
 
+// v8.1.0 Domain 6: Delta, Tiered, Vendor, STIX 2.1, OCSF 1.3, ASN Scorecard, Trending CVEs, IP History & Anti-Poisoning
+$delta = $store->getDeltaFeed(0, 100);
+$assert(!empty($delta['ok']) && isset($delta['added'], $delta['removed'], $delta['cursor']), 'Store::getDeltaFeed returns incremental +IP/-IP delta payload');
+$tiered = $store->getTieredFeed('critical', 100);
+$assert(($tiered['tier'] ?? '') === 'critical' && is_array($tiered['items']), 'Store::getTieredFeed returns score-tiered critical feed');
+$nftFeed = $store->exportVendorFeed('nftables', 50);
+$assert(strpos($nftFeed, 'table inet trapguard_feed') !== false, 'Store::exportVendorFeed generates nftables set syntax');
+$ngxFeed = $store->exportVendorFeed('nginx', 50);
+$assert(strpos($ngxFeed, 'Nginx/OpenResty deny list') !== false, 'Store::exportVendorFeed generates nginx deny syntax');
+$mkFeed = $store->exportVendorFeed('mikrotik', 50);
+$assert(strpos($mkFeed, '/ip firewall address-list') !== false, 'Store::exportVendorFeed generates MikroTik RouterOS syntax');
+$stix = $store->exportStixBundle(50);
+$assert(($stix['type'] ?? '') === 'bundle' && is_array($stix['objects']), 'Store::exportStixBundle exports valid STIX 2.1 bundle');
+$ocsf = $store->exportOcsfEvents(50);
+$assert(!empty($ocsf['ok']) && ($ocsf['schema'] ?? '') === 'ocsf-1.3.0' && is_array($ocsf['events']), 'Store::exportOcsfEvents exports OCSF v1.3.0 events');
+$asnCard = $store->getAsnScorecard(20);
+$assert(!empty($asnCard['ok']) && is_array($asnCard['asns']), 'Store::getAsnScorecard returns hostile ASN rollup');
+$trend = $store->getTrendingCves(20);
+$assert(!empty($trend['ok']) && is_array($trend['trending']), 'Store::getTrendingCves returns trending rule/CVE leaderboard');
+$hist = $store->getIpHistory('198.51.100.77');
+$assert(!empty($hist['ok']) && isset($hist['timeline']) && is_array($hist['timeline']), 'Store::getIpHistory returns IP reputation timeline');
+$qOk = Store::evaluateAntiPoisoningQuorum([['org' => 'orgA', 'trust' => 0.9], ['org' => 'orgB', 'trust' => 0.8]]);
+$assert(!empty($qOk['accepted']) && $qOk['distinct_orgs'] === 2, 'Store::evaluateAntiPoisoningQuorum accepts multi-org trusted quorum');
+$qFail = Store::evaluateAntiPoisoningQuorum([['org' => 'orgA', 'trust' => 0.9], ['org' => 'orgA', 'trust' => 0.9]]);
+$assert(empty($qFail['accepted']) && $qFail['distinct_orgs'] === 1, 'Store::evaluateAntiPoisoningQuorum blocks single-org Sybil poisoning');
+$cbTrip = Store::checkUndoStormCircuitBreaker(8, 12, 0.25, 5);
+$assert(!empty($cbTrip['tripped']) && ($cbTrip['action'] ?? '') === 'downgrade_rule_to_monitor', 'Store::checkUndoStormCircuitBreaker trips on high undo ratio');
+$cvesHtml = PortalViews::renderCvesPage($store, 'https://trapguardfirewall.com', 'TrapGuard');
+$assert(strpos($cvesHtml, 'CVE &amp; CISA KEV Coverage Matrix') !== false, 'PortalViews::renderCvesPage renders CVE coverage matrix');
+$statusHtml2 = PortalViews::renderStatusPage($store, 'https://trapguardfirewall.com', 'TrapGuard');
+$assert(strpos($statusHtml2, 'Predictive Threat Forecast') !== false && strpos($statusHtml2, '/cves') !== false, 'PortalViews::renderStatusPage renders Predictive Threat Forecast & CVE Matrix cards');
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }
