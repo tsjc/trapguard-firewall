@@ -7,6 +7,7 @@ Options -Indexes
 
     # Block direct web access to internal PHP libraries, cron jobs, seeds, backups, logs, or fallback storage
     RewriteRule ^(?:lib|data|storage|cron_[A-Za-z0-9_]+\.php|error_log)(?:/|$) - [F,L]
+    RewriteCond %{REQUEST_URI} !^/feeds/(?:nginx-deny|rules)\.conf$
     RewriteRule \.(?:bak|old|swp|swo|sql|jsonl|log|conf|env|ini)$ - [F,L,NC]
 
     # Route all non-file requests through index.php
