@@ -26,6 +26,7 @@ use TrapGuard::SemanticWAF ();
 use TrapGuard::Signals ();
 use TrapGuard::Labyrinth ();
 use TrapGuard::Blamer ();
+use TrapGuard::FalsePositiveShield ();
 
 my %LOG_LEVELS = (
     debug => 10,
@@ -953,6 +954,22 @@ sub load_all {
         seq_window_sec     => int($cfg->{api_sequence_window_sec} || 300),
         seq_violation_min  => int($cfg->{api_sequence_violation_threshold} || 3),
     );
+    $self->{fp_shield} ||= TrapGuard::FalsePositiveShield->new(
+        enabled                => TrapGuard::Config::to_bool($cfg->{fp_shield_enabled} // 1),
+        auto_mute_enabled      => TrapGuard::Config::to_bool($cfg->{fp_auto_mute_enabled} // 1),
+        auto_mute_window_sec   => int($cfg->{fp_auto_mute_window_sec} || 300),
+        auto_mute_unique_ips   => int($cfg->{fp_auto_mute_unique_ips} || 25),
+        auto_mute_ratio        => defined $cfg->{fp_auto_mute_ratio} ? ($cfg->{fp_auto_mute_ratio} + 0) : 0.15,
+        auto_mute_ttl_sec      => int($cfg->{fp_auto_mute_ttl_sec} || 3600),
+        known_good_enabled     => TrapGuard::Config::to_bool($cfg->{fp_known_good_enabled} // 1),
+        known_good_threshold   => defined $cfg->{fp_known_good_threshold} ? ($cfg->{fp_known_good_threshold} + 0) : 10.0,
+        known_good_half_life   => int($cfg->{fp_known_good_half_life} || 1800),
+        same_origin_404_exempt => TrapGuard::Config::to_bool($cfg->{fp_same_origin_404_exempt} // 1),
+        staging_audit_mode     => TrapGuard::Config::to_bool($cfg->{fp_staging_audit_mode} // 1),
+        office_nat_exempt      => TrapGuard::Config::to_bool($cfg->{fp_office_nat_exempt} // 1),
+        ledger_file            => File::Spec->catfile($paths->{data_dir}, 'fp-ledger.json'),
+        maintenance_file       => File::Spec->catfile($paths->{data_dir}, 'maintenance.json'),
+    );
 
     my $prev_cooldown = ($self->{fw} && ref($self->{fw}{_cooldown}) eq 'HASH')
         ? $self->{fw}{_cooldown}
@@ -1284,16 +1301,51 @@ sub process_line {
     # Behavioral zero-false-positive detectors (only evaluated when no static rule matched)
     my $is_burst = 0;
     if (!$match) {
+        # v8.3.0 Zero-FP Shield: record Known-Good positive reputation for clean GET/HEAD 200/304 hits (#88)
+        # Anti-gaming: credit immediately on browser static assets (CSS/JS/img/font) or rate-limited
+        # to 1 credit per 30s for HTML GET/HEAD so POST flooders & zero-asset scrapers cannot spoof trust.
+        my $kg_method = uc($entry->{method} // 'GET');
+        if ($self->{fp_shield} && $entry->{status} && ($entry->{status} == 200 || $entry->{status} == 304)
+            && ($kg_method eq 'GET' || $kg_method eq 'HEAD'))
+        {
+            my $is_kg_asset = ($norm_path_pre =~ /\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot)\z/i) ? 1 : 0;
+            my $last_kg     = $self->{_fp_clean_last}{$entry->{ip}} || 0;
+            if ($is_kg_asset || ($now - $last_kg) >= 30) {
+                $self->{_fp_clean_last}{$entry->{ip}} = $now;
+                $self->{fp_shield}->record_clean_hit(
+                    $entry->{ip},
+                    status => $entry->{status},
+                    path   => $norm_path_pre,
+                    now    => $now,
+                );
+                if (scalar(keys %{$self->{_fp_clean_last}}) > 4_000) {
+                    $self->{_fp_clean_last} = {};
+                }
+            }
+            $self->{fp_shield}->observe_visitor($entry->{domain}, $entry->{ip}, $now);
+        }
+
         # Track 4xx-to-2xx error ratio anomaly (flags IPs with >=90% 4xx across >=25 unique non-asset paths in 120s)
         if (!$is_discovery_path && TrapGuard::Config::to_bool($self->{config}{error_ratio_enabled}) && $entry->{status}) {
             my $is_static_asset = ($norm_path_pre =~ /\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm)\z/i) ? 1 : 0;
+            # v8.3.0 Zero-FP Shield: subtract same-origin Referer broken-link 404s (#48)
+            my $is_same_origin_404 = 0;
+            if (!$is_static_asset && $entry->{status} == 404 && $self->{fp_shield} && defined $entry->{referer}) {
+                my $so = $self->{fp_shield}->is_benign_same_origin_404(
+                    status  => $entry->{status},
+                    domain  => ($entry->{domain} // ''),
+                    referer => $entry->{referer},
+                    path    => $norm_path_pre,
+                );
+                $is_same_origin_404 = 1 if $so->{suppress_404_score};
+            }
             my $er = $self->{_error_ratio}{$entry->{ip}} ||= { err => {}, ok => 0, last_ts => $now };
             if (($now - ($er->{last_ts} || 0)) > 120) {
                 $er->{err} = {};
                 $er->{ok}  = 0;
             }
             $er->{last_ts} = $now;
-            if (!$is_static_asset && $entry->{status} >= 400 && $entry->{status} < 500) {
+            if (!$is_static_asset && !$is_same_origin_404 && $entry->{status} >= 400 && $entry->{status} < 500) {
                 $er->{err}{$norm_path_pre} = $now if scalar(keys %{$er->{err}}) < 100 || exists $er->{err}{$norm_path_pre};
             }
             elsif ($entry->{status} >= 200 && $entry->{status} < 400) {
@@ -2374,6 +2426,40 @@ sub process_line {
 sub _dispatch_block {
     my ($self, $entry, $match, %opts) = @_;
     my $now = CORE::time();
+
+    # v8.3.0 Zero-FP Shield pre-ban gate: maintenance window, rule hit-rate auto-mute,
+    # staging/dev auto-audit, and Known-Good trusted-visitor protection (#29, #63, #86, #88, #89)
+    if ($self->{fp_shield} && $self->{fp_shield}{enabled}) {
+        my $rh = $self->{fp_shield}->record_rule_hit($match->{rule}, $entry->{ip}, $entry->{domain}, $now);
+        if ($rh->{just_muted}) {
+            $self->log_msg('warn', "FP-SHIELD AUTO-MUTE: rule='$match->{rule}' $rh->{info}{reason}");
+        }
+        my $safety = $self->{fp_shield}->evaluate_block_safety(
+            ip           => $entry->{ip},
+            rule         => ($match->{rule}   // ''),
+            type         => ($match->{type}   // ''),
+            domain       => ($entry->{domain} // ''),
+            path         => ($match->{path}   // $entry->{target} // ''),
+            method       => ($entry->{method} // 'GET'),
+            attack_score => int($match->{score} || 0),
+            now          => $now,
+        );
+        if ($safety->{trusted_visitor_alert}) {
+            $self->log_msg('warn', sprintf('FP-SHIELD TRUSTED-VISITOR: ip=%s action=%s rule=%s kg_score=%.1f',
+                $entry->{ip}, $safety->{action}, ($match->{rule} // ''), ($safety->{known_good_score} || 0)));
+        }
+        if (!$safety->{allow_block}) {
+            $self->{protected_skips}++;
+            return {
+                ok     => 1,
+                status => $safety->{action},
+                reason => $safety->{reason},
+                rule   => $match->{rule},
+                ip     => $entry->{ip},
+            };
+        }
+        $self->{fp_shield}->record_ban($match->{rule}, $now);
+    }
 
     # Auto-quarantine guard: if a static rule triggers >5% of >=200 total requests in 5 min, quarantine it (#1146)
     if (TrapGuard::Config::to_bool($self->{config}{auto_quarantine_rules}) && defined $match->{rule} && !$opts{bypass_threshold}) {

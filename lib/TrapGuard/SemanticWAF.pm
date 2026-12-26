@@ -59,6 +59,10 @@ sub new {
         block_score              => $block_score,
         domain_overrides         => (ref($opts{domain_overrides}) eq 'HASH' ? $opts{domain_overrides} : {}),
         uri_overrides            => (ref($opts{uri_overrides})    eq 'HASH' ? $opts{uri_overrides}    : {}),
+        param_exclusions         => (ref($opts{param_exclusions}) eq 'ARRAY'
+                                        ? { map { lc($_) => 1 } @{$opts{param_exclusions}} }
+                                        : (ref($opts{param_exclusions}) eq 'HASH' ? $opts{param_exclusions} : {})),
+        cms_profile              => ($opts{cms_profile} // ''),
     }, $class;
 }
 
@@ -463,17 +467,42 @@ sub analyze_request {
         }
     }
 
-    # CMS-aware false-positive exclusion profile (#1654)
+    # CMS-aware false-positive exclusion profile (#36, #1654)
     my $cms_profile = lc($req{cms_profile} // $self->{cms_profile} // '');
-    if ($cms_profile eq 'wordpress_editor' && $target =~ m{^/(?:wp-json/wp/v2/|wp-admin/post\.php)}) {
+    if (($cms_profile eq 'wordpress_editor' || $cms_profile eq 'elementor')
+        && $target =~ m{^/(?:wp-json/wp/v2/|wp-admin/(?:post|admin-ajax)\.php)})
+    {
         $skip_cats{xss} = 1; # Gutenberg/Elementor legitimately POST HTML markup
+    }
+    elsif ($cms_profile eq 'joomla_admin' && $target =~ m{^/administrator/index\.php}i) {
+        $skip_cats{xss} = 1;
+    }
+    elsif ($cms_profile eq 'drupal_admin' && $target =~ m{^/(?:node/\d+/edit|admin/content)}i) {
+        $skip_cats{xss} = 1;
+    }
+    elsif ($cms_profile eq 'laravel_livewire' && $target =~ m{^/livewire/message/}i) {
+        $skip_cats{xss} = 1;
     }
     elsif ($cms_profile eq 'graphql_api' && $target =~ m{^/graphql\b}i) {
         $skip_cats{graphql_introspection} = 1;
     }
 
+    # Scoped parameter-only exclusions (#37) & opaque JWT/OAuth token masking (#35)
+    my $clean_chunk = $decoded;
+    if (ref($self->{param_exclusions}) eq 'HASH' && keys %{$self->{param_exclusions}}) {
+        $clean_chunk = strip_excluded_params($clean_chunk, $self->{param_exclusions});
+    }
+    if (ref($req{param_exclusions}) eq 'ARRAY' && @{$req{param_exclusions}}) {
+        my %req_ex = map { lc($_) => 1 } @{$req{param_exclusions}};
+        $clean_chunk = strip_excluded_params($clean_chunk, \%req_ex);
+    }
+    my $token_safe_chunk = mask_opaque_tokens($clean_chunk);
+
     my @all_hits;
-    for my $chunk ($decoded, @{_extract_base64_fragments($target)}) {
+    # Protocol & API checks run on $clean_chunk first so JWT alg:none/jku/x5u attacks are STILL caught!
+    push @all_hits, @{analyze_protocol_and_api($clean_chunk, \%req, \%skip_cats)};
+
+    for my $chunk ($token_safe_chunk, @{_extract_base64_fragments($target)}) {
         push @all_hits, @{analyze_sql($chunk)}                          unless $skip_cats{sqli};
         push @all_hits, @{analyze_shell($chunk)}                        unless $skip_cats{rce};
         push @all_hits, @{analyze_php($chunk)}                          unless $skip_cats{php};
@@ -481,7 +510,6 @@ sub analyze_request {
         push @all_hits, @{analyze_xss($chunk)}                          unless $skip_cats{xss};
         push @all_hits, @{analyze_ssti_xxe($chunk)}                     unless $skip_cats{ssti};
         push @all_hits, @{analyze_ssrf($chunk)}                         unless $skip_cats{ssrf};
-        push @all_hits, @{analyze_protocol_and_api($chunk, \%req, \%skip_cats)};
         push @all_hits, @{analyze_ai_prompt_and_mcp($chunk, \%req)}     unless $skip_cats{ai_mcp};
     }
     if (defined $req{body} && length($req{body}) > 0) {
@@ -1112,6 +1140,36 @@ sub import_seclang_rules {
         }
     }
     return { imported => \@imported, count => scalar(@imported), skipped => $skipped };
+}
+
+# =========================================================================
+# Wave 4 (v8.3.0) — Zero-FP Token Masking, Scoped Param Exclusions & UTF-8
+# =========================================================================
+
+# Mask valid 3-part JWTs & opaque high-entropy OAuth/CSRF tokens before SQL/XSS/shell
+# lexical scanning so random base64url characters never cause FPs (#35).
+# (JWT header tampering like alg:none/jku/x5u is ALREADY inspected earlier by analyze_protocol_and_api.)
+sub mask_opaque_tokens {
+    my ($str) = @_;
+    return '' unless defined $str && $str ne '';
+    my $out = $str;
+    # 3-part JWT (header.payload.signature) where signature >= 16 base64url chars
+    $out =~ s/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}\b/__TG_JWT__/g;
+    # Opaque OAuth/CSRF/HMAC parameters carrying pure base64url/hex strings (>=24 chars, no quotes/spaces/brackets)
+    $out =~ s/([?&](?:state|code|code_verifier|code_challenge|nonce|csrf_token|_token|hmac|signature|sig|fbclid|gclid|utm_content)=)[A-Za-z0-9_.\-~]{24,512}(?=&|\s|\z)/${1}__TG_TOKEN__/gi;
+    return $out;
+}
+
+# Strip only specifically exempted query/form parameter values (leaving every other param inspected, #37)
+sub strip_excluded_params {
+    my ($str, $ex_hash) = @_;
+    return $str unless defined $str && ref($ex_hash) eq 'HASH' && keys %$ex_hash;
+    my $out = $str;
+    for my $k (keys %$ex_hash) {
+        next unless $ex_hash->{$k} && defined $k && $k =~ /\A[A-Za-z0-9_.\-\[\]]+\z/;
+        $out =~ s/((?:^|[?&;\n])\Q$k\E=)[^&\n]*/${1}__TG_EXEMPT__/gi;
+    }
+    return $out;
 }
 
 1;

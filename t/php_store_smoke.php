@@ -414,6 +414,15 @@ $assert(strpos($hapAcl, 'HAProxy ACL Blocklist') !== false, 'Store::exportFeedFo
 $rpzZone = $store->exportFeedFormat('rpz', 50);
 $assert(strpos($rpzZone, 'TrapGuard BIND RPZ') !== false, 'Store::exportFeedFormat generates BIND RPZ trigger zone');
 
+// v8.3.0 Zero-FP Fleet Quorum & Leaderboard (#84, #85)
+$fp1 = $store->recordFalsePositiveReport(['rule' => 'noisy-demo-rule', 'node' => 'srv-a', 'path' => '/shop/widget']);
+$fp2 = $store->recordFalsePositiveReport(['rule' => 'noisy-demo-rule', 'node' => 'srv-b', 'path' => '/shop/widget']);
+$fp3 = $store->recordFalsePositiveReport(['rule' => 'noisy-demo-rule', 'node' => 'srv-c', 'path' => '/shop/widget']);
+$assert(!empty($fp1['ok']) && $fp1['auto_demote_recommended'] === false, 'Store::recordFalsePositiveReport waits for 3-node quorum');
+$assert(!empty($fp3['ok']) && $fp3['quorum_nodes_24h'] === 3 && $fp3['auto_demote_recommended'] === true, 'Store::recordFalsePositiveReport triggers auto-demote at 3-node quorum');
+$fplb = $store->getFalsePositiveLeaderboard(10);
+$assert(!empty($fplb['ok']) && count($fplb['rules']) >= 1 && $fplb['rules'][0]['rule'] === 'noisy-demo-rule', 'Store::getFalsePositiveLeaderboard ranks top noisy rules');
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }

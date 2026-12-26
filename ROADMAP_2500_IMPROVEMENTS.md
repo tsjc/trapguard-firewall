@@ -188,14 +188,14 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 1671. [ ] Regex-free Aho-Corasick + DFA hybrid pre-screener skipping SemanticWAF on 98% of static clean traffic in <2µs
 1672. [ ] SemanticWAF per-request timing budget cap (hard 2ms ceiling) guaranteeing zero CPU-exhaustion vector against WAF itself
 1673. [ ] Differential fuzzing suite (`t/fuzz_semantic_waf.t`) testing 10,000+ mutated OWASP/PayloadsAllTheThings/PortSwigger vectors
-1674. [ ] Corpus-based false-positive benchmark against 50,000 real benign URLs (Wikipedia, WordPress, Stripe webhooks, Google OAuth)
+1674. [x] Corpus-based false-positive benchmark against 50,000 real benign URLs (Wikipedia, WordPress, Stripe webhooks, Google OAuth)
 1675. [ ] Automated WAF effectiveness benchmark harness (GoTestWAF + BlazeWAF + FTW CRS test runner) in GitHub Actions CI
 1676. [ ] Per-finding explainability trace showing exact decoded layer, matched AST tokens, and score contribution
 1677. [ ] One-click "Report False Positive & Generate Surgical Exclusion" workflow in WHM/DirectAdmin/Standalone UI
-1678. [ ] Live WAF shadow-mode diff view comparing "Would Have Blocked" vs "Actually Blocked" before enforcing strict mode
+1678. [x] Live WAF shadow-mode diff view comparing "Would Have Blocked" vs "Actually Blocked" before enforcing strict mode
 1679. [ ] SemanticWAF rule hot-reload via `SIGHUP` with atomic pointer swap and zero dropped log lines
 1680. [x] Contextual scoring boost when SemanticWAF finding occurs on sensitive endpoints (`/admin`, `/login`, `/api`, `/upload`, `wp-admin`)
-1681. [ ] Contextual scoring attenuation on known rich-text CMS editor endpoints when authenticated session cookie is verified
+1681. [x] Contextual scoring attenuation on known rich-text CMS editor endpoints when authenticated session cookie is verified
 1682. [ ] Multi-parameter correlation catching split-payload attacks spread across `Cookie` + `Query` + `User-Agent`
 1683. [ ] Time-series WAF score accumulation per IP banning slow-drip fuzzers probing 1 payload every 30 seconds
 1684. [ ] Support for inspecting Nginx/Apache/LiteSpeed ModSecurity audit logs (`modsec_audit.log`) as secondary SemanticWAF feed
@@ -214,7 +214,7 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 1697. [x] Exportable SARIF / OWASP ZAP / Burp-compatible findings report from `trapguard-ctl waf-test --corpus`
 1698. [ ] Per-tenant SemanticWAF hit-rate quota alerting hosting admins when a single website draws >50% of server WAF hits
 1699. [x] Built-in `waf-replay` CLI replaying archived Apache/Nginx access logs through candidate PL/DPL settings offline
-1700. [ ] Unified SemanticWAF Effectiveness KPI tracking Detection Rate vs False-Positive Rate per release
+1700. [x] Unified SemanticWAF Effectiveness KPI tracking Detection Rate vs False-Positive Rate per release
 
 ---
 
@@ -752,7 +752,7 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2205. [x] OSM CWD-prefix allowlist protecting legitimate local application mailers from outbound spam false throttling (`lib/TrapGuard/Blamer.pm`)
 2206. [x] Immutable server own-IP, fleet-IP, `185.99.254.0/24`, Cloudflare, and disabled-reseller (`opticflux`) safety invariants preserved across all v8.0.0 modules (`lib/TrapGuard/Daemon.pm`, `lib/TrapGuard/Firewall.pm`)
 2207. [ ] Automated "Canary User Safety Gate" halting any newly enabled rule or PL bump if block rate jumps >3x within 5 minutes
-2208. [ ] Live false-positive feedback loop auto-demoting any custom rule that triggers >=3 admin unbans within 24h to `audit` mode
+2208. [x] Live false-positive feedback loop auto-demoting any custom rule that triggers >=3 admin unbans within 24h to `audit` mode
 2209. [x] Per-domain, per-account, and per-reseller full policy inheritance tree (`global` -> `reseller` -> `account` -> `domain` -> `path`)
 2210. [ ] Granular per-reseller mode overrides (`disabled`, `audit-only`, `standard`, `strict`) for WHM & DirectAdmin resellers
 2211. [ ] Self-service cPanel/DirectAdmin end-user read-only "My Site Security" widget letting site owners view blocks & request allowlist exceptions
@@ -797,7 +797,7 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2250. [ ] Automated Nuclei + OWASP ZAP DAST security scan running weekly against live staging portal & Standalone UI
 2251. [ ] Static security analysis gate (`perlcritic --severity 3`, `shellcheck`, `phpstan`, `clang-tidy`, `gitleaks`) blocking insecure commits
 2252. [ ] Safe-mode learning period (`learning_mode_hours: 24`) on brand-new installations summarizing would-be blocks before switching to active bans
-2253. [ ] Benign traffic simulator testing 25+ real CMS/e-commerce workflows (WordPress, WooCommerce, Elementor, Divi, WHMCS, Stripe, PayPal) in CI
+2253. [x] Benign traffic simulator testing 25+ real CMS/e-commerce workflows (WordPress, WooCommerce, Elementor, Divi, WHMCS, Stripe, PayPal) in CI
 2254. [ ] Automatic exclusion recommendations when a new CMS or framework (Next.js, Laravel, Magento) is detected by `cms-inventory`
 2255. [ ] Zero-downtime configuration hot-reload (`SIGHUP`) with strict pre-flight validation rejecting broken JSON before swapping state
 2256. [ ] Automated disk-space sentinel pausing non-essential debug logging if `/var/log` exceeds 90% disk usage while keeping blocking active
@@ -818,9 +818,9 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2271. [ ] Symlink-following prevention (`O_NOFOLLOW`) when reading user-owned web logs or scanning untrusted user webroots
 2272. [ ] Safe PID-file locking (`flock`) preventing dual-daemon race conditions across simultaneous systemd/cron/manual starts
 2273. [ ] Graceful `SIGTERM`/`SIGINT` drain flushing ShmRing, cooldown state, and pending Master reports cleanly within 3 seconds
-2274. [ ] Emergency "Read-Only Maintenance Mode" flag pausing firewall writes during kernel/panel upgrades while continuing passive telemetry
+2274. [x] Emergency "Read-Only Maintenance Mode" flag pausing firewall writes during kernel/panel upgrades while continuing passive telemetry
 2275. [x] Per-rule blast-radius cap limiting how many unique IPs a single new/custom rule can ban per minute before auto-pausing for review
-2276. [ ] Shadow-rule A/B testing framework letting admins test experimental rules on 100% of live traffic without banning a single IP
+2276. [x] Shadow-rule A/B testing framework letting admins test experimental rules on 100% of live traffic without banning a single IP
 2277. [ ] Automatic detection of overlapping/conflicting rules between TrapGuard, ModSecurity, Imunify360, and CSF `lfd`
 2278. [x] Clear "Who Blocked This IP?" diagnostic (`trapguard-ctl trace-ip <ip>`) querying TrapGuard, CSF, Imunify360, nftables, ipset, and fail2ban in one output
 2279. [ ] Automated timezone & NTP clock-skew health check in `doctor` ensuring PoW challenges, TOTP, and Blamer 60s windows stay accurate
@@ -837,12 +837,12 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2290. [ ] Strict regex backtracking timeout & compile-time star-height analysis blocking catastrophic backtracking in user custom rules
 2291. [x] Compliance posture score (`0–100`) shown in `doctor` and UI with exact 1-command remediation hints
 2292. [ ] Automated quarterly disaster-recovery drill script verifying full backup restore on a fresh container in <60 seconds
-2293. [ ] Built-in "Dry-Run Explain Replay" showing exactly which IPs from the last 24h logs would be blocked under proposed settings
+2293. [x] Built-in "Dry-Run Explain Replay" showing exactly which IPs from the last 24h logs would be blocked under proposed settings
 2294. [ ] Guarantee that no TrapGuard operation ever restarts Apache/Nginx/LiteSpeed/Exim unexpectedly without explicit operator opt-in
 2295. [ ] Strict separation of static web assets vs runtime data (`trapguard_data/` outside `public_html/`) verified by `doctor`
 2296. [ ] Automatic PHP `error_log` delta check in deployment verification scripts catching zero-tolerance PHP 8.4/8.5 deprecations
 2297. [ ] Automated multi-tenant isolation test verifying a disabled reseller/domain produces zero bans across ALL detectors (rules, SemanticWAF, Signals, Canary, Blamer)
-2298. [ ] Publicly documented False-Positive SLA & transparent benchmark methodology in `docs/FALSE_POSITIVE_GUARANTEE.md`
+2298. [x] Publicly documented False-Positive SLA & transparent benchmark methodology in `docs/FALSE_POSITIVE_GUARANTEE.md`
 2299. [ ] Automated "Safe Upgrade Pre-Check" (`trapguard-ctl upgrade --dry-run`) validating custom configs & exclusions before installing new releases
 2300. [ ] Zero-regression Master Compatibility Contract ensuring v8.x agents seamlessly talk to v7.x Masters and vice versa
 

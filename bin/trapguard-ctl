@@ -19,6 +19,7 @@ use TrapGuard::LogDiscovery ();
 use TrapGuard::Compat ();
 use TrapGuard::UI ();
 use TrapGuard::Privacy ();
+use TrapGuard::FalsePositiveShield ();
 
 my $paths = TrapGuard::Config::default_paths();
 my $NO_COLOR = (defined $ENV{NO_COLOR} && $ENV{NO_COLOR} ne '') || (defined $ENV{CLICOLOR} && $ENV{CLICOLOR} eq '0') || !-t STDOUT;
@@ -3577,6 +3578,177 @@ if ($cmd eq 'conntrack-check') {
     } else {
         printf "Conntrack Saturation: available=%s count=%d max=%d pct=%.2f%% alert=%s\n",
             ($res->{available} ? 'yes' : 'no'), $res->{count}, $res->{max}, $res->{pct}, ($res->{alert} ? 'YES' : 'no');
+    }
+    exit 0;
+}
+
+# ===========================================================================
+# Wave 4 (v8.3.0) — Zero-False-Positive Shield CLI Commands
+# ===========================================================================
+
+if ($cmd eq 'unban-fp') {
+    my ($rule, $domain, $path_arg, $do_exclude, $as_json) = ('', '', '', 0, 0);
+    GetOptionsFromArray(\@ARGV,
+        'rule=s'   => \$rule,
+        'domain=s' => \$domain,
+        'path=s'   => \$path_arg,
+        'exclude'  => \$do_exclude,
+        'json'     => \$as_json,
+    );
+    my $ip = shift @ARGV;
+    die "Usage: trapguard-ctl unban-fp <ip> [--rule <rule>] [--domain <dom>] [--path </path>] [--exclude] [--json]\n"
+        unless defined $ip && $ip ne '';
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $fw  = TrapGuard::Firewall->new(config => $cfg, data_dir => $paths->{data_dir}, history_file => $paths->{history_file});
+    my $unban = $fw->unban_ip($ip);
+
+    my $shield = TrapGuard::FalsePositiveShield->new(
+        ledger_file      => File::Spec->catfile($paths->{data_dir}, 'fp-ledger.json'),
+        maintenance_file => File::Spec->catfile($paths->{data_dir}, 'maintenance.json'),
+    );
+    my $fp_rec = $shield->record_unban_fp($rule || 'manual-unban-fp', ip => $ip, domain => $domain);
+
+    my $excl_res;
+    if ($do_exclude && $path_arg ne '') {
+        $excl_res = TrapGuard::FalsePositiveShield::build_scoped_exclusion(
+            ip     => $ip,
+            rule   => $rule,
+            domain => $domain,
+            path   => $path_arg,
+        );
+        if ($excl_res->{ok}) {
+            eval { TrapGuard::Config::append_line_locked($paths->{exclusions_file}, $excl_res->{line}, 0640); };
+            $excl_res->{written} = $@ ? 0 : 1;
+        }
+    }
+
+    my $out = {
+        ok        => 1,
+        ip        => $ip,
+        unban     => $unban,
+        fp_ledger => $fp_rec,
+        ($excl_res ? (exclusion => $excl_res) : ()),
+    };
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($out);
+    } else {
+        printf "Unbanned FP %s (status=%s) | Rule=%s (fp_reports=%d)%s\n",
+            $ip, ($unban->{status} // 'ok'), ($rule || 'manual-unban-fp'), ($fp_rec->{fp_reports} || 1),
+            ($excl_res && $excl_res->{ok} ? " | Scoped exclusion added: $excl_res->{entry}" : '');
+    }
+    exit 0;
+}
+
+if ($cmd eq 'fp-rules') {
+    my ($limit, $as_json) = (25, 0);
+    GetOptionsFromArray(\@ARGV, 'limit=i' => \$limit, 'json' => \$as_json);
+    my $shield = TrapGuard::FalsePositiveShield->new(
+        ledger_file      => File::Spec->catfile($paths->{data_dir}, 'fp-ledger.json'),
+        maintenance_file => File::Spec->catfile($paths->{data_dir}, 'maintenance.json'),
+    );
+    my $rows = $shield->noisy_rules_report(limit => $limit);
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode({ ok => 1, count => scalar(@$rows), rules => $rows });
+    } else {
+        print "Top Noisiest Rules (False-Positive Telemetry):\n";
+        if (!@$rows) {
+            print "  (no false-positive reports recorded — 100% clean)\n";
+        } else {
+            for my $r (@$rows) {
+                printf "  %-36s bans=%-4d unbans=%-4d fp_rate=%.1f%% action=%s\n",
+                    $r->{rule}, $r->{bans}, $r->{unbans}, $r->{fp_rate} * 100, $r->{recommend_action};
+            }
+        }
+    }
+    exit 0;
+}
+
+if ($cmd eq 'fp-muted') {
+    my ($unmute, $as_json) = ('', 0);
+    GetOptionsFromArray(\@ARGV, 'unmute=s' => \$unmute, 'json' => \$as_json);
+    my $shield = TrapGuard::FalsePositiveShield->new(
+        ledger_file      => File::Spec->catfile($paths->{data_dir}, 'fp-ledger.json'),
+        maintenance_file => File::Spec->catfile($paths->{data_dir}, 'maintenance.json'),
+    );
+    my $unmuted = $unmute ne '' ? $shield->unmute_rule($unmute) : 0;
+    my $list = $shield->list_muted_rules();
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode({ ok => 1, unmuted => $unmuted, muted_rules => $list });
+    } else {
+        printf "Auto-Muted Rules: %d%s\n", scalar(@$list), ($unmute ne '' ? " (unmute '$unmute': " . ($unmuted ? 'ok' : 'not found') . ")" : '');
+        for my $m (@$list) {
+            printf "  %-32s until=%d reason=%s\n", $m->{rule}, $m->{until}, $m->{reason};
+        }
+    }
+    exit 0;
+}
+
+if ($cmd eq 'fp-slo') {
+    my ($as_json) = (0);
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $shield = TrapGuard::FalsePositiveShield->new(
+        ledger_file      => File::Spec->catfile($paths->{data_dir}, 'fp-ledger.json'),
+        maintenance_file => File::Spec->catfile($paths->{data_dir}, 'maintenance.json'),
+    );
+    my $slo = $shield->compute_fp_slo();
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode({ ok => 1, slo => $slo });
+    } else {
+        printf "TrapGuard False-Positive SLO: Grade=%s | Met=%s | Rate=%.5f%% (%.2f/1M reqs, target <=%.2f%%, fps=%d, total=%d)\n",
+            $slo->{grade}, ($slo->{slo_met} ? 'YES' : 'NO'), $slo->{fp_rate_pct}, $slo->{fp_per_million},
+            $slo->{slo_target_pct}, $slo->{verified_fps}, $slo->{total_requests};
+    }
+    exit 0;
+}
+
+if ($cmd eq 'audit-window') {
+    my ($reason, $as_json) = ('scheduled_deploy', 0);
+    GetOptionsFromArray(\@ARGV, 'reason=s' => \$reason, 'json' => \$as_json);
+    my $sub = lc(shift @ARGV // 'status');
+    my $shield = TrapGuard::FalsePositiveShield->new(
+        maintenance_file => File::Spec->catfile($paths->{data_dir}, 'maintenance.json'),
+    );
+    my $res;
+    if ($sub eq 'start' || $sub eq 'on') {
+        my $mins = int(shift @ARGV || 30);
+        $res = $shield->set_maintenance_window($mins, reason => $reason);
+    } elsif ($sub eq 'stop' || $sub eq 'off') {
+        $res = $shield->set_maintenance_window(0);
+    } else {
+        $res = $shield->is_maintenance_active();
+        $res->{ok} = 1;
+    }
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+    } else {
+        if ($res->{active}) {
+            printf "Maintenance Audit-Only Window: ACTIVE (remaining=%ds, reason=%s)\n",
+                ($res->{remaining_sec} || 0), ($res->{reason} // 'maintenance');
+        } else {
+            print "Maintenance Audit-Only Window: INACTIVE (normal enforcement)\n";
+        }
+    }
+    exit 0;
+}
+
+if ($cmd eq 'waf-diff') {
+    my ($old_pl, $new_pl, $limit, $as_json) = (1, 2, 20000, 0);
+    GetOptionsFromArray(\@ARGV,
+        'old-pl=i' => \$old_pl,
+        'new-pl=i' => \$new_pl,
+        'limit=i'  => \$limit,
+        'json'     => \$as_json,
+    );
+    my $logf = shift @ARGV;
+    die "Usage: trapguard-ctl waf-diff <access.log> [--old-pl 1] [--new-pl 2] [--limit N] [--json]\n"
+        unless defined $logf && -r $logf;
+    my $res = TrapGuard::FalsePositiveShield::diff_waf_replay($logf, old_pl => $old_pl, new_pl => $new_pl, limit => $limit);
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+    } else {
+        printf "WAF Differential Replay (PL %d -> PL %d): parsed=%d unchanged=%d newly_blocked=%d newly_allowed=%d safe_to_promote=%s\n",
+            $old_pl, $new_pl, $res->{parsed_lines}, $res->{unchanged}, $res->{newly_blocked},
+            $res->{newly_allowed}, ($res->{safe_to_promote} ? 'YES' : 'NO');
     }
     exit 0;
 }

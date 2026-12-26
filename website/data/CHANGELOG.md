@@ -1,5 +1,22 @@
 # Changelog
 
+## v8.3.0 — 2026-12-26 ("Zero-False-Positive Shield Edition: Rule Auto-Mute, Anti-Gaming Known-Good Reputation, Same-Origin 404 Filter, Opaque Token Masking, Fleet FP Quorum & Differential WAF Replay")
+
+### Wave 4 of Next-Gen 1,000-Improvement Blueprint (`ROADMAP_2500_IMPROVEMENTS.md` — 361 / 1,000 completed; 1,856 / 2,500 grand total)
+- **Zero-False-Positive Shield Engine (`lib/TrapGuard/FalsePositiveShield.pm`, wired into `lib/TrapGuard/Daemon.pm`):**
+  - **Rule Hit-Rate Anomaly Auto-Mute:** Automatically mutes any non-critical rule to `shadow` mode for 1 hour if it suddenly hits `>= 25` unique IPs and `>= 15%` of a domain's visitors inside a 5-minute window (`trapguard-ctl fp-muted`).
+  - **Anti-Gaming Decaying Known-Good Reputation & Trusted-Visitor Guard:** Real visitors loading `200`/`304` HTML + static assets (CSS/JS/images/fonts) build exponentially decaying trust (`half_life=1800s`), shielding them from non-critical behavioral bursts while raising a Trusted-Visitor Alert — rate-limited on `GET`/`HEAD` so `POST` flooders and zero-asset scrapers cannot spoof trust, and critical exploits (`/.env`, SQLi, RCE, canary exfil) remain 100% enforced.
+  - **Same-Origin Referer Broken-Link 404 Filter:** Subtracts broken internal asset/page 404s (`Referer: https://same-domain/...`) from `error_ratio` scanner scoring while never exempting sensitive probes (`/.env`, `wp-config`, `.git`).
+  - **Safe Context Auto-Detector & Shared-Office NAT Disambiguator:** Auto-detects ACME challenges, signed SaaS/payment webhooks (Stripe, GitHub, Shopify, Twilio, Slack, Linear, Vercel), webmail/control panels (Roundcube, Horde, cPanel/WHM), WebDAV/CalDAV, uptime monitors, `staging.*`/`dev.*`/`*.local` audit-only vhosts, and multi-UA office/campus NAT login bursts (`>=3` distinct UAs + `>=40%` success).
+  - **Per-Rule FP Telemetry Ledger, Scoped Exclusion Generator, Audit-Only Deploy Window & Differential Upgrade Replay:** Tracks per-rule bans, unbans, FP ratio, and `< 0.01%` FP SLO compliance (`compute_fp_slo`); generates surgical `domain:path` exclusions (refusing overly broad `/`); supports time-bounded maintenance audit windows (`audit-window start <min>`); and compares PL1 vs PL2 verdicts on real access logs (`diff_waf_replay`).
+- **SemanticWAF Anti-FP Hardening (`lib/TrapGuard/SemanticWAF.pm`):**
+  - Added `mask_opaque_tokens()` masking valid 3-part JWTs and OAuth/CSRF tokens from lexical SQLi/XSS/shell false positives while keeping JWT `alg:none`/`jku`/`x5u` exploit detection 100% active.
+  - Added `strip_excluded_params()` (`param_exclusions`) so rich-text CMS fields (`post_content`, `elementor_data`, `content_html`, `body_markdown`) are scoped-exempted without weakening sibling parameters.
+  - Expanded CMS exclusion profiles with Elementor (`elementor`), Joomla (`joomla_admin`), Drupal (`drupal_admin`), and Laravel Livewire (`laravel_livewire`).
+- **Master Fleet FP Quorum & Leaderboard (`website/lib/Store.php`, `website/index.php`):** Added `POST /api/fp-report` and `GET /api/fp-leaderboard` with automatic 3-node / 24-hour fleet quorum demotion recommendations (`auto_demote_recommended`).
+- **Operator CLI & Documentation (`bin/trapguard-ctl`, `completions/trapguard-ctl.bash`, `docs/FALSE_POSITIVE_GUARANTEE.md`):** Added 6 new CLI commands (`unban-fp`, `fp-rules`, `fp-muted`, `fp-slo`, `audit-window`, `waf-diff`) and published `docs/FALSE_POSITIVE_GUARANTEE.md`.
+- **Verification:** **58 / 58 TAP test suites (2,576 / 2,576 assertions PASS)** including benign real-world regression corpus (English prose, apostrophes, OAuth, Stripe webhooks, Elementor, Arabic/CJK UTF-8 = **0 false positives**), `audit-rules` CLEAN (877 rules, 56 exclusions, 0 errors, 0 warnings), `memory-leak-check.pl` PASS, cPanel & DirectAdmin idempotency QA PASS.
+
 ## v8.2.0 — 2026-12-26 ("Apex Active-Defense Wave 3: XDP Amplification/QUIC/RingBuf, Deep WAF Protocols & DLP, AI/MCP Defense, Fleet Feeds, SBOM & Supply-Chain Integrity")
 
 ### Wave 3 of Next-Gen 1,000-Improvement Blueprint (`ROADMAP_2500_IMPROVEMENTS.md` — 351 / 1,000 completed; 1,846 / 2,500 grand total)

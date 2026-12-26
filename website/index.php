@@ -1666,6 +1666,26 @@ if ($path === '/api/rum') {
     exit;
 }
 
+// v8.3.0 Fleet False-Positive Quorum Reporting API (#85)
+if ($path === '/api/fp-report') {
+    if ($method === 'POST') {
+        $rawBody = file_get_contents('php://input');
+        $payload = is_string($rawBody) ? json_decode($rawBody, true) : null;
+        if (!is_array($payload)) {
+            sendJson(400, ['ok' => false, 'error' => 'Invalid JSON payload']);
+        }
+        $res = $store->recordFalsePositiveReport($payload);
+        sendJson(!empty($res['ok']) ? 202 : 400, $res);
+    }
+    if ($method === 'GET' || $method === 'HEAD') {
+        sendJson(200, $store->getFalsePositiveLeaderboard(30), true);
+    }
+    http_response_code(405);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo "Method Not Allowed\n";
+    exit;
+}
+
 if ($method !== 'GET' && $method !== 'HEAD') {
     http_response_code(405);
     header('Content-Type: text/plain; charset=utf-8');
@@ -1805,6 +1825,10 @@ if ($path === '/api/country-heatmap') {
 }
 if ($path === '/api/fleet-health') {
     sendJson(200, $store->getFleetHealthSummary(), true);
+}
+if ($path === '/api/fp-leaderboard') {
+    $lim = max(1, min(100, (int)($_GET['limit'] ?? 30)));
+    sendJson(200, $store->getFalsePositiveLeaderboard($lim), true);
 }
 if ($path === '/feeds/cloudflare-ips.json' || $path === '/feeds/crowdsec-compat.json') {
     $fmt = ($path === '/feeds/cloudflare-ips.json') ? 'cloudflare' : 'crowdsec';

@@ -9,7 +9,7 @@ use File::Temp qw(tempfile);
 use Fcntl qw(:flock);
 use JSON::PP ();
 
-our $VERSION = '8.2.0';
+our $VERSION = '8.3.0';
 
 # Strict JSON decode guard enforcing max payload size, control-char hygiene & max nesting depth (#873, #888)
 sub decode_json_safe {
@@ -322,6 +322,19 @@ sub defaults {
         osm_per_hour_limit                 => 500,
         osm_allow_cwd_prefixes             => [],
         sos_mode                           => JSON::PP::false,
+        # v8.3.0 Zero-False-Positive Shield settings
+        fp_shield_enabled                  => JSON::PP::true,
+        fp_auto_mute_enabled               => JSON::PP::true,
+        fp_auto_mute_window_sec            => 300,
+        fp_auto_mute_unique_ips            => 25,
+        fp_auto_mute_ratio                 => 0.15,
+        fp_auto_mute_ttl_sec               => 3600,
+        fp_known_good_enabled              => JSON::PP::true,
+        fp_known_good_threshold            => 10.0,
+        fp_known_good_half_life            => 1800,
+        fp_same_origin_404_exempt          => JSON::PP::true,
+        fp_staging_audit_mode              => JSON::PP::true,
+        fp_office_nat_exempt               => JSON::PP::true,
         csf_overflow_nftables_enabled      => JSON::PP::true,
         csf_deny_soft_limit                => 4800,
         self_compromise_canary_enabled     => JSON::PP::true,

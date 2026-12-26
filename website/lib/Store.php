@@ -6858,4 +6858,88 @@ final class Store
             'generated_at' => gmdate('Y-m-d\TH:i:s\Z'),
         ];
     }
+
+    /**
+     * v8.3.0 Master Fleet False-Positive Quorum & Rule Noise Leaderboard (#84, #85).
+     * When >=3 distinct fleet nodes report the same rule as a false positive within 24h,
+     * Master flags `auto_demote_recommended = true` so the fleet drops it to shadow mode.
+     */
+    public function recordFalsePositiveReport(array $payload): array
+    {
+        $rule = trim((string)($payload['rule'] ?? ''));
+        $node = trim((string)($payload['node'] ?? 'anonymous'));
+        $ip   = trim((string)($payload['ip']   ?? ''));
+        $path = trim((string)($payload['path'] ?? ''));
+        if ($rule === '' || strlen($rule) > 160) {
+            return ['ok' => false, 'error' => 'Invalid or missing rule name'];
+        }
+        $file = $this->dataDir . '/fp_quorum.json';
+        $data = is_file($file) ? (json_decode((string)@file_get_contents($file), true) ?: []) : [];
+        if (!is_array($data)) $data = [];
+        $now = time();
+
+        $rec = $data[$rule] ?? [
+            'rule'       => $rule,
+            'reports'    => 0,
+            'nodes'      => [],
+            'first_seen' => $now,
+            'last_seen'  => $now,
+            'samples'    => [],
+        ];
+        // Prune node votes older than 24h
+        foreach ((array)($rec['nodes'] ?? []) as $n => $ts) {
+            if (($now - (int)$ts) > 86400) unset($rec['nodes'][$n]);
+        }
+        $rec['nodes'][$node] = $now;
+        $rec['reports'] = (int)($rec['reports'] ?? 0) + 1;
+        $rec['last_seen'] = $now;
+        if ($path !== '' && count((array)($rec['samples'] ?? [])) < 10) {
+            $rec['samples'][] = substr($path, 0, 120);
+        }
+        $quorumNodes = count((array)$rec['nodes']);
+        $rec['quorum_nodes_24h'] = $quorumNodes;
+        $rec['auto_demote_recommended'] = ($quorumNodes >= 3);
+
+        $data[$rule] = $rec;
+        @file_put_contents($file, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), LOCK_EX);
+
+        return [
+            'ok'                      => true,
+            'rule'                    => $rule,
+            'reports'                 => $rec['reports'],
+            'quorum_nodes_24h'        => $quorumNodes,
+            'auto_demote_recommended' => $rec['auto_demote_recommended'],
+            'sample_ip_redacted'      => ($ip !== '' ? 'recorded' : 'none'),
+        ];
+    }
+
+    public function getFalsePositiveLeaderboard(int $limit = 30): array
+    {
+        $file = $this->dataDir . '/fp_quorum.json';
+        $data = is_file($file) ? (json_decode((string)@file_get_contents($file), true) ?: []) : [];
+        if (!is_array($data)) $data = [];
+        $now = time();
+        $rows = [];
+        foreach ($data as $rule => $rec) {
+            if (!is_array($rec)) continue;
+            $recentNodes = 0;
+            foreach ((array)($rec['nodes'] ?? []) as $ts) {
+                if (($now - (int)$ts) <= 86400) $recentNodes++;
+            }
+            $rows[] = [
+                'rule'                    => (string)$rule,
+                'reports'                 => (int)($rec['reports'] ?? 0),
+                'quorum_nodes_24h'        => $recentNodes,
+                'auto_demote_recommended' => ($recentNodes >= 3),
+                'last_seen'               => (int)($rec['last_seen'] ?? 0),
+            ];
+        }
+        usort($rows, static fn($a, $b) => ($b['quorum_nodes_24h'] <=> $a['quorum_nodes_24h']) ?: ($b['reports'] <=> $a['reports']));
+        return [
+            'ok'           => true,
+            'count'        => count($rows),
+            'rules'        => array_slice($rows, 0, max(1, min(100, $limit))),
+            'generated_at' => gmdate('Y-m-d\TH:i:s\Z'),
+        ];
+    }
 }
