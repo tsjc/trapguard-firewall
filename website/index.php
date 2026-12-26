@@ -1798,6 +1798,23 @@ if ($path === '/api/ip-history') {
     sendJson(!empty($res['ok']) ? 200 : 400, $res, !empty($res['ok']));
 }
 
+// v8.2.0 Country Threat Heatmap, Fleet Health & Multi-Vendor Feeds (#2006, #2011-#2014, #2023)
+if ($path === '/api/country-heatmap') {
+    $lim = max(1, min(200, (int)($_GET['limit'] ?? 40)));
+    sendJson(200, $store->getCountryThreatHeatmap($lim), true);
+}
+if ($path === '/api/fleet-health') {
+    sendJson(200, $store->getFleetHealthSummary(), true);
+}
+if ($path === '/feeds/cloudflare-ips.json' || $path === '/feeds/crowdsec-compat.json') {
+    $fmt = ($path === '/feeds/cloudflare-ips.json') ? 'cloudflare' : 'crowdsec';
+    sendCachedBody('application/json; charset=utf-8', $store->exportFeedFormat($fmt, 2000), 180, true);
+}
+if ($path === '/feeds/haproxy.acl' || $path === '/feeds/bind-rpz.zone') {
+    $fmt = ($path === '/feeds/haproxy.acl') ? 'haproxy' : 'rpz';
+    sendCachedBody('text/plain; charset=utf-8', $store->exportFeedFormat($fmt, 2000), 180, true);
+}
+
 // Multi-node push config template preview (#390, #752)
 if ($path === '/api/push-template') {
     $grp = trim((string)($_GET['group'] ?? 'default'));

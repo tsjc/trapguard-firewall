@@ -6758,4 +6758,104 @@ final class Store
             'action'         => $tripped ? 'downgrade_rule_to_monitor' : 'normal',
         ];
     }
+
+    /**
+     * v8.2.0 Country-Level Threat Heatmap Rollup (#2023).
+     */
+    public function getCountryThreatHeatmap(int $limit = 40): array
+    {
+        $bl = $this->readJsonHash($this->blacklistFile);
+        $ccMap = [];
+        foreach ($bl as $ip => $rec) {
+            if (!is_array($rec) || ($rec['status'] ?? '') !== 'blocked') continue;
+            $cc = strtoupper(trim((string)($rec['country'] ?? 'XX')));
+            if ($cc === '') $cc = 'XX';
+            if (!isset($ccMap[$cc])) {
+                $ccMap[$cc] = ['country' => $cc, 'blocked_ips' => 0, 'total_hits' => 0];
+            }
+            $ccMap[$cc]['blocked_ips']++;
+            $ccMap[$cc]['total_hits'] += max(1, (int)($rec['hit_count'] ?? 1));
+        }
+        $rows = array_values($ccMap);
+        usort($rows, static fn($a, $b) => ($b['blocked_ips'] <=> $a['blocked_ips']) ?: ($b['total_hits'] <=> $a['total_hits']));
+        $rows = array_slice($rows, 0, max(1, min(200, $limit)));
+        return ['ok' => true, 'count' => count($rows), 'countries' => $rows, 'generated_at' => gmdate('Y-m-d\TH:i:s\Z')];
+    }
+
+    /**
+     * v8.2.0 Multi-Vendor Edge & Proxy Feeds (Cloudflare JSON, HAProxy ACL, CrowdSec compat, BIND RPZ) (#2011-#2014).
+     */
+    public function exportFeedFormat(string $format, int $limit = 2000): string
+    {
+        $fc = $this->getThreatForecast($limit, 55);
+        $ips = array_map(static fn($it) => (string)$it['ip'], $fc['items']);
+        $fmt = strtolower($format);
+
+        if ($fmt === 'cloudflare') {
+            $items = array_map(static fn($ip) => ['ip' => $ip, 'comment' => 'TrapGuard Threat Forecast'], $ips);
+            return (string)json_encode(['ok' => true, 'format' => 'cloudflare_ip_list', 'count' => count($items), 'items' => $items], JSON_UNESCAPED_SLASHES);
+        }
+        if ($fmt === 'crowdsec') {
+            $dec = array_map(static fn($ip) => [
+                'type'     => 'ban',
+                'scope'    => 'Ip',
+                'value'    => $ip,
+                'origin'   => 'trapguard-cti',
+                'scenario' => 'trapguard/forecast-high-risk',
+                'duration' => '24h',
+            ], $ips);
+            return (string)json_encode(['new' => $dec, 'deleted' => []], JSON_UNESCAPED_SLASHES);
+        }
+        if ($fmt === 'haproxy') {
+            $out = ["# TrapGuard HAProxy ACL Blocklist (" . count($ips) . " IPs)"];
+            foreach ($ips as $ip) $out[] = $ip;
+            return implode("\n", $out) . "\n";
+        }
+        // Default: BIND RPZ zone snippet
+        $out = ["; TrapGuard BIND RPZ IP Trigger Zone", '$TTL 300', '@ IN SOA localhost. root.localhost. 1 300 60 86400 60', '@ IN NS localhost.'];
+        foreach ($ips as $ip) {
+            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+                $rev = implode('.', array_reverse(explode('.', $ip)));
+                $out[] = "32.$rev.rpz-client-ip CNAME .";
+            }
+        }
+        return implode("\n", $out) . "\n";
+    }
+
+    /**
+     * v8.2.0 Fleet Health Summary (heartbeat freshness, version distribution, top blockers) (#2006, #2007).
+     */
+    public function getFleetHealthSummary(): array
+    {
+        $nodes = $this->readJsonHash($this->nodesFile);
+        $now   = time();
+        $online = 0; $stale = 0;
+        $versions = [];
+        $list = [];
+        foreach ($nodes as $id => $nd) {
+            if (!is_array($nd)) continue;
+            $age = max(0, $now - (int)($nd['last_ts'] ?? 0));
+            $isOnline = ($age <= 900);
+            if ($isOnline) $online++; else $stale++;
+            $ver = (string)($nd['version'] ?? 'unknown');
+            $versions[$ver] = ($versions[$ver] ?? 0) + 1;
+            $list[] = [
+                'node'         => (string)($nd['node'] ?? $id),
+                'online'       => $isOnline,
+                'age_sec'      => $age,
+                'version'      => $ver,
+                'total_events' => (int)($nd['total_events'] ?? 0),
+            ];
+        }
+        usort($list, static fn($a, $b) => $b['total_events'] <=> $a['total_events']);
+        return [
+            'ok'           => true,
+            'total_nodes'  => count($list),
+            'online_nodes' => $online,
+            'stale_nodes'  => $stale,
+            'versions'     => $versions,
+            'nodes'        => array_slice($list, 0, 50),
+            'generated_at' => gmdate('Y-m-d\TH:i:s\Z'),
+        ];
+    }
 }

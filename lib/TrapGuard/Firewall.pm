@@ -2517,4 +2517,348 @@ sub l3_l4_posture_scorecard {
     return { score => $score, max_score => 100, checks => \@checks };
 }
 
+# =========================================================================
+# Wave 3 (v8.2.0) — L3/L4 Kernel, nftables Mastery, Mesh/Container Shield
+# & Edge/Router Push Helpers (#1513, #1523..#1566, #2330)
+# =========================================================================
+
+# Per-ASN/subnet XDP prefix aggregator collapsing >=N IPs in a /24 or /48 into LPM rules (#1513)
+sub aggregate_xdp_prefixes {
+    shift if ref($_[0]) && eval { $_[0]->isa(__PACKAGE__) };
+    my ($ips, %opts) = @_;
+    return { v4_exact => [], v4_cidrs => [], v6_cidrs => [], collapsed_count => 0 }
+        unless ref($ips) eq 'ARRAY';
+    my $min_24 = int($opts{min_per_24} || 32);
+    my $min_48 = int($opts{min_per_48} || 32);
+    my (%by24, %by48, %seen);
+    for my $raw (@$ips) {
+        my $ip = canonicalize_v4_mapped($raw);
+        next unless defined $ip && !$seen{$ip}++;
+        if ($ip =~ /^(\d+\.\d+\.\d+)\.\d+$/) {
+            push @{ $by24{"$1.0/24"} }, $ip;
+        } elsif (index($ip, ':') >= 0) {
+            my $p48 = aggregate_ipv6_prefix($ip, 48);
+            push @{ $by48{$p48} }, $ip if defined $p48;
+        }
+    }
+    my (@v4_exact, @v4_cidrs, @v6_cidrs);
+    my $collapsed = 0;
+    for my $cidr (sort keys %by24) {
+        if (@{ $by24{$cidr} } >= $min_24) {
+            push @v4_cidrs, $cidr;
+            $collapsed += scalar(@{ $by24{$cidr} });
+        } else {
+            push @v4_exact, @{ $by24{$cidr} };
+        }
+    }
+    for my $cidr (sort keys %by48) {
+        if (@{ $by48{$cidr} } >= $min_48) {
+            push @v6_cidrs, $cidr;
+            $collapsed += scalar(@{ $by48{$cidr} });
+        } else {
+            push @v6_cidrs, map { "$_/128" } @{ $by48{$cidr} };
+        }
+    }
+    return {
+        v4_exact        => [sort @v4_exact],
+        v4_cidrs        => \@v4_cidrs,
+        v6_cidrs        => \@v6_cidrs,
+        collapsed_count => $collapsed,
+    };
+}
+
+# Atomic nftables dynamic-set batch script builder (>50k IPs/sec via `nft -f -`, #1523, #2330)
+sub build_nftables_batch {
+    shift if ref($_[0]) && eval { $_[0]->isa(__PACKAGE__) };
+    my ($entries, %opts) = @_;
+    return '' unless ref($entries) eq 'ARRAY' && @$entries;
+    my $table   = $opts{table}   || 'trapguard';
+    my $timeout = defined $opts{timeout} ? int($opts{timeout}) : 0;
+    my (@v4, @v6);
+    my %seen;
+    for my $e (@$entries) {
+        my ($raw_ip, $ttl) = ref($e) eq 'HASH' ? ($e->{ip}, $e->{ttl}) : ($e, $timeout);
+        my $ip = canonicalize_v4_mapped($raw_ip);
+        next unless defined $ip && !$seen{$ip}++;
+        my $t = (defined $ttl && int($ttl) > 0) ? (' timeout ' . int($ttl) . 's') : '';
+        if (index($ip, ':') >= 0) { push @v6, "$ip$t"; }
+        else                      { push @v4, "$ip$t"; }
+    }
+    my @lines = ("# TrapGuard atomic nftables batch (" . (@v4 + @v6) . " elements)");
+    push @lines, "add element inet $table blocked_v4 { " . join(', ', @v4) . " }" if @v4;
+    push @lines, "add element inet $table blocked_v6 { " . join(', ', @v6) . " }" if @v6;
+    return join("\n", @lines) . "\n";
+}
+
+# Stateful nftables SYNPROXY offload profile preventing conntrack exhaustion (#1524)
+sub generate_nftables_synproxy_profile {
+    my (%opts) = @_;
+    my $ports = ref($opts{ports}) eq 'ARRAY' && @{$opts{ports}} ? join(', ', @{$opts{ports}}) : '80, 443';
+    my $mss   = int($opts{mss}    || 1460);
+    my $wscale= int($opts{wscale} || 7);
+    return join("\n",
+        '#!/usr/sbin/nft -f',
+        '# TrapGuard v8.2.0 Stateful SYNPROXY Offload Profile (#1524)',
+        'table inet trapguard_synproxy {',
+        '    chain raw_prerouting {',
+        '        type filter hook prerouting priority raw; policy accept;',
+        "        tcp dport { $ports } tcp flags syn notrack",
+        '    }',
+        '    chain input {',
+        '        type filter hook input priority filter; policy accept;',
+        "        tcp dport { $ports } ct state invalid,untracked synproxy mss $mss wscale $wscale timestamp sack-perm",
+        '        ct state invalid drop',
+        '    }',
+        '}',
+    ) . "\n";
+}
+
+# Metered per-IP connection-rate & concurrent-socket quotas (#1525)
+sub generate_nftables_metered_quotas {
+    my (%opts) = @_;
+    my $http_rate = int($opts{http_rate_per_sec} || 80);
+    my $ssh_rate  = int($opts{ssh_rate_per_min}  || 10);
+    my $smtp_rate = int($opts{smtp_rate_per_min} || 30);
+    my $max_conn  = int($opts{max_concurrent}    || 150);
+    return join("\n",
+        '#!/usr/sbin/nft -f',
+        '# TrapGuard v8.2.0 Metered Per-IP Quotas (#1525)',
+        'table inet trapguard_quotas {',
+        '    chain input {',
+        '        type filter hook input priority filter + 5; policy accept;',
+        "        tcp dport { 80, 443 } ct state new meter tg_http_m { ip saddr limit rate over $http_rate/second burst 120 packets } counter drop",
+        "        tcp dport 22 ct state new meter tg_ssh_m { ip saddr limit rate over $ssh_rate/minute burst 15 packets } counter drop",
+        "        tcp dport { 25, 587, 993 } ct state new meter tg_mail_m { ip saddr limit rate over $smtp_rate/minute burst 40 packets } counter drop",
+        "        tcp dport { 80, 443 } ct state new meter tg_conn_m { ip saddr ct count over $max_conn } counter drop",
+        '    }',
+        '}',
+    ) . "\n";
+}
+
+# WAN-scoped bogon & Martian prefix drop chain (#1528)
+sub generate_nftables_bogon_chain {
+    my (%opts) = @_;
+    my $wan = $opts{wan_iface} || 'eth0';
+    $wan =~ s/[^A-Za-z0-9._\-]//g;
+    $wan = 'eth0' if $wan eq '';
+    return join("\n",
+        '#!/usr/sbin/nft -f',
+        "# TrapGuard v8.2.0 WAN-Scoped Bogon/Martian Chain on $wan (#1528)",
+        'table inet trapguard_bogons {',
+        '    set bogon_v4 {',
+        '        type ipv4_addr; flags interval;',
+        '        elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.2.0/24, 192.168.0.0/16, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 }',
+        '    }',
+        '    chain prerouting {',
+        '        type filter hook prerouting priority raw + 5; policy accept;',
+        "        iifname \"$wan\" ip saddr \@bogon_v4 counter drop",
+        '    }',
+        '}',
+    ) . "\n";
+}
+
+# Zero-downtime nftables rule-reload SHA-256 checksum verifier (#1530)
+sub verify_nftables_ruleset_checksum {
+    my ($ruleset_text, $expected_sha256) = @_;
+    require Digest::SHA;
+    my $actual = Digest::SHA::sha256_hex($ruleset_text // '');
+    my $has_table = (defined $ruleset_text && $ruleset_text =~ /\btable\s+(?:inet|ip|ip6)\s+[a-zA-Z0-9_]+\s*\{/) ? 1 : 0;
+    my $ok = $has_table && (!defined($expected_sha256) || $expected_sha256 eq '' || lc($expected_sha256) eq lc($actual));
+    return {
+        ok       => ($ok ? 1 : 0),
+        sha256   => $actual,
+        expected => ($expected_sha256 // ''),
+        valid_syntax_header => $has_table,
+    };
+}
+
+# WireGuard / Tailscale / ZeroTier mesh & secondary VIP auto-protection discovery (#1538, #1540)
+sub discover_protected_mesh_and_vips {
+    my (%opts) = @_;
+    my $ip_addr_out = $opts{ip_addr_output};
+    if (!defined $ip_addr_out && $^O eq 'linux' && -x '/sbin/ip') {
+        $ip_addr_out = `/sbin/ip -o addr show 2>/dev/null`;
+    }
+    $ip_addr_out //= '';
+    my (@mesh_ifaces, @protected_cidrs, @vips);
+    my %seen_if;
+    for my $line (split /\r?\n/, $ip_addr_out) {
+        if ($line =~ /^\d+:\s+([^\s:@]+)\s+inet6?\s+([0-9a-fA-F.:]+)\/(\d+)/) {
+            my ($iface, $addr, $prefix) = ($1, $2, $3);
+            if ($iface =~ /^(?:wg\d*|tailscale\d*|zt[a-z0-9]+|tun\d*)$/i) {
+                push @mesh_ifaces, $iface unless $seen_if{$iface}++;
+                push @protected_cidrs, "$addr/$prefix";
+            } elsif ($line =~ /\bsecondary\b|\bscope global\b/ && $iface !~ /^lo$/) {
+                push @vips, $addr unless $addr =~ /^fe80:/i;
+            }
+        }
+    }
+    push @protected_cidrs, '100.64.0.0/10' if grep { /^tailscale/i } @mesh_ifaces;
+    return {
+        mesh_interfaces => \@mesh_ifaces,
+        protected_cidrs => \@protected_cidrs,
+        discovered_vips => \@vips,
+    };
+}
+
+# Docker DOCKER-USER & Kubernetes KUBE-FIREWALL chain enforcement rules (#1539)
+sub generate_container_chain_rules {
+    my (%opts) = @_;
+    my $set = $opts{ipset_name} || 'trapguard_v4';
+    return {
+        docker_user => [
+            ['iptables', '-I', 'DOCKER-USER', '1', '-m', 'set', '--match-set', $set, 'src', '-j', 'DROP'],
+        ],
+        kube_firewall => [
+            ['iptables', '-I', 'KUBE-FIREWALL', '1', '-m', 'set', '--match-set', $set, 'src', '-j', 'DROP'],
+        ],
+        nftables_forward => "add rule inet trapguard forward ip saddr \@blocked_v4 counter drop\n",
+    };
+}
+
+# Conntrack table saturation sentinel triggering SOS mode before packet drops (#1542)
+sub check_conntrack_saturation {
+    my (%opts) = @_;
+    my $count = $opts{count};
+    my $max   = $opts{max};
+    if (!defined $count && -r '/proc/sys/net/netfilter/nf_conntrack_count') {
+        $count = int(TrapGuard::Config::read_text_file('/proc/sys/net/netfilter/nf_conntrack_count') || 0);
+    }
+    if (!defined $max && -r '/proc/sys/net/netfilter/nf_conntrack_max') {
+        $max = int(TrapGuard::Config::read_text_file('/proc/sys/net/netfilter/nf_conntrack_max') || 0);
+    }
+    $count = int($count || 0);
+    $max   = int($max   || 0);
+    my $pct = $max > 0 ? int(($count * 10000) / $max) / 100 : 0;
+    my $trigger_sos = ($max > 0 && $pct >= ($opts{sos_threshold_pct} || 85)) ? 1 : 0;
+    return {
+        count       => $count,
+        max         => $max,
+        pct         => $pct,
+        status      => $trigger_sos ? 'critical' : ($pct >= 70 ? 'warning' : 'ok'),
+        trigger_sos => $trigger_sos,
+    };
+}
+
+# Per-service port-scoped ban command generator (#1545)
+sub build_port_scoped_ban_cmd {
+    my (%opts) = @_;
+    my $ip = canonicalize_v4_mapped($opts{ip});
+    return undef unless defined $ip;
+    my $driver = lc($opts{driver} || 'nftables');
+    my $proto  = lc($opts{proto}  || 'tcp');
+    $proto = 'tcp' unless $proto eq 'tcp' || $proto eq 'udp';
+    my @ports = grep { /^\d+$/ && $_ >= 1 && $_ <= 65535 }
+        (ref($opts{ports}) eq 'ARRAY' ? @{$opts{ports}} : split /[\s,]+/, ($opts{ports} // ''));
+    return undef unless @ports;
+    my $is_v6 = index($ip, ':') >= 0 ? 1 : 0;
+    if ($driver eq 'nftables') {
+        my $fam = $is_v6 ? 'ip6' : 'ip';
+        return ['nft', 'add', 'rule', 'inet', 'trapguard', 'input', $fam, 'saddr', $ip, $proto, 'dport', '{ ' . join(', ', @ports) . ' }', 'counter', 'drop'];
+    }
+    return [($is_v6 ? 'ip6tables' : 'iptables'), '-I', 'INPUT', '1', '-s', $ip, '-p', $proto, '-m', 'multiport', '--dports', join(',', @ports), '-j', 'DROP'];
+}
+
+# Automatic sticky-ban TTL extension when banned attacker keeps hammering (#1564)
+sub compute_sticky_ban_extension {
+    my (%opts) = @_;
+    my $ttl   = int($opts{current_ttl}  || 3600);
+    my $drops = int($opts{drop_packets} || 0);
+    my $cap   = int($opts{max_ttl}      || 604800);
+    if ($drops >= int($opts{min_drops} || 25)) {
+        my $next = $ttl * 2;
+        $next = $cap if $next > $cap;
+        return { extended => 1, new_ttl => $next, reason => "persistent_hammering_${drops}_pkts" };
+    }
+    return { extended => 0, new_ttl => $ttl, reason => 'quiet' };
+}
+
+# Zero-cost kernel drop-counter Prometheus exposition (#1565)
+sub export_kernel_drop_metrics {
+    my (%drops) = @_;
+    my @lines = (
+        '# HELP trapguard_kernel_drops_total Total packets dropped at kernel L3/L4 firewall layer',
+        '# TYPE trapguard_kernel_drops_total counter',
+    );
+    for my $k (sort keys %drops) {
+        my ($drv, $fam) = split /:/, $k, 2;
+        $drv ||= 'nftables';
+        $fam ||= 'ipv4';
+        $drv =~ s/[^a-zA-Z0-9_\-]//g;
+        $fam =~ s/[^a-zA-Z0-9_\-]//g;
+        my $val = int($drops{$k} || 0);
+        push @lines, qq{trapguard_kernel_drops_total{driver="$drv",family="$fam"} $val};
+    }
+    return join("\n", @lines) . "\n";
+}
+
+# Dead-man's-switch admin rollback plan (#1566)
+sub plan_deadmans_switch_rollback {
+    my (%opts) = @_;
+    my $timeout  = int($opts{timeout_sec} || 60);
+    $timeout = 15 if $timeout < 15;
+    $timeout = 600 if $timeout > 600;
+    my $snap = $opts{snapshot_path} || '/var/lib/trapguard/fw-rollback.nft';
+    my $ack  = $opts{confirm_file}  || '/run/trapguard/fw-rollback.confirmed';
+    return {
+        timeout_sec   => $timeout,
+        snapshot_path => $snap,
+        confirm_file  => $ack,
+        shell_plan    => "nft list ruleset > '$snap' && (sleep $timeout; [ ! -f '$ack' ] && nft -f '$snap') &",
+        confirm_cmd   => "touch '$ack'",
+    };
+}
+
+# MikroTik RouterOS v7 REST API & ExaBGP RTBH edge push payload formatters (#1555, #1558)
+sub build_mikrotik_rest_payload {
+    my ($ip, %opts) = @_;
+    my $norm = canonicalize_v4_mapped($ip);
+    return undef unless defined $norm;
+    return {
+        list    => ($opts{list} || 'trapguard-block'),
+        address => $norm,
+        timeout => ($opts{timeout} || '1d'),
+        comment => ($opts{comment} || 'TrapGuard Block'),
+    };
+}
+
+sub build_exabgp_rtbh_announce {
+    my ($ip, %opts) = @_;
+    my $norm = canonicalize_v4_mapped($ip);
+    return undef unless defined $norm;
+    my $is_v6 = index($norm, ':') >= 0 ? 1 : 0;
+    my $prefix = $is_v6 ? "$norm/128" : "$norm/32";
+    my $nh     = $opts{next_hop}  || ($is_v6 ? '2001:db8::dead' : '192.0.2.66');
+    my $comm   = $opts{community} || '65535:666';
+    return "announce route $prefix next-hop $nh community [$comm]";
+}
+
+# Rapid ban-burst batch coalescer (#2330)
+sub coalesce_ban_batch {
+    shift if ref($_[0]) && eval { $_[0]->isa(__PACKAGE__) };
+    my ($events, %opts) = @_;
+    return { count => 0, v4 => [], v6 => [], nft_batch => '' } unless ref($events) eq 'ARRAY';
+    my %best;
+    for my $ev (@$events) {
+        my $raw = ref($ev) eq 'HASH' ? $ev->{ip} : $ev;
+        my $ip  = canonicalize_v4_mapped($raw);
+        next unless defined $ip;
+        my $ttl = (ref($ev) eq 'HASH' && defined $ev->{ttl}) ? int($ev->{ttl}) : int($opts{default_ttl} || 3600);
+        if (!exists $best{$ip} || $ttl > $best{$ip}) {
+            $best{$ip} = $ttl;
+        }
+    }
+    my (@v4, @v6, @entries);
+    for my $ip (sort keys %best) {
+        if (index($ip, ':') >= 0) { push @v6, $ip; } else { push @v4, $ip; }
+        push @entries, { ip => $ip, ttl => $best{$ip} };
+    }
+    return {
+        count     => scalar(@entries),
+        v4        => \@v4,
+        v6        => \@v6,
+        nft_batch => build_nftables_batch(\@entries),
+    };
+}
+
 1;

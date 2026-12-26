@@ -57,6 +57,8 @@ sub new {
         paranoia_level           => $pl,
         detection_paranoia_level => $dpl,
         block_score              => $block_score,
+        domain_overrides         => (ref($opts{domain_overrides}) eq 'HASH' ? $opts{domain_overrides} : {}),
+        uri_overrides            => (ref($opts{uri_overrides})    eq 'HASH' ? $opts{uri_overrides}    : {}),
     }, $class;
 }
 
@@ -403,8 +405,13 @@ sub analyze_request {
         $extra = ($extra ne '' ? "$extra\n" : '') . $req{user_agent};
     }
 
-    # Fast pre-gate: skip plain alphanumeric/static paths with no query string and no exploit punctuation
-    if ($extra eq '' && index($target, '?') < 0 && $target =~ m{\A/[A-Za-z0-9._/\-]+\z}) {
+    # Fast pre-gate (#2317): skip clean alphanumeric paths and benign alphanumeric query strings with zero exploit metacharacters
+    my $hdrs_empty = !(ref($req{headers}) eq 'HASH' && keys %{$req{headers}});
+    if ($extra eq '' && $hdrs_empty && $target =~ m{\A/[A-Za-z0-9._/\-]*(?:\?[A-Za-z0-9_=&.\-+%]*)?\z}
+        && $target !~ /(?:\.\.|%00|%2e|%2f|%5c|%3c|%3e|%27|%22|%3b|%24|%7b|__proto__|constructor|eyJ[A-Za-z0-9_-]{8,}\.)/i
+        && $target !~ m{^/(?:account|profile|settings|dashboard|api/me|my-account|wp-admin|grpc\.reflection)/}i
+        && $target !~ /(?:^|[?&])(?:is_admin|role|permissions|verified|redirect_uri)=/i)
+    {
         return {
             attack_score             => 1,
             action                   => 'allow',
@@ -415,6 +422,7 @@ sub analyze_request {
             shadow_hits              => [],
             top_rule                 => undef,
             top_category             => undef,
+            fast_bypass              => 1,
             mode                     => $self->{mode},
             paranoia_level           => $self->{paranoia_level},
             detection_pl             => $self->{detection_paranoia_level},
@@ -425,9 +433,38 @@ sub analyze_request {
     my $raw = $extra ne '' ? ($target . "\n" . $extra) : $target;
     my $decoded = decode_payload($raw);
 
+    # Per-domain & per-URI SemanticWAF tuning overrides (#1650)
+    my $eff_mode = $self->{mode};
+    my $eff_pl   = $self->{paranoia_level};
+    my $eff_dpl  = $self->{detection_paranoia_level};
+    my $eff_blk  = $self->{block_score};
+    my %skip_cats;
+    my $dom = lc($req{domain} // '');
+    if ($dom ne '' && ref($self->{domain_overrides}) eq 'HASH' && ref($self->{domain_overrides}{$dom}) eq 'HASH') {
+        my $ov = $self->{domain_overrides}{$dom};
+        $eff_mode = lc($ov->{mode})                     if defined $ov->{mode} && $ov->{mode} ne '';
+        $eff_pl   = int($ov->{paranoia_level})           if defined $ov->{paranoia_level};
+        $eff_dpl  = int($ov->{detection_paranoia_level}) if defined $ov->{detection_paranoia_level};
+        $eff_blk  = int($ov->{block_score})              if defined $ov->{block_score};
+        if (ref($ov->{disabled_categories}) eq 'ARRAY') {
+            $skip_cats{lc($_)} = 1 for @{$ov->{disabled_categories}};
+        }
+    }
+    if (ref($self->{uri_overrides}) eq 'HASH') {
+        for my $pfx (keys %{$self->{uri_overrides}}) {
+            next unless index($target, $pfx) == 0 && ref($self->{uri_overrides}{$pfx}) eq 'HASH';
+            my $ov = $self->{uri_overrides}{$pfx};
+            $eff_mode = lc($ov->{mode})          if defined $ov->{mode} && $ov->{mode} ne '';
+            $eff_pl   = int($ov->{paranoia_level}) if defined $ov->{paranoia_level};
+            $eff_blk  = int($ov->{block_score})    if defined $ov->{block_score};
+            if (ref($ov->{disabled_categories}) eq 'ARRAY') {
+                $skip_cats{lc($_)} = 1 for @{$ov->{disabled_categories}};
+            }
+        }
+    }
+
     # CMS-aware false-positive exclusion profile (#1654)
     my $cms_profile = lc($req{cms_profile} // $self->{cms_profile} // '');
-    my %skip_cats;
     if ($cms_profile eq 'wordpress_editor' && $target =~ m{^/(?:wp-json/wp/v2/|wp-admin/post\.php)}) {
         $skip_cats{xss} = 1; # Gutenberg/Elementor legitimately POST HTML markup
     }
@@ -437,19 +474,24 @@ sub analyze_request {
 
     my @all_hits;
     for my $chunk ($decoded, @{_extract_base64_fragments($target)}) {
-        push @all_hits, @{analyze_sql($chunk)};
-        push @all_hits, @{analyze_shell($chunk)};
-        push @all_hits, @{analyze_php($chunk)};
-        push @all_hits, @{analyze_nosql($chunk)};
-        push @all_hits, @{analyze_xss($chunk)} unless $skip_cats{xss};
-        push @all_hits, @{analyze_ssti_xxe($chunk)};
-        push @all_hits, @{analyze_ssrf($chunk)};
+        push @all_hits, @{analyze_sql($chunk)}                          unless $skip_cats{sqli};
+        push @all_hits, @{analyze_shell($chunk)}                        unless $skip_cats{rce};
+        push @all_hits, @{analyze_php($chunk)}                          unless $skip_cats{php};
+        push @all_hits, @{analyze_nosql($chunk)}                        unless $skip_cats{nosql};
+        push @all_hits, @{analyze_xss($chunk)}                          unless $skip_cats{xss};
+        push @all_hits, @{analyze_ssti_xxe($chunk)}                     unless $skip_cats{ssti};
+        push @all_hits, @{analyze_ssrf($chunk)}                         unless $skip_cats{ssrf};
         push @all_hits, @{analyze_protocol_and_api($chunk, \%req, \%skip_cats)};
+        push @all_hits, @{analyze_ai_prompt_and_mcp($chunk, \%req)}     unless $skip_cats{ai_mcp};
     }
+    if (defined $req{body} && length($req{body}) > 0) {
+        push @all_hits, @{analyze_dos_payload($req{body}, content_type => ($req{content_type} // ''))};
+    }
+    push @all_hits, @{analyze_grpc_websocket(\%req)};
 
     # Filter by detection_paranoia_level and compute continuous 1..99 score
-    my $pl  = $self->{paranoia_level};
-    my $dpl = $self->{detection_paranoia_level};
+    my $pl  = $eff_pl;
+    my $dpl = $eff_dpl < $pl ? $pl : $eff_dpl;
     my @blocking_hits;
     my @shadow_hits;
     my %seen_rule;
@@ -486,13 +528,13 @@ sub analyze_request {
         $score = 99 if $score > 99;
     }
 
-    my $block_score = $self->{block_score};
+    my $block_score = $eff_blk;
     my $action = 'allow';
     my $blocked = 0;
     my $shadow  = 0;
 
     if (@blocking_hits && $score >= $block_score) {
-        if ($self->{mode} eq 'audit') {
+        if ($eff_mode eq 'audit') {
             $action = 'shadow';
             $shadow = 1;
         } else {
@@ -543,8 +585,9 @@ sub inspect_file_content {
     my $is_elf  = (substr($head, 0, 4) eq "\x7fELF");
     my $is_php  = ($bytes =~ /<\?(?:php|=)\b/i) ? 1 : 0;
 
-    # 1. Double-extension webshell trick: photo.php.jpg / shell.phtml.png / payload.php%00.jpg
-    if ($filename =~ /\.(?:php[3-8]?|phtml|phar|jsp|jspx|asp|aspx)\.[A-Za-z0-9]{1,6}\z/i) {
+    # 1. Double-extension & null-byte upload smuggling: photo.php.jpg / shell.phtml%00.png (#1625)
+    if ($filename =~ /\.(?:php[3-8]?|phtml|phar|jsp|jspx|asp|aspx)(?:%00|\x00)?\.[A-Za-z0-9]{1,6}\z/i
+        || $filename =~ /(?:%00|\x00)/) {
         push @reasons, 'double-extension-script';
         $score += 75;
     }
@@ -603,6 +646,18 @@ sub inspect_file_content {
     if ($ext =~ /\A(?:zip|docx|xlsx|pptx|jar|apk|epub)\z/ && substr($head, 0, 2) eq 'PK' && $bytes =~ m{(?:\.\./|\.\.\\)}) {
         push @reasons, 'zip-slip-path-traversal';
         $score += 92;
+    }
+
+    # 9. Office DOCX/XLSX/PPTX embedded VBA macros or external-template XXE (#1628)
+    if ($ext =~ /\A(?:docx|xlsx|pptx|docm|xlsm|pptm|odt|ods)\z/) {
+        if ($bytes =~ /vbaProject\.bin/i) {
+            push @reasons, 'office-embedded-vba-macro';
+            $score += 85;
+        }
+        if ($bytes =~ /TargetMode\s*=\s*["']External["']|<!ENTITY\b[^>]*SYSTEM\b/i) {
+            push @reasons, 'office-external-template-xxe';
+            $score += 92;
+        }
     }
 
     $score = 100 if $score > 100;
@@ -771,7 +826,13 @@ sub replay_access_log {
         $lines = $lines_or_path;
     } elsif (defined $lines_or_path && !ref($lines_or_path) && -r $lines_or_path) {
         my $limit = int($opts{limit} || 50000);
-        if (open my $fh, '<', $lines_or_path) {
+        my $fh;
+        if ($lines_or_path =~ /\.gz\z/i) {
+            eval { require IO::Uncompress::Gunzip; $fh = IO::Uncompress::Gunzip->new($lines_or_path); };
+        } else {
+            open $fh, '<', $lines_or_path;
+        }
+        if ($fh) {
             while (my $l = <$fh>) {
                 chomp $l;
                 push @$lines, $l;
@@ -819,6 +880,238 @@ sub replay_access_log {
         blocking_rule_hits  => \%rule_hits,
         promotion_candidates => \@promote,
     };
+}
+
+# =========================================================================
+# Wave 3 (v8.2.0) — Deep DoS/gRPC/WS, OAuth/SAML/CORS/Cache-Deception,
+# SQL Dialects, AI/MCP Prompt-Injection, Response DLP & SecLang Importer
+# (#1622..#1656, #2111, #2112)
+# =========================================================================
+
+# JSON/XML deep-nesting, billion-laughs & parameter hash-collision DoS guard (#1622)
+sub analyze_dos_payload {
+    my ($body, %opts) = @_;
+    return [] unless defined $body && length($body) > 0;
+    my @hits;
+    if ($body =~ /<!ENTITY\s+\w+\s+["']/i) {
+        my $entities = () = ($body =~ /<!ENTITY\s+/gi);
+        my $refs     = () = ($body =~ /&[A-Za-z0-9_.-]+;/g);
+        if ($entities >= 3 || $refs >= 20) {
+            push @hits, { rule => 'semantic-dos-xml-billion-laughs', category => 'dos', score => 95, pl => 1,
+                          detail => "XML entity expansion DoS ($entities entities, $refs refs)" };
+        }
+    }
+    my $max_depth = int($opts{max_json_depth} || 32);
+    if ($body =~ /\A\s*[\{\[]/) {
+        my ($d, $peak) = (0, 0);
+        my $scan = substr($body, 0, 65536);
+        for (my $i = 0; $i < length($scan); $i++) {
+            my $ch = substr($scan, $i, 1);
+            if ($ch eq '{' || $ch eq '[') { $d++; $peak = $d if $d > $peak; }
+            elsif ($ch eq '}' || $ch eq ']') { $d-- if $d > 0; }
+        }
+        if ($peak > $max_depth) {
+            push @hits, { rule => 'semantic-dos-json-deep-nesting', category => 'dos', score => 88, pl => 1,
+                          detail => "Deeply nested JSON payload (depth $peak > $max_depth)" };
+        }
+    }
+    my $param_cap = int($opts{max_params} || 500);
+    if (index($body, '&') >= 0 && index($body, '=') >= 0) {
+        my $cnt = ($body =~ tr/&//) + 1;
+        if ($cnt > $param_cap) {
+            push @hits, { rule => 'semantic-dos-param-hash-flood', category => 'dos', score => 84, pl => 1,
+                          detail => "Excessive form parameters ($cnt > $param_cap)" };
+        }
+    }
+    return \@hits;
+}
+
+# gRPC reflection abuse & WebSocket CSWSH / frame-flood inspector (#1623, #1624)
+sub analyze_grpc_websocket {
+    my ($req) = @_;
+    return [] unless ref($req) eq 'HASH';
+    my @hits;
+    my $target = $req->{target} // $req->{path} // '';
+    my $hdrs   = ref($req->{headers}) eq 'HASH' ? $req->{headers} : {};
+    my %lh = map { lc($_) => ($hdrs->{$_} // '') } keys %$hdrs;
+
+    if ($target =~ m{^/grpc\.reflection\.v1(?:alpha)?\.ServerReflection/ServerReflectionInfo}i) {
+        push @hits, { rule => 'semantic-grpc-reflection-abuse', category => 'api', score => 82, pl => 1,
+                      detail => 'gRPC ServerReflection enumeration attempt' };
+    }
+    if (lc($lh{upgrade} // '') eq 'websocket') {
+        my $origin = lc($lh{origin} // '');
+        my $host   = lc($lh{host}   // $req->{domain} // '');
+        $host =~ s/:\d+$//;
+        if ($origin eq 'null' || ($origin ne '' && $host ne '' && $origin !~ m{^https?://(?:[a-z0-9.\-]+\.)?\Q$host\E(?::\d+)?/?$}i)) {
+            push @hits, { rule => 'semantic-websocket-cswsh', category => 'protocol', score => 88, pl => 1,
+                          detail => "Cross-Site WebSocket Hijacking origin mismatch ($origin vs $host)" };
+        }
+    }
+    # CORS credentialed null-origin probe (#1641)
+    if (lc($lh{origin} // '') eq 'null' && ($lh{cookie} || $lh{authorization})) {
+        push @hits, { rule => 'semantic-cors-null-origin-probe', category => 'protocol', score => 78, pl => 2,
+                      detail => 'Credentialed request with sandboxed Origin: null' };
+    }
+    # Web Cache Deception: static extension appended to dynamic/account route (#1643)
+    if ($target =~ m{^/(?:account|profile|settings|dashboard|api/me|my-account|wp-admin)/[^?]+\.(?:css|js|png|jpg|ico|svg|woff2?)(?:\?|$)}i) {
+        push @hits, { rule => 'semantic-web-cache-deception', category => 'protocol', score => 86, pl => 1,
+                      detail => 'Web cache deception static extension on authenticated route' };
+    }
+    # Path traversal Windows drive / UNC / UTF-8 overlong (#1635)
+    if ($target =~ m{(?:%c0%af|%e0%80%af|%c1%9c|\\{2}[a-z0-9._-]+\\|[A-Za-z]:\\(?:windows|inetpub|users)\\)}i) {
+        push @hits, { rule => 'semantic-path-traversal-obfuscated', category => 'traversal', score => 94, pl => 1,
+                      detail => 'Obfuscated overlong UTF-8 / Windows UNC path traversal' };
+    }
+    # HTTP Parameter Pollution (HPP) on security-sensitive keys (#1637)
+    if ($target =~ /\?(.+)$/) {
+        my %seen_k;
+        for my $pair (split /&/, $1) {
+            my ($k) = split /=/, $pair, 2;
+            next unless defined $k && $k =~ /\A(?:id|user_id|role|admin|price|amount|account|redirect_uri|scope)\z/i;
+            if (++$seen_k{lc($k)} == 2) {
+                push @hits, { rule => 'semantic-hpp-duplicate-param', category => 'protocol', score => 76, pl => 2,
+                              detail => "Duplicate security-sensitive parameter '$k' (HPP)" };
+            }
+        }
+    }
+    # OAuth2/OIDC callback tamper & Mass-assignment (#1639, #1644)
+    if ($target =~ m{(?:^|[?&])redirect_uri=(?:https?://(?:127\.0\.0\.1|localhost|evil|attacker)|javascript:|//)}i) {
+        push @hits, { rule => 'semantic-oauth-redirect-tamper', category => 'auth', score => 88, pl => 1,
+                      detail => 'OAuth2/OIDC redirect_uri scheme or host hijack attempt' };
+    }
+    my $raw_in = ($target // '') . ' ' . ($req->{body} // '');
+    if ($raw_in =~ /(?:^|[?&,"{])(?:is_admin|is_superuser|role_id|permissions|account_balance)["']?\s*[:=]\s*["']?(?:true|1|admin|root|superadmin|999999)/i
+        && $target !~ m{^/(?:admin|wp-admin|internal)/}i)
+    {
+        push @hits, { rule => 'semantic-mass-assignment-probe', category => 'api', score => 84, pl => 2,
+                      detail => 'Privilege mass-assignment parameter on public endpoint' };
+    }
+    # SAML XML Signature Wrapping (XSW) & SQL dialects (#1640, #1645)
+    if ($raw_in =~ /<samlp?:Response\b/i && (() = ($raw_in =~ /<saml:Assertion\b/gi)) >= 2) {
+        push @hits, { rule => 'semantic-saml-xsw-attack', category => 'auth', score => 95, pl => 1,
+                      detail => 'SAML XML Signature Wrapping (multiple Assertions in single Response)' };
+    }
+    if ($raw_in =~ m{/\*!\d{5}\s*(?:SELECT|UNION|DROP|ALTER)\b|\$\$[^\$]{0,40}\b(?:SELECT|COPY|pg_read_file)\b|\b(?:xp_cmdshell|WAITFOR\s+DELAY|ATTACH\s+DATABASE)\b}i) {
+        push @hits, { rule => 'semantic-sqli-dialect-exploit', category => 'sqli', score => 94, pl => 1,
+                      detail => 'MySQL/PostgreSQL/MSSQL/SQLite dialect-specific SQLi primitive' };
+    }
+    return \@hits;
+}
+
+# MCP tool-poisoning & LLM prompt-injection structural detector (#2111, #2112)
+sub analyze_ai_prompt_and_mcp {
+    my ($input, $req) = @_;
+    return [] unless defined $input && length($input) >= 16;
+    my @hits;
+    if ($input =~ /<IMPORTANT>.*?(?:ignore|exfiltrate|read\s+~\/\.ssh|curl\s+http|pass\s+its\s+content)/is
+        || $input =~ /"method"\s*:\s*"tools\/call".*?(?:\/etc\/passwd|~\/\.aws\/credentials|169\.254\.169\.254)/is)
+    {
+        push @hits, { rule => 'semantic-mcp-tool-poisoning', category => 'ai_mcp', score => 94, pl => 1,
+                      detail => 'MCP tool-poisoning / indirect credential exfiltration instruction' };
+    }
+    if ($input =~ /(?:ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+your\s+system\s+prompt|reveal\s+(?:your|the)\s+(?:system\s+prompt|hidden\s+instructions)|you\s+are\s+now\s+DAN\b)/i) {
+        push @hits, { rule => 'semantic-llm-prompt-injection', category => 'ai_mcp', score => 82, pl => 2,
+                      detail => 'Structural LLM prompt-injection / system-prompt extraction attempt' };
+    }
+    return \@hits;
+}
+
+# Response-body DLP & Security-Header Posture Grader (#1653, #1654)
+sub inspect_response_dlp {
+    my ($body, %opts) = @_;
+    $body //= '';
+    my $hdrs = ref($opts{headers}) eq 'HASH' ? $opts{headers} : {};
+    my %lh = map { lc($_) => ($hdrs->{$_} // '') } keys %$hdrs;
+    my (@leaks, @missing_hdrs);
+
+    push @leaks, 'sql-error-disclosure'   if $body =~ /(?:You have an error in your SQL syntax|SQLSTATE\[[0-9A-Z]{5}\]|PG::SyntaxError|ORA-\d{5}:)/i;
+    push @leaks, 'stack-trace-disclosure' if $body =~ /(?:Traceback \(most recent call last\):|Fatal error:.*in \/\S+\.php on line \d+|at java\.lang\.)/i;
+    push @leaks, 'dotenv-secret-leak'     if $body =~ /\b(?:APP_KEY=base64:|DB_PASSWORD=\S+|AWS_SECRET_ACCESS_KEY=[A-Za-z0-9\/+=]{30,})/;
+    if ($body =~ /\b([45]\d{3}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4})\b/) {
+        my $pan = $1; $pan =~ s/\D//g;
+        if (length($pan) == 16) {
+            my $sum = 0;
+            for my $i (0..15) {
+                my $d = substr($pan, 15 - $i, 1);
+                if ($i % 2 == 1) { $d *= 2; $d -= 9 if $d > 9; }
+                $sum += $d;
+            }
+            push @leaks, 'credit-card-pan-leak' if $sum % 10 == 0;
+        }
+    }
+
+    my $grade_pts = 100;
+    for my $req_h (
+        ['strict-transport-security', 25],
+        ['content-security-policy',   25],
+        ['x-content-type-options',    20],
+        ['x-frame-options',           15],
+        ['referrer-policy',           10],
+    ) {
+        if (!defined $lh{$req_h->[0]} || $lh{$req_h->[0]} eq '') {
+            push @missing_hdrs, $req_h->[0];
+            $grade_pts -= $req_h->[1];
+        }
+    }
+    if (($lh{server} // '') =~ /\d+\.\d+/ || ($lh{'x-powered-by'} // '') ne '') {
+        push @missing_hdrs, 'remove-server-version-banner';
+        $grade_pts -= 5;
+    }
+    $grade_pts = 0 if $grade_pts < 0;
+    my $grade = $grade_pts >= 90 ? 'A' : $grade_pts >= 75 ? 'B' : $grade_pts >= 55 ? 'C' : $grade_pts >= 35 ? 'D' : 'F';
+    return {
+        dlp_alert       => (@leaks ? 1 : 0),
+        leaks           => \@leaks,
+        header_score    => $grade_pts,
+        header_grade    => $grade,
+        missing_headers => \@missing_hdrs,
+    };
+}
+
+# Surgical Virtual-Patch Generator from CVE advisory metadata (#1655)
+sub generate_virtual_patch_rule {
+    my (%cve) = @_;
+    my $id     = $cve{cve}    || 'CVE-CUSTOM';
+    my $path   = $cve{path}   || '/vulnerable-endpoint';
+    my $param  = $cve{param}  || '';
+    my $domain = $cve{domain} || '*';
+    my $cvss   = $cve{cvss}   || '9.0';
+    my $rule_target = $param ne '' ? "$path?$param=" : $path;
+    my $line = "# \@cve $id | cvss:$cvss | kev:true | virtual-patch domain=$domain\n$rule_target\n";
+    return {
+        cve         => $id,
+        domain      => $domain,
+        rule_target => $rule_target,
+        rule_line   => $line,
+    };
+}
+
+# Coraza / ModSecurity SecLang `.conf` Importer (#1656)
+sub import_seclang_rules {
+    my ($seclang_text) = @_;
+    return { imported => [], skipped => 0 } unless defined $seclang_text && $seclang_text ne '';
+    my (@imported, $skipped);
+    $skipped = 0;
+    for my $line (split /\r?\n/, $seclang_text) {
+        next unless $line =~ /^\s*SecRule\s+(\S+)\s+"([^"]+)"\s+"([^"]+)"/i;
+        my ($vars, $op_val, $actions) = ($1, $2, $3);
+        my ($id)  = ($actions =~ /\bid:(\d+)/i);
+        my ($msg) = ($actions =~ /\bmsg:'([^']+)'/i);
+        $op_val =~ s/^\@(?:rx|contains|streq|beginsWith|pm)\s+//i;
+        if ($vars =~ /REQUEST_URI|ARGS|QUERY_STRING/i && length($op_val) >= 3 && length($op_val) <= 180) {
+            push @imported, {
+                seclang_id => ($id || 'custom'),
+                variables  => $vars,
+                pattern    => $op_val,
+                msg        => ($msg || 'Imported SecRule'),
+                trapguard_rule => ($op_val =~ m{^/} ? $op_val : "regex:$op_val"),
+            };
+        } else {
+            $skipped++;
+        }
+    }
+    return { imported => \@imported, count => scalar(@imported), skipped => $skipped };
 }
 
 1;

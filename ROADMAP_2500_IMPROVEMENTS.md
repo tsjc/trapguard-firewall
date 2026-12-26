@@ -22,24 +22,24 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 1510. [x] Zero-dependency config defaults & strict schema validation for XDP/LSM/CSF-overflow/SOS controls (`lib/TrapGuard/Config.pm`)
 1511. [x] Live `bpftool` loader & atomic BPF map pin manager (`integrations/ebpf/trapguard_xdp_ctl.sh`) for IPv4/IPv6 CIDR & SYN budgets
 1512. [x] Automatic XDP driver capability probe selecting native DRV mode vs generic SKB mode with automatic rollback on NIC reset
-1513. [ ] Per-ASN XDP prefix aggregator collapsing >32 IPs in a `/24` or `/48` into a single LPM Trie rule
-1514. [ ] XDP UDP reflection/amplification packet filter (DNS/NTP/Memcached/SSDP/CLDAP) with per-port PPS budgets
-1515. [ ] XDP HTTP/3 QUIC Initial packet flood rate limiter enforcing per-`/24` handshake ceilings
-1516. [ ] XDP BPF ring-buffer (`BPF_MAP_TYPE_RINGBUF`) zero-copy drop-telemetry stream into `trapguardd`
+1513. [x] Per-ASN XDP prefix aggregator collapsing >32 IPs in a `/24` or `/48` into a single LPM Trie rule
+1514. [x] XDP UDP reflection/amplification packet filter (DNS/NTP/Memcached/SSDP/CLDAP) with per-port PPS budgets
+1515. [x] XDP HTTP/3 QUIC Initial packet flood rate limiter enforcing per-`/24` handshake ceilings
+1516. [x] XDP BPF ring-buffer (`BPF_MAP_TYPE_RINGBUF`) zero-copy drop-telemetry stream into `trapguardd`
 1517. [x] eBPF TC-egress C2 beaconing & known-malicious outbound IP/CIDR blocker (`integrations/ebpf/trapguard_tc_egress.c`)
 1518. [x] BPF LSM `file_open` write-protection hook locking `/etc/trapguard`, `wp-config.php`, and `.htaccess` against web-worker tampering
 1519. [x] BPF LSM `socket_connect` IMDS metadata blocker denying `169.254.169.254` and `fd00:ec2::254` SSRF from web-worker UIDs
 1520. [x] BPF LSM `task_fix_setuid` privilege-escalation anomaly alert when web-worker spawns unexpected UID-0 process
 1521. [x] BPF CO-RE BTF availability checker & graceful kernel-version fallback matrix (`>=5.8` LSM, `>=4.18` XDP)
 1522. [x] Post-CSF native `nftables` migration wizard (`trapguard-ctl migrate-csf-to-nftables`) importing `csf.allow`, `csf.deny`, and `TCP_IN/OUT`
-1523. [ ] `nftables` native dynamic set timeouts with atomic `nft -f -` transaction batches (>50,000 IPs/sec)
-1524. [ ] `nftables` stateful SYNPROXY offload profile for L4 SYN floods without kernel conntrack exhaustion
-1525. [ ] `nftables` metered per-IP connection-rate & concurrent-socket quotas on ports 80/443/22/25/587/993
+1523. [x] `nftables` native dynamic set timeouts with atomic `nft -f -` transaction batches (>50,000 IPs/sec)
+1524. [x] `nftables` stateful SYNPROXY offload profile for L4 SYN floods without kernel conntrack exhaustion
+1525. [x] `nftables` metered per-IP connection-rate & concurrent-socket quotas on ports 80/443/22/25/587/993
 1526. [x] `nftables` IPv6 `/56` dynamic prefix-set auto-banning for rotating IPv6 botnets
 1527. [ ] `nftables` GeoIP country-code set generator with weekly RIR delegation delta sync
-1528. [ ] `nftables` bogon & Martian prefix drop chain (RFC 1918/6598/5737) scoped strictly to public WAN interfaces
+1528. [x] `nftables` bogon & Martian prefix drop chain (RFC 1918/6598/5737) scoped strictly to public WAN interfaces
 1529. [x] `nftables` emergency SOS table swap injecting strict L4 rate-limits in <50ms during active volumetric DDoS
-1530. [ ] `nftables` zero-downtime rule-reload checksum verifier preventing half-applied firewall flushes
+1530. [x] `nftables` zero-downtime rule-reload checksum verifier preventing half-applied firewall flushes
 1531. [ ] `ipset` `hash:net` + `hash:ip` hybrid automatic rollover when `maxelem` reaches 90% utilization
 1532. [x] CSF `DENY_IP_LIMIT` auto-compactor pruning expired/stale IPs from `csf.deny` while retaining active offenders in `nftables`
 1533. [ ] CSF `lfd` conflict-free coordination lockfile eliminating `iptables` xtables lock contention bursts
@@ -47,14 +47,14 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 1535. [ ] Firewalld direct-nft backend driver eliminating legacy `iptables-nft` translation overhead on AlmaLinux/Rocky 9–10
 1536. [ ] UFW native `nftables` backend verifier with persistent ban reconciliation across `ufw reload`
 1537. [ ] FreeBSD/OpenBSD `pf` table batch-update (`pfctl -t trapguard -T add`) with CIDR prefix collapsing
-1538. [ ] WireGuard / Tailscale / ZeroTier private mesh interface auto-protection preventing accidental admin tunnel lockout
-1539. [ ] Docker / Podman / Kubernetes `DOCKER-USER` & `KUBE-FIREWALL` chain enforcement so container NAT never bypasses TrapGuard bans
-1540. [ ] Multi-homed server BGP/anycast VIP auto-discovery adding all floating & secondary NIC IPs to immutable own-IP shield
+1538. [x] WireGuard / Tailscale / ZeroTier private mesh interface auto-protection preventing accidental admin tunnel lockout
+1539. [x] Docker / Podman / Kubernetes `DOCKER-USER` & `KUBE-FIREWALL` chain enforcement so container NAT never bypasses TrapGuard bans
+1540. [x] Multi-homed server BGP/anycast VIP auto-discovery adding all floating & secondary NIC IPs to immutable own-IP shield
 1541. [x] Linux kernel `sysctl` automated DDoS hardening profile (`tcp_syncookies`, `rp_filter`, `somaxconn`, `nf_conntrack_max`) with dry-run diff
-1542. [ ] Conntrack table saturation sentinel auto-enabling XDP/SOS mode before `nf_conntrack: table full` packet drops occur
+1542. [x] Conntrack table saturation sentinel auto-enabling XDP/SOS mode before `nf_conntrack: table full` packet drops occur
 1543. [ ] Kernel `tcp_tw_reuse` & `fin_timeout` adaptive tuning recommendations based on live socket state histogram
 1544. [ ] Outbound port-scan / SSH-bruteforce detector catching compromised local accounts attacking external hosts
-1545. [ ] Per-service port-scoped banning option (e.g., ban SMTP port 25/587 only vs full-host drop)
+1545. [x] Per-service port-scoped banning option (e.g., ban SMTP port 25/587 only vs full-host drop)
 1546. [ ] Hardware NIC RSS/XPS queue-alignment guide & diagnostic check for XDP multi-queue scaling
 1547. [ ] AF_XDP zero-copy user-space fast-path packet sampler feeding real-time SYN/JA4T telemetry to `trapguardd`
 1548. [ ] Cloud-provider security-group push driver for AWS EC2 Network ACLs with automatic rule-slot compaction
@@ -64,18 +64,18 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 1552. [ ] Cloudflare Magic Transit / Spectrum BGP Flowspec & IP Lists bulk delta sync
 1553. [ ] Fastly Compute / Next-Gen WAF & Akamai EdgeGrid blocklist push adapters
 1554. [ ] Bunny.net Edge Rules & Shield IP blocklist sync integration
-1555. [ ] MikroTik RouterOS v7 REST API address-list delta sync with TTL expiration parity
+1555. [x] MikroTik RouterOS v7 REST API address-list delta sync with TTL expiration parity
 1556. [ ] Ubiquiti UniFi / EdgeOS firewall network-group sync adapter
 1557. [ ] pfSense / OPNsense high-frequency alias feed with HMAC-signed delta updates
-1558. [ ] FRRouting (FRR) / ExaBGP blackhole (RTBH) & BGP FlowSpec announcement plugin for hosting ASNs
+1558. [x] FRRouting (FRR) / ExaBGP blackhole (RTBH) & BGP FlowSpec announcement plugin for hosting ASNs
 1559. [ ] Kernel auditd / netlink `SOCK_DIAG` real-time socket watcher for zero-eBPF legacy kernels
 1560. [ ] Linux network namespace (`ip netns`) isolated per-container firewall enforcement
 1561. [ ] Transparent TCP RST-injection option for long-lived keepalive attacker sockets already established prior to ban
 1562. [x] `ss -K` / `SOCK_DESTROY` netlink active-socket killer immediately severing open HTTP/2/WebSocket streams on ban
 1563. [x] Adaptive ban-TTL escalation ladder (1h -> 6h -> 24h -> 7d -> permanent) driven by recidivism score
-1564. [ ] Automatic ban-TTL extension ("sticky ban") when kernel drop-counters show an IP still hammering while banned
-1565. [ ] Zero-cost kernel drop-counter Prometheus exporter (`trapguard_kernel_drops_total{driver,family}`)
-1566. [ ] Dead-man's-switch admin rollback timer (`trapguard-ctl firewall-test --rollback 60`) reverting risky policy edits if unconfirmed
+1564. [x] Automatic ban-TTL extension ("sticky ban") when kernel drop-counters show an IP still hammering while banned
+1565. [x] Zero-cost kernel drop-counter Prometheus exporter (`trapguard_kernel_drops_total{driver,family}`)
+1566. [x] Dead-man's-switch admin rollback timer (`trapguard-ctl firewall-test --rollback 60`) reverting risky policy edits if unconfirmed
 1567. [ ] Out-of-band console/IPMI/SSH emergency allowlist PIN preserved across firewall flushes
 1568. [ ] Immutable `/etc/trapguard/own_ips.cache` refreshed atomically on `dhclient`/NetworkManager IP-change hooks
 1569. [ ] Split-horizon IPv4/IPv6 dual-stack parity audit guaranteeing attacker banned on IPv4 is also blocked on known IPv6 `/64`
@@ -136,41 +136,41 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 1619. [ ] Inline HAProxy SPOE (Stream Processing Offload Engine) agent for sub-millisecond L7 semantic scoring
 1620. [x] Full RFC 9112 / 9113 HTTP request-smuggling detector (`CL.TE`, `TE.CL`, `TE.TE`, HTTP/2 pseudo-header desync)
 1621. [x] GraphQL AST query-depth, alias-amplification, batch-bomb, and introspection-abuse analyzer
-1622. [ ] JSON & XML deep-nesting / billion-laughs / hash-collision DoS payload guard
-1623. [ ] gRPC / Protobuf binary-frame anomaly & reflection-abuse detector
-1624. [ ] WebSocket frame-flood, cross-site WebSocket hijacking (CSWSH), and message-injection inspector
-1625. [ ] Multipart/form-data boundary-confusion & double-extension upload smuggling detector (`shell.php.jpg`, `shell.phtml%00.png`)
+1622. [x] JSON & XML deep-nesting / billion-laughs / hash-collision DoS payload guard
+1623. [x] gRPC / Protobuf binary-frame anomaly & reflection-abuse detector
+1624. [x] WebSocket frame-flood, cross-site WebSocket hijacking (CSWSH), and message-injection inspector
+1625. [x] Multipart/form-data boundary-confusion & double-extension upload smuggling detector (`shell.php.jpg`, `shell.phtml%00.png`)
 1626. [x] SVG upload XSS & embedded `<script>` / `onload` / `<foreignObject>` sanitizer check
 1627. [x] PDF upload embedded JavaScript / `/Launch` / `/OpenAction` / `/AA` exploit scanner
-1628. [ ] Office DOCX/XLSX/PPTX macro & external-template XXE upload scanner
+1628. [x] Office DOCX/XLSX/PPTX macro & external-template XXE upload scanner
 1629. [x] Archive-bomb (ZIP/GZIP/BZIP2/TAR zip-slip `../` & 1000:1 decompression ratio) upload guard
 1630. [x] SSRF semantic URL parser catching decimal/octal/hex IPv4 (`0x7f000001`, `2130706433`), IPv6-mapped IPv4 (`[::ffff:127.0.0.1]`), and DNS-rebinding targets
 1631. [x] LDAP injection & JNDI/RMI/CORBA lookup structural parser beyond static `${jndi:` patterns
 1632. [x] XPath & XQuery injection tokenizer catching predicate bypasses (`' or '1'='1`, `count(//*)`)
 1633. [x] CRLF HTTP response-splitting & header-injection parser (`%0d%0aSet-Cookie:`)
 1634. [x] Prototype-pollution structural parser (`__proto__`, `constructor.prototype`, `Object.assign` gadget paths)
-1635. [ ] Path-traversal canonicalizer handling Windows drive letters, UNC paths, UTF-8 overlong encodings, and double-dot-slash obfuscations
+1635. [x] Path-traversal canonicalizer handling Windows drive letters, UNC paths, UTF-8 overlong encodings, and double-dot-slash obfuscations
 1636. [x] Open-redirect semantic analyzer detecting protocol-relative (`//evil.com`), `@`-authority (`https://good.com@evil.com`), and backslash redirects
-1637. [ ] Server-side parameter pollution (HPP) detector flagging duplicate security-sensitive query/body parameters (`id=1&id=2`)
+1637. [x] Server-side parameter pollution (HPP) detector flagging duplicate security-sensitive query/body parameters (`id=1&id=2`)
 1638. [x] JWT structural inspector catching `alg: none`, `jku`/`x5u` SSRF headers, and key-confusion probes
-1639. [ ] OAuth2 / OIDC callback parameter tamper & state-fixation anomaly detector
-1640. [ ] SAML XML signature-wrapping (XSW) & comment-truncation attack detector
-1641. [ ] CORS misconfiguration & credentialed null-origin probe detector
+1639. [x] OAuth2 / OIDC callback parameter tamper & state-fixation anomaly detector
+1640. [x] SAML XML signature-wrapping (XSW) & comment-truncation attack detector
+1641. [x] CORS misconfiguration & credentialed null-origin probe detector
 1642. [x] Cache-poisoning header detector (`X-Forwarded-Host`, `X-Original-URL`, `X-Rewrite-URL`, unkeyed `X-Host` probing)
-1643. [ ] Cache-deception URL detector flagging static extensions appended to authenticated dynamic routes (`/account/profile.css`)
-1644. [ ] Mass-assignment parameter detector flagging unexpected `is_admin`, `role`, `permissions`, `verified` fields on public forms
-1645. [ ] SQL dialect-specific AST profiles (MySQL `/*!50000*/`, PostgreSQL `$$` dollar-quoting, MSSQL `xp_cmdshell`, SQLite `ATTACH DATABASE`)
+1643. [x] Cache-deception URL detector flagging static extensions appended to authenticated dynamic routes (`/account/profile.css`)
+1644. [x] Mass-assignment parameter detector flagging unexpected `is_admin`, `role`, `permissions`, `verified` fields on public forms
+1645. [x] SQL dialect-specific AST profiles (MySQL `/*!50000*/`, PostgreSQL `$$` dollar-quoting, MSSQL `xp_cmdshell`, SQLite `ATTACH DATABASE`)
 1646. [x] Unicode NFKC / homoglyph / fullwidth SQL & XSS evasion normalizer (`＇ＯＲ＇１＇＝＇１`)
 1647. [ ] Base64 & hex auto-unwrapping heuristic for nested encoded exploit payloads in query/cookie/header values
 1648. [ ] Per-route automatic parameter baseline learner (length, charset, numeric/UUID type) flagging out-of-distribution payloads
 1649. [ ] Positive-security OpenAPI 3.1 / Swagger schema validator blocking undeclared endpoints, verbs, and parameter types
-1650. [ ] Per-domain & per-URI SemanticWAF tuning overrides (`paranoia_level`, `block_score`, disabled categories)
+1650. [x] Per-domain & per-URI SemanticWAF tuning overrides (`paranoia_level`, `block_score`, disabled categories)
 1651. [x] CMS-aware WAF rule-exclusion packs (WordPress Gutenberg/Elementor, WooCommerce, Joomla, Drupal, Magento, Laravel, Next.js) eliminating editor FPs
 1652. [x] Automated "Shadow DPL -> Blocking PL" promotion advisor recommending PL upgrade only after 7 days of 0-FP shadow data
-1653. [ ] Response-body DLP / sensitive-data exfiltration sensor detecting accidental SQL errors, stack traces, `.env` leaks, and credit-card PANs
-1654. [ ] Response-header security posture grader flagging missing HSTS, CSP, `X-Content-Type-Options`, and server version banners
-1655. [ ] Automatic virtual-patch generator emitting surgical domain+path+parameter SemanticWAF rules from CVE advisories
-1656. [ ] Coraza SecLang `.conf` importer translating existing OWASP CRS v4 custom rules into TrapGuard format
+1653. [x] Response-body DLP / sensitive-data exfiltration sensor detecting accidental SQL errors, stack traces, `.env` leaks, and credit-card PANs
+1654. [x] Response-header security posture grader flagging missing HSTS, CSP, `X-Content-Type-Options`, and server version banners
+1655. [x] Automatic virtual-patch generator emitting surgical domain+path+parameter SemanticWAF rules from CVE advisories
+1656. [x] Coraza SecLang `.conf` importer translating existing OWASP CRS v4 custom rules into TrapGuard format
 1657. [ ] Request-body inspection stream with configurable max-inspection-bytes (default 128 KB) and zero-copy sliding window
 1658. [ ] Cookie-value & `Referer` / `X-Forwarded-For` header semantic inspection catching Log4Shell/SQLi hidden in headers
 1659. [ ] Content-Type mismatch detector flagging JSON/XML payloads smuggled inside `text/plain` or `application/x-www-form-urlencoded`
@@ -238,36 +238,36 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 1716. [x] Verified Bot Directory Registry combining FCrDNS + published IP JSONs (Google, Bing, Apple, OpenAI, Anthropic, Stripe, GitHub, Cloudflare)
 1717. [ ] JA4+ full suite support: JA4S (server TLS), JA4L (light distance/latency), JA4X (X.509 cert), and JA4SSH (interactive vs tunnel)
 1718. [ ] JA4SSH behavioral detector catching reverse SSH tunnels, SOCKS-over-SSH, and automated credential stuffers on port 22
-1719. [ ] HTTP/2 `SETTINGS`, `WINDOW_UPDATE`, and `PRIORITY` frame fingerprint (Akamai H2 / JA4H2) extractor for Nginx/HAProxy/Caddy
-1720. [ ] HTTP/3 QUIC transport-parameter fingerprint (JA4Q) ingestion for next-gen edge logs
-1721. [ ] Headless browser & automation leak correlator (`Sec-CH-UA` mismatch, missing `Accept-Language`, WebGL/CDP header anomalies)
+1719. [x] HTTP/2 `SETTINGS`, `WINDOW_UPDATE`, and `PRIORITY` frame fingerprint (Akamai H2 / JA4H2) extractor for Nginx/HAProxy/Caddy
+1720. [x] HTTP/3 QUIC transport-parameter fingerprint (JA4Q) ingestion for next-gen edge logs
+1721. [x] Headless browser & automation leak correlator (`Sec-CH-UA` mismatch, missing `Accept-Language`, WebGL/CDP header anomalies)
 1722. [x] Residential proxy & CGNAT detection heuristics (high distinct-JA4-per-IP ratio + high distinct-UA-per-IP + abnormal RTT variance)
-1723. [ ] Residential-proxy-aware mitigation policy preferring PoW challenge / tarpit over permanent IP ban to avoid collateral CGNAT damage
+1723. [x] Residential-proxy-aware mitigation policy preferring PoW challenge / tarpit over permanent IP ban to avoid collateral CGNAT damage
 1724. [x] Inter-arrival time (IAT) periodicity & Shannon entropy detector catching fixed-interval cron scrapers & automated fuzzers
-1725. [ ] Request-graph Markov chain anomaly detector flagging impossible human navigation transitions (skipping HTML to hit deep AJAX endpoints)
+1725. [x] Request-graph Markov chain anomaly detector flagging impossible human navigation transitions (skipping HTML to hit deep AJAX endpoints)
 1726. [ ] Asset-loading ratio heuristic detecting bots that fetch HTML pages while never fetching CSS/JS/images/favicon over a session
 1727. [x] Credential-stuffing velocity correlator tracking distinct usernames per IP, per `/24`, per JA4, and per ASN across login endpoints
 1728. [x] Password-spraying detector catching 1-attempt-per-account distributed across hundreds of accounts with identical password/JA4
-1729. [ ] WordPress `wp-login.php` + `xmlrpc.php` `system.multicall` credential-stuffing amplifier blocker
+1729. [x] WordPress `wp-login.php` + `xmlrpc.php` `system.multicall` credential-stuffing amplifier blocker
 1730. [x] WooCommerce / Shopify / Stripe / Braintree carding & checkout-testing bot detector (rapid `402`/`422` payment declines)
 1731. [ ] Account-creation & coupon/promo-code brute-force velocity shield
 1732. [ ] Inventory-hoarding ("grinch bot") cart-reservation flood detector for e-commerce sites
 1733. [ ] Contact-form / comment / signup spam-bot behavioral classifier (sub-second form submission time + missing session referrer)
 1734. [ ] AI RAG / LLM training-scraper traffic classifier separating declared compliant bots from stealth headless scrapers
-1735. [ ] `robots.txt` compliance verifier catching scrapers that ignore explicit `Disallow:` rules or never fetch `/robots.txt`
+1735. [x] `robots.txt` compliance verifier catching scrapers that ignore explicit `Disallow:` rules or never fetch `/robots.txt`
 1736. [ ] Pay-per-crawl / metered-access HTTP `402 Payment Required` policy hook for commercial AI scrapers
 1737. [ ] Browser-impersonation matrix database (`curl-impersonate`, `tls-client`, `playwright`, `puppeteer-stealth`, `nodriver`) updated monthly
 1738. [ ] Session-token replay & cookie-jar theft detector flagging simultaneous use of one session cookie from >2 ASNs or mismatched JA4s
 1739. [ ] API key / Bearer token brute-force & enumeration detector across `401`/`403` bursts
-1740. [ ] GraphQL introspection & schema-scraping bot throttle
+1740. [x] GraphQL introspection & schema-scraping bot throttle
 1741. [ ] DNS-tunneling & subdomain-bruteforce log analyzer (`named`/`PowerDNS`/`Unbound` query logs)
 1742. [ ] SMTP/IMAP/POP3 distributed credential-stuffing correlator across Exim, Postfix, and Dovecot logs
-1743. [ ] FTP/SFTP brute-force & anonymous-login sweep detector (`Pure-FTPd`, `ProFTPD`, `vsftpd`)
+1743. [x] FTP/SFTP brute-force & anonymous-login sweep detector (`Pure-FTPd`, `ProFTPD`, `vsftpd`)
 1744. [ ] cPanel/WHM (`2082/2083/2086/2087`), DirectAdmin (`2222`), and Plesk (`8443`) panel brute-force correlator
 1745. [ ] phpMyAdmin / Adminer / Roundcube / Webmail multi-tenant credential-stuffing correlator
 1746. [ ] SSH public-key enumeration & pre-auth banner-grabber noise classifier (`sshd` logs)
 1747. [x] Cross-protocol pivot correlator escalating an IP that fails SSH login and then immediately probes HTTP `/.env`
-1748. [ ] ASN-level behavioral surge detector flagging cloud-VPS bulletproof ASNs spiking >5x normal 4xx/attack baseline
+1748. [x] ASN-level behavioral surge detector flagging cloud-VPS bulletproof ASNs spiking >5x normal 4xx/attack baseline
 1749. [x] Autonomous `/24` IPv4 and `/48` IPv6 subnet escalation when >=6 distinct hosts in the same prefix trigger high-confidence blocks
 1750. [x] Subnet-escalation safety guard automatically excluding known mobile-carrier CGNAT, corporate VPN, and ISP residential ASNs
 1751. [ ] Tor exit-node policy modes (`allow`, `challenge`, `tarpit`, `block_writes_only`, `block_all`) synced hourly from Tor consensus
@@ -346,9 +346,9 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 1819. [x] Adaptive Labyrinth depth tracker escalating scrapers that traverse >=3 maze hops straight to firewall ban
 1820. [x] Canary fake `wp-config.php.bak`, `id_rsa`, `docker-compose.yml`, and `dump.sql.gz` realistic decoy generators
 1821. [x] DNS-callback Canary Tokens (`<hmac>.canary.trapguardfirewall.com`) firing instant alerts when stolen configs are tested off-server
-1822. [ ] Fake admin panel (`/wp-admin` / `/phpmyadmin` / `/admin`) credential-harvesting honeypot logging attacker passwords & IPs
+1822. [x] Fake admin panel (`/wp-admin` / `/phpmyadmin` / `/admin`) credential-harvesting honeypot logging attacker passwords & IPs
 1823. [x] Fake `.git/HEAD` & `.git/config` decoy responder trapping `git-dumper` scanners and feeding endless synthetic packfiles
-1824. [ ] Fake GraphQL / Swagger / OpenAPI decoy schema returning realistic honey endpoints that ban any caller
+1824. [x] Fake GraphQL / Swagger / OpenAPI decoy schema returning realistic honey endpoints that ban any caller
 1825. [x] Fake MCP (`/.well-known/mcp.json`) & Ollama (`/api/tags`) AI-infrastructure honeypot trapping automated AI-agent scanners
 1826. [x] Async non-blocking `IO::Select` / `epoll` slow-drip HTTP tarpit daemon (`bin/trapguard-tarpit`) holding 10,000+ bots in <15 MB RAM
 1827. [ ] Adaptive tarpit drip speed slowing high-risk IPs from 16 B/sec down to 1 B/3sec while strictly shedding load above 80% FD cap
@@ -359,13 +359,13 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 1832. [ ] WebAssembly SIMD-accelerated browser PoW solver completing legitimate human challenges in <250ms while taxing headless bots
 1833. [x] Dynamic PoW difficulty auto-scaler raising leading zero bits (16 -> 20 -> 24) automatically as attack RPS climbs
 1834. [ ] Zero-cookie accessibility fallback & RFC 9421 / API-token bypass for screen readers, curl scripts, and mobile apps under UAM
-1835. [ ] Privacy Pass (IETF RFC 9576–9578) blind-signed token support for frictionless human clearance across TrapGuard sites
+1835. [x] Privacy Pass (IETF RFC 9576–9578) blind-signed token support for frictionless human clearance across TrapGuard sites
 1836. [ ] Automatic UAM trigger & cool-down hysteresis (activates when domain 5xx/RPS crosses threshold, auto-disables after 15m calm)
-1837. [ ] Per-path UAM profiles protecting only expensive dynamic routes (`/search`, `/wp-login.php`, `/checkout`) while leaving static pages fast
+1837. [x] Per-path UAM profiles protecting only expensive dynamic routes (`/search`, `/wp-login.php`, `/checkout`) while leaving static pages fast
 1838. [ ] Customizable branded UAM interstitial template per hosting provider / WHM reseller (logo, brand color, support email)
 1839. [ ] Instant 1-click "Under Attack Mode" panic toggle in WHM, DirectAdmin, Standalone UI, and `trapguard-ctl uam enable <domain>`
 1840. [ ] Honeypot decoy-field (`<input name="tg_hp_url" style="display:none">`) HTML helper snippet for WordPress/PHP forms
-1841. [ ] Deception-based SQLi responder returning synthetic realistic error messages that lure automated SQLMap scripts into instant ban
+1841. [x] Deception-based SQLi responder returning synthetic realistic error messages that lure automated SQLMap scripts into instant ban
 1842. [ ] Synthetic `robots.txt` honeypot path (`Disallow: /tg-secret-backup-9a3f/`) catching bad bots that mine `robots.txt` for targets
 1843. [ ] Canary token rotation scheduler automatically rotating domain honey secrets every 90 days while retaining 180-day detection history
 1844. [ ] Deception attribution dashboard mapping every canary hit to original decoy file, leak timestamp, and replay IP/ASN
@@ -451,23 +451,23 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 1919. [x] YARA / YARA-X ruleset integration for high-precision malware & webshell family attribution (China Chopper, WSO, FilesMan, b374k, Alfa, Godzilla, Behinder)
 1920. [ ] WordPress core checksum verifier comparing live files against official `api.wordpress.org/core/checksums/1.0/` hashes
 1921. [ ] WordPress plugin & theme integrity verifier detecting unauthorized edits to `functions.php`, `wp-config.php`, and `mu-plugins/`
-1922. [ ] Joomla, Drupal, and Magento core file integrity baseline verifier
+1922. [x] Joomla, Drupal, and Magento core file integrity baseline verifier
 1923. [x] CMS CVE vulnerability matcher cross-referencing `inventory_webroot` versions against CISA KEV, Patchstack/WPScan-style, and OSV.dev advisories
-1924. [ ] Automated virtual-patch pack auto-enabling targeted TrapGuard rules for every vulnerable plugin discovered by `cms-inventory`
+1924. [x] Automated virtual-patch pack auto-enabling targeted TrapGuard rules for every vulnerable plugin discovered by `cms-inventory`
 1925. [x] `.htaccess` & `user.ini` malicious redirect / `auto_prepend_file` / PHP-in-uploads handler hijacking detector
 1926. [x] Cron & `systemd` user-timer persistence scanner detecting malicious `@reboot` / `curl | sh` / base64 cron jobs installed under web users
 1927. [x] SSH `~/.ssh/authorized_keys` unauthorized backdoor key-drop detector across hosting user home directories
-1928. [ ] Database-injected malware scanner detecting `<script>` / spam redirects / rogue admin users injected into `wp_posts`, `wp_options`, and `wp_users`
+1928. [x] Database-injected malware scanner detecting `<script>` / spam redirects / rogue admin users injected into `wp_posts`, `wp_options`, and `wp_users`
 1929. [ ] Live `/proc` hidden-process & deleted-binary (`(deleted)`) cryptominer/backdoor detector
-1930. [ ] Cryptominer process & Stratum-protocol outbound connection killer (`xmrig`, `kdevtmpfsi`, `kinsing`, `minerd`)
+1930. [x] Cryptominer process & Stratum-protocol outbound connection killer (`xmrig`, `kdevtmpfsi`, `kinsing`, `minerd`)
 1931. [ ] PHP-FPM / Apache / LiteSpeed runtime `disable_functions` & `open_basedir` hardening auditor
 1932. [ ] Proactive PHP runtime hook (`auto_prepend_file` optional micro-shield) blocking runtime `system`/`exec`/`shell_exec` from upload directories
 1933. [ ] Automatic `chmod 0000` or `.htaccess` `php_flag engine off` enforcement inside `wp-content/uploads/` & `media/` directories
 1934. [ ] Live OSM daemon watcher continuously tailing `/var/log/exim_mainlog` & `/var/log/maillog` in real time
 1935. [ ] OSM automatic mitigation actions: alert-only, freeze offending Exim queue messages, suspend offending script `chmod 0000`, or cap cPanel user hourly mail
-1936. [ ] OSM SMTP-auth compromised-mailbox detector spotting a single email account suddenly authenticating from >3 countries or sending >200 msgs/10m
+1936. [x] OSM SMTP-auth compromised-mailbox detector spotting a single email account suddenly authenticating from >3 countries or sending >200 msgs/10m
 1937. [ ] OSM automatic Exim/Postfix queue-depth spike sentinel alerting before the server IP lands on Spamhaus/Barracuda RBLs
-1938. [ ] Proactive server IP RBL / blacklist monitor checking all server egress IPs against Spamhaus, SORBS, SpamCop, and UCEPROTECT
+1938. [x] Proactive server IP RBL / blacklist monitor checking all server egress IPs against Spamhaus, SORBS, SpamCop, and UCEPROTECT
 1939. [ ] Outbound C2 DNS-query anomaly detector catching DGA (Domain Generation Algorithm) high-entropy domains queried by compromised web users
 1940. [ ] Outbound reverse-shell TCP detector correlating `lsof`/`/proc/net/tcp` non-HTTP outbound sockets owned by `nobody`/`www-data`/cPanel UIDs
 1941. [ ] Symlink-race & `/etc/passwd` / `wp-config.php` cross-account symlink-attack detector on shared cPanel/DirectAdmin hosts
@@ -552,22 +552,22 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2015. [ ] Submitter trust-reputation decay automatically quarantining noisy/misconfigured reporting nodes whose reports trigger high appeal rates
 2016. [x] Real-time STIX 2.1 / TAXII 2.1 threat-intelligence collection server & client sync (`GET /taxii2/collections/trapguard-live/`)
 2017. [ ] MISP threat-sharing feed exporter & automated event correlation (`feeds/misp.json`)
-2018. [ ] OpenCTI & Sentinel / Splunk / Elastic Threat Intel turnkey connector packages
+2018. [x] OpenCTI & Sentinel / Splunk / Elastic Threat Intel turnkey connector packages
 2019. [ ] Graph-based attacker-infrastructure clustering linking IPs by shared ASN, reverse-DNS patterns, JA4, and target-CVE sequence
 2020. [ ] Predictive ASN burst-forecasting predicting which bulletproof hosting prefixes will spike next based on early-canary probes
 2021. [ ] Temporal behavioral decay scoring aging out stale dynamic-IP threats on smooth half-life curves (6h residential, 72h VPS, 14d bulletproof)
 2022. [ ] Automated proxy/VPN/Tor exit re-verification daemon demoting IPs that are no longer open proxies
 2023. [ ] Fleet-wide JA4 & User-Agent emerging-signature radar detecting brand-new scanner families within 10 minutes of first appearance
 2024. [x] Explainable CTI Web Widget on `trapguardfirewall.com/lookup` visualizing exact signal weights, timeline chart, and MITRE ATT&CK tags
-2025. [ ] Automated self-service false-positive appeal verification with FCrDNS + ASN ownership + PoW challenge + automated audit trail
-2026. [ ] Cryptographically signed (`Ed25519`) Master blocklist & rule bundles verified by agents prior to atomic reload
+2025. [x] Automated self-service false-positive appeal verification with FCrDNS + ASN ownership + PoW challenge + automated audit trail
+2026. [x] Cryptographically signed (`Ed25519`) Master blocklist & rule bundles verified by agents prior to atomic reload
 2027. [x] Delta-compressed (`/feeds/blocklist.delta?since=<cursor>`) incremental sync cutting fleet bandwidth by >95%
 2028. [ ] Push-based Server-Sent Events (SSE) / WebSocket fast-ban channel delivering zero-day critical bans to fleet nodes in <2 seconds
 2029. [ ] Fleet-wide canary-token correlation automatically broadcasting any IP that touches a honey credential on Node A to all nodes instantly
 2030. [ ] Cross-fleet credential-stuffing correlation detecting distributed login sprays rotating across multiple customer servers
 2031. [ ] Cross-fleet vulnerability-exploitation radar alerting all operators when a fresh CVE starts actively scanning in the wild
 2032. [ ] Automated CISA KEV + NVD + GitHub Security Advisory ingestion pipeline suggesting candidate TrapGuard rules daily
-2033. [ ] Shadow-testing fleet ring ("Canary Ring 5% -> Staging 25% -> Global 100%") for staged rule-pack rollouts with automatic FP rollback
+2033. [x] Shadow-testing fleet ring ("Canary Ring 5% -> Staging 25% -> Global 100%") for staged rule-pack rollouts with automatic FP rollback
 2034. [ ] Fleet-wide rule effectiveness leaderboard showing top-catching rules vs zero-hit deadwood candidates for pruning
 2035. [ ] Real-time "Global Attack Weather Map" showing live category breakdown (SQLi, AI/MCP, WordPress, SSH, Webshell) by region
 2036. [ ] BGP route-hijack & RPKI ROA validation check for suspicious prefix announcements appearing in high-volume attacks
@@ -576,7 +576,7 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2039. [ ] Master Redis / APCu hot-path caching layer serving 50,000+ feed requests/sec at <5ms P99 latency
 2040. [ ] Per-node heartbeat health telemetry tracking agent version, rule SHA, watched-log count, CSF/nftables saturation, and RSS memory
 2041. [ ] Fleet drift detection alerting when any server runs an outdated TrapGuard version, stale rules, or disabled protection
-2042. [ ] Scoped fleet API tokens (`read:feeds`, `write:reports`, `admin:fleet`, `read:soc`) with per-token rate limits and expiry
+2042. [x] Scoped fleet API tokens (`read:feeds`, `write:reports`, `admin:fleet`, `read:soc`) with per-token rate limits and expiry
 2043. [ ] Organization & multi-tenant workspace separation on Master so agencies/hosting companies manage isolated private fleets
 2044. [ ] Private enterprise blocklist overlay merging an organization's proprietary threat feed with the global TrapGuard feed
 2045. [ ] Private enterprise allowlist sync pushing corporate office/VPN/monitoring CIDRs safely across all managed servers
@@ -650,28 +650,28 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2108. [x] SemanticWAF SQL/Shell/PHP/NoSQL/XSS/SSTI/XXE zero-day coverage protecting unpatched endpoints even before static CVE signatures ship (`lib/TrapGuard/SemanticWAF.pm`)
 2109. [x] Polyglot file-upload exploit defense neutralizing disguised webshell uploads across modern CMS & API upload handlers (`lib/TrapGuard/SemanticWAF.pm`)
 2110. [x] MITRE ATT&CK technique tagging mapped onto 2025–2026 active exploit & reconnaissance vectors (`lib/TrapGuard/Daemon.pm`)
-2111. [ ] Model Context Protocol (MCP) tool-poisoning & indirect prompt-injection payload inspector for MCP HTTP/SSE endpoints
-2112. [ ] LLM API abuse & prompt-injection structural detector protecting self-hosted Ollama, vLLM, LiteLLM, and OpenAI-compatible gateways
+2111. [x] Model Context Protocol (MCP) tool-poisoning & indirect prompt-injection payload inspector for MCP HTTP/SSE endpoints
+2112. [x] LLM API abuse & prompt-injection structural detector protecting self-hosted Ollama, vLLM, LiteLLM, and OpenAI-compatible gateways
 2113. [x] Vector-DB exposed-port & unauthenticated-query detector (Qdrant, ChromaDB, Weaviate, Milvus, Pinecone proxy, pgvector endpoints)
 2114. [x] AI workflow engine RCE ruleset expansion (n8n, Dify, Flowise, CrewAI, AutoGPT, OpenClaw, AnythingLLM, LibreChat)
 2115. [x] React Server Components (RSC) Flight protocol deserialization & Server-Action abuse detector (`Next-Action` header anomalies)
 2116. [x] Next.js Image Optimizer (`/_next/image?url=`) SSRF & internal-host pivot exploit detector
-2117. [ ] Astro / SvelteKit / Nuxt / Remix server-endpoint & `__data.json` traversal / SSRF exploit rules
-2118. [ ] Bun / Deno / Node.js runtime inspector (`--inspect` port 9229) & `/.env.production` / `.next/BUILD_ID` leak probes
-2119. [ ] GraphQL / Hasura / Prisma / Supabase PostgREST / PocketBase misconfigured-endpoint & RLS-bypass probe rules
+2117. [x] Astro / SvelteKit / Nuxt / Remix server-endpoint & `__data.json` traversal / SSRF exploit rules
+2118. [x] Bun / Deno / Node.js runtime inspector (`--inspect` port 9229) & `/.env.production` / `.next/BUILD_ID` leak probes
+2119. [x] GraphQL / Hasura / Prisma / Supabase PostgREST / PocketBase misconfigured-endpoint & RLS-bypass probe rules
 2120. [x] Cloud-native metadata SSRF rule expansion covering AWS IMDSv1/v2, GCP `metadata.google.internal`, Azure `169.254.169.254`, DigitalOcean, Oracle, Alibaba
 2121. [x] Kubernetes / K3s / Nomad / Consul / Vault / etcd / Docker Registry exposed control-plane probe pack
 2122. [x] Terraform state (`terraform.tfstate`, `.tfvars`), Ansible vault, Helm `values.yaml`, and Pulumi secret-leak probe pack
-2123. [ ] CI/CD exposure probe pack (GitHub Actions self-hosted runner tokens, GitLab CI, Jenkins Script Console, Drone, Woodpecker, ArgoCD, Tekton)
-2124. [ ] Observability-stack exploit probe pack (Grafana LFI/SSR, Prometheus `/api/v1/admin`, Kibana, Jaeger, Zipkin, Sentry, Datadog agent)
-2125. [ ] Message-broker & search-engine exposed-endpoint rules (Elasticsearch, OpenSearch, Solr, RabbitMQ, Kafka UI, NATS, Redis Commander)
-2126. [ ] Modern e-commerce CVE pack (Magento 2 / Adobe Commerce CosmicSting XXE, PrestaShop, Shopware, OpenCart, WooCommerce REST exploits)
-2127. [ ] Modern PHP framework CVE pack (Laravel Livewire/Filament, Symfony Profiler/_wdt, CodeIgniter, Yii, CakePHP, Slim)
-2128. [ ] Python web-framework CVE pack (Django Debug Toolbar, FastAPI `/openapi.json` abuse, Flask Werkzeug `/console` PIN bypass, Streamlit, Celery Flower)
-2129. [ ] Ruby/Go/Rust web-framework CVE pack (Rails ActiveStorage/ActionPack, Sidekiq Web, Gin/Fiber pprof `/debug/pprof/`)
-2130. [ ] Headless CMS CVE pack (Strapi, Directus, Payload CMS, Ghost, Sanity, Keystone, Wagtail, CraftCMS, Statamic)
-2131. [ ] Wiki & knowledge-base CVE pack (Confluence OGNL, MediaWiki, BookStack, Wiki.js, Outline, Docmost, DokuWiki)
-2132. [ ] Ticketing & CRM CVE pack (GLPI, osTicket, SuiteCRM, EspoCRM, Odoo, Dolibarr, Perfex CRM, WHMCS, Blesta, HostBill)
+2123. [x] CI/CD exposure probe pack (GitHub Actions self-hosted runner tokens, GitLab CI, Jenkins Script Console, Drone, Woodpecker, ArgoCD, Tekton)
+2124. [x] Observability-stack exploit probe pack (Grafana LFI/SSR, Prometheus `/api/v1/admin`, Kibana, Jaeger, Zipkin, Sentry, Datadog agent)
+2125. [x] Message-broker & search-engine exposed-endpoint rules (Elasticsearch, OpenSearch, Solr, RabbitMQ, Kafka UI, NATS, Redis Commander)
+2126. [x] Modern e-commerce CVE pack (Magento 2 / Adobe Commerce CosmicSting XXE, PrestaShop, Shopware, OpenCart, WooCommerce REST exploits)
+2127. [x] Modern PHP framework CVE pack (Laravel Livewire/Filament, Symfony Profiler/_wdt, CodeIgniter, Yii, CakePHP, Slim)
+2128. [x] Python web-framework CVE pack (Django Debug Toolbar, FastAPI `/openapi.json` abuse, Flask Werkzeug `/console` PIN bypass, Streamlit, Celery Flower)
+2129. [x] Ruby/Go/Rust web-framework CVE pack (Rails ActiveStorage/ActionPack, Sidekiq Web, Gin/Fiber pprof `/debug/pprof/`)
+2130. [x] Headless CMS CVE pack (Strapi, Directus, Payload CMS, Ghost, Sanity, Keystone, Wagtail, CraftCMS, Statamic)
+2131. [x] Wiki & knowledge-base CVE pack (Confluence OGNL, MediaWiki, BookStack, Wiki.js, Outline, Docmost, DokuWiki)
+2132. [x] Ticketing & CRM CVE pack (GLPI, osTicket, SuiteCRM, EspoCRM, Odoo, Dolibarr, Perfex CRM, WHMCS, Blesta, HostBill)
 2133. [ ] Hosting-panel & billing CVE pack (cPanel/WHM, DirectAdmin, Plesk, CyberPanel, aaPanel, HestiaCP, CloudPanel, Coolify, Dokploy, Portainer)
 2134. [ ] File-transfer & MFT CVE pack (MOVEit, GoAnywhere, CrushFTP, Cleo Harmony/VLTrader, OwnCloud, Nextcloud, FileRun, ProjectSend)
 2135. [ ] Mail & webmail CVE pack (Roundcube XSS/RCE, Zimbra, SmarterMail, Mailcow, Modoboa, SnappyMail, Horde, Exim)
@@ -753,7 +753,7 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2206. [x] Immutable server own-IP, fleet-IP, `185.99.254.0/24`, Cloudflare, and disabled-reseller (`opticflux`) safety invariants preserved across all v8.0.0 modules (`lib/TrapGuard/Daemon.pm`, `lib/TrapGuard/Firewall.pm`)
 2207. [ ] Automated "Canary User Safety Gate" halting any newly enabled rule or PL bump if block rate jumps >3x within 5 minutes
 2208. [ ] Live false-positive feedback loop auto-demoting any custom rule that triggers >=3 admin unbans within 24h to `audit` mode
-2209. [ ] Per-domain, per-account, and per-reseller full policy inheritance tree (`global` -> `reseller` -> `account` -> `domain` -> `path`)
+2209. [x] Per-domain, per-account, and per-reseller full policy inheritance tree (`global` -> `reseller` -> `account` -> `domain` -> `path`)
 2210. [ ] Granular per-reseller mode overrides (`disabled`, `audit-only`, `standard`, `strict`) for WHM & DirectAdmin resellers
 2211. [ ] Self-service cPanel/DirectAdmin end-user read-only "My Site Security" widget letting site owners view blocks & request allowlist exceptions
 2212. [ ] Admin IP "Golden Ticket" auto-allowlist refreshing dynamically when an authenticated WHM/DirectAdmin/SSH admin logs in (with TTL)
@@ -866,12 +866,12 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2314. [ ] Radix-tree / Patricia-trie IPv4 + IPv6 CIDR matcher replacing linear prefix scans for >100,000-entry allowlists & GeoIP tables
 2315. [ ] Lock-free single-producer/multi-consumer `ShmRing` v2 with 64-byte cache-line alignment & atomic sequence counters
 2316. [ ] Compressed binary ring-buffer event encoding quadrupling `ShmRing` history depth inside the same `/dev/shm` footprint
-2317. [ ] Automatic `SemanticWAF` fast-bypass bloom filter skipping AST lexing on clean alphanumeric paths with no metacharacters (`'"<>()$;={}\%`)
+2317. [x] Automatic `SemanticWAF` fast-bypass bloom filter skipping AST lexing on clean alphanumeric paths with no metacharacters (`'"<>()$;={}\%`)
 2318. [ ] Zero-allocation object pool for hot-path request structs & finding arrays eliminating Perl arena growth under 100k RPS
 2319. [ ] Configurable per-second event-processing budget & graceful back-pressure shedding low-priority telemetry before dropping attack detection
 2320. [ ] High-density shared-hosting benchmark suite simulating 10,000 Apache/Nginx domlogs rotating simultaneously at midnight (`logrotate` storm)
 2321. [ ] Instant `logrotate` / `copytruncate` inode-switch detector with zero missed lines and zero duplicate re-scans
-2322. [ ] Compressed `.gz`/`.zst` archive replay support for offline forensic analysis (`trapguard-ctl replay /var/log/apache2/*.gz`)
+2322. [x] Compressed `.gz`/`.zst` archive replay support for offline forensic analysis (`trapguard-ctl replay /var/log/apache2/*.gz`)
 2323. [ ] Direct `systemd-journald` binary cursor reader avoiding syslog text-formatting overhead for `sshd`, `nginx`, and `exim`
 2324. [ ] Direct Unix-domain syslog socket listener (`trapguard-syslog --unix /run/trapguard/syslog.sock`) for zero-disk-I/O Nginx/HAProxy log streaming
 2325. [ ] Native Nginx/Apache/LiteSpeed piped-log ingestion mode (`CustomLog "|/usr/local/trapguard/bin/trapguard-pipe"`) for sub-10ms ban latency
@@ -879,7 +879,7 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2327. [ ] Hard memory ceiling watchdog (`MemoryMax=512M` configurable) with proactive LRU cache trim at 75% watermark before OOM killer
 2328. [ ] Streaming chunked JSON serializer for Master sync & status snapshots avoiding multi-megabyte string spikes
 2329. [ ] Asynchronous non-blocking HTTP client (`IO::Socket::SSL` + `IO::Select` state machine) ensuring slow Master/webhook responses never block log tailing
-2330. [ ] Firewall-command batching coalescing rapid ban bursts into a single `nft -f -` / `ipset restore` / `csf` call every 250ms
+2330. [x] Firewall-command batching coalescing rapid ban bursts into a single `nft -f -` / `ipset restore` / `csf` call every 250ms
 2331. [ ] Lock-free deduplication cache preventing redundant firewall syscalls when 500 concurrent requests from one IP hit tripwires in 10ms
 2332. [x] Hot-path micro-benchmark suite (`scripts/bench-hotpath.pl`) tracking lines/sec, SemanticWAF µs/req, and Signals µs/req on every PR
 2333. [ ] Automated CI performance regression gate failing builds if hot-path throughput drops >15%
@@ -965,17 +965,17 @@ A competitive-intelligence-driven 1,000-improvement next-generation roadmap span
 2408. [ ] Standalone Web UI (`trapguard-web`) v8.0 real-time SSE Live Attack Map, JA4 Cohort Explorer, and 1-Click UAM Switch
 2409. [ ] Official Plesk Obsidian Extension (`integrations/plesk/`) with native Plesk UI, domain opt-out, and log auto-discovery
 2410. [ ] Official CyberPanel, HestiaCP, CloudPanel, and aaPanel native auto-discovery & panel integration adapters
-2411. [ ] Official Coolify, Dokploy, and CapRover self-hosted PaaS turnkey Traefik/Caddy integration recipes
-2412. [ ] Interactive terminal dashboard (`trapguard-ctl top`) with live RPS, active blocks, top JA4 cohorts, CSF/nftables saturation, and keyboard controls
-2413. [ ] Guided interactive setup wizard (`trapguard-ctl wizard`) configuring panel, Cloudflare Real-IP, allowlists, PL/DPL, UAM, and Master sync in 60 seconds
-2414. [ ] Explainable "Why Was This Blocked?" inline drawer in WHM/DA/Standalone UI & `trapguard-ctl explain <ip>`
+2411. [x] Official Coolify, Dokploy, and CapRover self-hosted PaaS turnkey Traefik/Caddy integration recipes
+2412. [x] Interactive terminal dashboard (`trapguard-ctl top`) with live RPS, active blocks, top JA4 cohorts, CSF/nftables saturation, and keyboard controls
+2413. [x] Guided interactive setup wizard (`trapguard-ctl wizard`) configuring panel, Cloudflare Real-IP, allowlists, PL/DPL, UAM, and Master sync in 60 seconds
+2414. [x] Explainable "Why Was This Blocked?" inline drawer in WHM/DA/Standalone UI & `trapguard-ctl explain <ip>`
 2415. [ ] One-click "Unban + Add to Allowlist + Create Surgical Exclusion" modal preventing repeat false positives in a single action
 2416. [ ] Visual Rule-Builder UI allowing non-regex admins to craft safe path/query/UA/rate rules with live benign-canary preview
 2417. [ ] Visual API-Sequence Builder letting operators draw prerequisite endpoint chains (`/cart -> /checkout`) with drag-and-drop
 2418. [x] Portal `/status` v8.0 cards: Predictive Threat Forecast Top-10, Self-Compromise Canary Health, and Live SemanticWAF Category Breakdown
 2419. [x] Portal `/lookup/<ip>` v8.0 Explainable CTI breakdown with interactive signal-weight bar chart, MITRE ATT&CK pills, and self-service appeal button
 2420. [x] Portal `/cves` live searchable CVE & CISA KEV protection directory with copyable `trapguard-ctl waf-test` verification commands
-2421. [ ] Interactive online "Try SemanticWAF" sandbox on `trapguardfirewall.com/demo` letting visitors paste test payloads safely
+2421. [x] Interactive online "Try SemanticWAF" sandbox on `trapguardfirewall.com/demo` letting visitors paste test payloads safely
 2422. [x] Autonomous Incident Playbooks engine (`config/playbooks.json`) executing chained responses (`IF webshell_blamed -> quarantine + ban_ip + virtual_patch + notify_slack`)
 2423. [x] Pre-built Playbook Library: "Zero-Day CMS Surge", "Credential Stuffing Storm", "Outbound Spam Breakout", "L4 SYN Flood SOS", "Canary Token Exfiltration"
 2424. [x] Playbook dry-run simulator & step-by-step execution audit trail showing every automated action taken

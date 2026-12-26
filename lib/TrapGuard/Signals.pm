@@ -872,4 +872,225 @@ sub top_signals {
     return { top_risk_ips => \@top_ips, top_ja4_cohorts => \@ja4s };
 }
 
+# =========================================================================
+# Wave 3 (v8.2.0) — Headless/Host-SNI/JA4L Anomalies, Session Hijack,
+# DNS DGA/Tunneling, Impossible Travel, Campaign Clustering & Metrics
+# (#1719..#1748, #2137)
+# =========================================================================
+
+# Multi-factor HTTP/TLS header, headless, direct-IP, Host-vs-SNI & JA4L anomaly check (#1719, #1725, #1726, #1728, #1729)
+sub check_http_header_anomalies {
+    my (%ev) = @_;
+    my $ua     = $ev{user_agent} // '';
+    my $host   = lc($ev{host}    // '');
+    my $sni    = lc($ev{sni}     // '');
+    my $hdrs   = ref($ev{headers}) eq 'HASH' ? $ev{headers} : {};
+    my %lh     = map { lc($_) => ($hdrs->{$_} // '') } keys %$hdrs;
+    my (@flags, $delta);
+    $delta = 0;
+
+    # Headless Chrome / Puppeteer / Playwright contradictions (#1719)
+    if ($ua =~ /HeadlessChrome|PhantomJS|SlimerJS/i) {
+        push @flags, 'headless_ua'; $delta += 35;
+    } elsif ($ua =~ /Chrome\/(1[1-4]\d)/ && $lh{'sec-ch-ua'} && $lh{'sec-ch-ua'} =~ /HeadlessChrome/i) {
+        push @flags, 'headless_client_hint'; $delta += 35;
+    } elsif ($ua =~ /Chrome\/(1[1-4]\d)/ && !exists($lh{'accept-language'}) && !exists($lh{'sec-fetch-mode'}) && keys(%lh) >= 2) {
+        push @flags, 'chrome_missing_modern_headers'; $delta += 20;
+    }
+    # Direct-IP Host header (#1728)
+    $host =~ s/:\d+$//;
+    if ($host =~ /\A(?:\d{1,3}\.){3}\d{1,3}\z/ || $host =~ /\A\[[0-9a-f:]+\]\z/i) {
+        push @flags, 'direct_ip_host_header'; $delta += 15;
+    }
+    # Host vs TLS SNI domain fronting mismatch (#1729)
+    $sni =~ s/:\d+$//;
+    if ($host ne '' && $sni ne '' && $host ne $sni && $host !~ /\.\Q$sni\E\z/ && $sni !~ /\.\Q$host\E\z/) {
+        push @flags, 'host_sni_mismatch'; $delta += 45;
+    }
+    # Slowloris / Slow-POST ratio (#1725)
+    my $dur = ($ev{duration_sec} // 0) + 0;
+    my $bytes = int($ev{request_bytes} // 0);
+    if ($dur >= 15 && $bytes > 0 && ($bytes / $dur) < 20) {
+        push @flags, 'slowloris_low_bps'; $delta += 40;
+    }
+    # JA4L Latency-Geo impossibility: speed of light in fiber ~200 km/ms round-trip ~100 km/ms (#1726)
+    if (defined $ev{rtt_ms} && defined $ev{geo_distance_km} && $ev{rtt_ms} > 0 && $ev{geo_distance_km} > 1000) {
+        my $min_physical_rtt = ($ev{geo_distance_km} / 100.0); # fiber round-trip floor
+        if ($ev{rtt_ms} < ($min_physical_rtt * 0.55)) {
+            push @flags, 'ja4l_proxy_distance_impossibility'; $delta += 30;
+        }
+    }
+    return {
+        anomalous  => (@flags ? 1 : 0),
+        flags      => \@flags,
+        risk_delta => $delta,
+    };
+}
+
+# E-commerce Inventory Hoarding / Scalper Bot Detector (#1723)
+sub detect_inventory_hoarding {
+    my ($self, %ev) = @_;
+    my $ip     = $ev{ip}     // '';
+    my $action = lc($ev{action} // '');
+    my $now    = int($ev{now} || CORE::time());
+    return { triggered => 0 } unless $ip ne '';
+    my $b = $self->{_cart}{$ip} ||= { adds => 0, checkouts => 0, first_ts => $now };
+    %$b = ( adds => 0, checkouts => 0, first_ts => $now ) if ($now - $b->{first_ts}) > 600;
+    $b->{adds}++      if $action eq 'add_to_cart';
+    $b->{checkouts}++ if $action eq 'checkout';
+    my $triggered = ($b->{adds} >= int($ev{min_adds} // 12) && $b->{checkouts} == 0) ? 1 : 0;
+    return { triggered => $triggered, adds => $b->{adds}, checkouts => $b->{checkouts},
+             risk_delta => ($triggered ? 40 : 0) };
+}
+
+# Session Hijack / Cookie Replay Across Distinct JA4 or ASN (#1727)
+sub detect_session_hijack {
+    my ($self, %ev) = @_;
+    my $sid = $ev{session_id} // '';
+    my $ja4 = $ev{ja4}        // '';
+    my $asn = $ev{asn}        // '';
+    my $now = int($ev{now} || CORE::time());
+    return { triggered => 0 } unless $sid ne '' && ($ja4 ne '' || $asn ne '');
+    my $b = $self->{_sessions}{$sid} ||= { ja4s => {}, asns => {}, first_ts => $now };
+    %$b = ( ja4s => {}, asns => {}, first_ts => $now ) if ($now - $b->{first_ts}) > 1800;
+    $b->{ja4s}{$ja4} = 1 if $ja4 ne '';
+    $b->{asns}{$asn} = 1 if $asn ne '';
+    my $nj = scalar(keys %{ $b->{ja4s} });
+    my $na = scalar(keys %{ $b->{asns} });
+    my $triggered = ($nj >= 2 && $na >= 2) ? 1 : 0;
+    return { triggered => $triggered, distinct_ja4 => $nj, distinct_asn => $na,
+             risk_delta => ($triggered ? 65 : 0) };
+}
+
+# DNS DGA & Exfiltration Tunneling Shannon Entropy Analyzer (#1730, #2137)
+sub detect_dns_dga_and_tunneling {
+    my ($hostname) = @_;
+    return { suspicious => 0, entropy => 0, reasons => [] } unless defined $hostname && $hostname ne '';
+    my $h = lc($hostname); $h =~ s/\.\z//;
+    my @labels = split /\./, $h;
+    return { suspicious => 0, entropy => 0, reasons => [] } if @labels < 2;
+    my $sub = join('', @labels[0 .. $#labels - 2]);
+    $sub = $labels[0] if $sub eq '';
+    my $len = length($sub);
+    return { suspicious => 0, entropy => 0, reasons => [] } if $len < 8;
+
+    my %freq;
+    $freq{$_}++ for split //, $sub;
+    my $ent = 0;
+    for my $c (values %freq) {
+        my $p = $c / $len;
+        $ent -= $p * (log($p) / log(2));
+    }
+    my @reasons;
+    push @reasons, 'long_subdomain_tunnel' if length($labels[0]) >= 45 || length($h) >= 120;
+    push @reasons, 'high_shannon_entropy'  if $ent >= 3.85 && $len >= 16;
+    push @reasons, 'hex_or_b32_exfil'      if $labels[0] =~ /\A[0-9a-f]{32,}\z/ || $labels[0] =~ /\A[a-z2-7]{36,}\z/;
+    return {
+        suspicious => (@reasons ? 1 : 0),
+        entropy    => sprintf('%.3f', $ent) + 0,
+        length     => length($h),
+        reasons    => \@reasons,
+        risk_delta => (@reasons ? 45 : 0),
+    };
+}
+
+# Impossible-Travel Geo-Velocity Login Analyzer (Haversine km/h) (#1743)
+sub evaluate_geo_velocity {
+    my (%ev) = @_;
+    my ($lat1, $lon1, $t1) = ($ev{lat1}, $ev{lon1}, $ev{ts1});
+    my ($lat2, $lon2, $t2) = ($ev{lat2}, $ev{lon2}, $ev{ts2});
+    return { impossible => 0, speed_kmh => 0, distance_km => 0 }
+        unless defined $lat1 && defined $lon1 && defined $lat2 && defined $lon2 && defined $t1 && defined $t2;
+    my $dt = abs($t2 - $t1);
+    $dt = 1 if $dt < 1;
+    my $pi = 3.141592653589793;
+    my $r  = 6371.0;
+    my ($p1, $p2) = ($lat1 * $pi / 180, $lat2 * $pi / 180);
+    my $dp = ($lat2 - $lat1) * $pi / 180;
+    my $dl = ($lon2 - $lon1) * $pi / 180;
+    my $a  = sin($dp/2)**2 + cos($p1) * cos($p2) * sin($dl/2)**2;
+    my $d  = 2 * $r * atan2(sqrt($a), sqrt(1 - $a));
+    my $kmh = $d / ($dt / 3600.0);
+    my $impossible = ($d >= 500 && $kmh > ($ev{max_kmh} || 950)) ? 1 : 0;
+    return {
+        impossible  => $impossible,
+        distance_km => sprintf('%.1f', $d) + 0,
+        speed_kmh   => sprintf('%.1f', $kmh) + 0,
+        risk_delta  => ($impossible ? 60 : 0),
+    };
+}
+
+# Per-Domain AI Crawler Policy Evaluator (ai_search vs ai_train) (#1735)
+sub evaluate_ai_bot_policy {
+    my (%ev) = @_;
+    my $bot = check_verified_bot_registry(user_agent => ($ev{user_agent} // ''));
+    return { action => 'allow', bot => $bot } unless $bot->{matched};
+    my $policy = ref($ev{policy}) eq 'HASH' ? $ev{policy} : {
+        search    => 'allow',
+        webhook   => 'allow',
+        ai_search => 'allow',
+        ai_train  => 'labyrinth',
+    };
+    my $act = $policy->{ $bot->{category} } // 'allow';
+    return { action => $act, bot_id => $bot->{bot_id}, category => $bot->{category} };
+}
+
+# Automated Campaign Clustering & Kill-Chain Timeline Builder (#1740, #1741)
+sub cluster_attack_campaign {
+    my ($events) = @_;
+    return { campaigns => [], timeline => [] } unless ref($events) eq 'ARRAY' && @$events;
+    my %groups;
+    for my $e (@$events) {
+        next unless ref($e) eq 'HASH';
+        my $sig = join('|', lc($e->{ja4} || 'noja4'), lc($e->{path} || '/'));
+        my $g = $groups{$sig} ||= { signature => $sig, ips => {}, targets => {}, hits => 0, first_ts => 9e12, last_ts => 0 };
+        $g->{ips}{ $e->{ip} || 'unknown' } = 1;
+        $g->{targets}{ $e->{domain} || 'default' } = 1;
+        $g->{hits}++;
+        my $ts = int($e->{ts} || 0);
+        $g->{first_ts} = $ts if $ts > 0 && $ts < $g->{first_ts};
+        $g->{last_ts}  = $ts if $ts > $g->{last_ts};
+    }
+    my @campaigns;
+    for my $g (values %groups) {
+        my $n_ips = scalar(keys %{ $g->{ips} });
+        next unless $n_ips >= 2 || $g->{hits} >= 5;
+        push @campaigns, {
+            signature        => $g->{signature},
+            distinct_ips     => $n_ips,
+            distinct_domains => scalar(keys %{ $g->{targets} }),
+            total_hits       => $g->{hits},
+            first_ts         => $g->{first_ts} == 9e12 ? 0 : $g->{first_ts},
+            last_ts          => $g->{last_ts},
+        };
+    }
+    @campaigns = sort { $b->{total_hits} <=> $a->{total_hits} } @campaigns;
+    my @timeline = sort { ($a->{ts}||0) <=> ($b->{ts}||0) } grep { ref($_) eq 'HASH' } @$events;
+    return { campaigns => \@campaigns, count => scalar(@campaigns), timeline => \@timeline };
+}
+
+# Prometheus Signals Telemetry Exporter (#1748)
+sub export_signals_metrics {
+    my ($self) = @_;
+    my $n_risk = scalar(keys %{ $self->{_risk_scores} || {} });
+    my $n_ja4  = scalar(keys %{ $self->{_ja4_cohorts} || {} });
+    my $n_ct   = scalar(keys %{ $self->{_cross_tenant} || {} });
+    my $n_idor = scalar(keys %{ $self->{_idor} || {} });
+    return join("\n",
+        '# HELP trapguard_signals_risk_ips_active Active IPs with non-zero behavioral risk score',
+        '# TYPE trapguard_signals_risk_ips_active gauge',
+        "trapguard_signals_risk_ips_active $n_risk",
+        '# HELP trapguard_signals_ja4_cohorts_active Active JA4 1-hour cohort windows',
+        '# TYPE trapguard_signals_ja4_cohorts_active gauge',
+        "trapguard_signals_ja4_cohorts_active $n_ja4",
+        '# HELP trapguard_signals_cross_tenant_active Active cross-tenant scanner buckets',
+        '# TYPE trapguard_signals_cross_tenant_active gauge',
+        "trapguard_signals_cross_tenant_active $n_ct",
+        '# HELP trapguard_signals_idor_buckets_active Active sequential IDOR tracking buckets',
+        '# TYPE trapguard_signals_idor_buckets_active gauge',
+        "trapguard_signals_idor_buckets_active $n_idor",
+        '',
+    );
+}
+
 1;

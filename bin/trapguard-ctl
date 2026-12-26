@@ -3493,6 +3493,94 @@ if ($cmd eq 'trace-ip') {
     exit 0;
 }
 
+# --- Wave 3 (v8.2.0) CLI commands ---
+if ($cmd eq 'sbom') {
+    require TrapGuard::Compliance;
+    my $bom = TrapGuard::Compliance::generate_sbom_cyclonedx(version => $TrapGuard::Config::VERSION);
+    print TrapGuard::Config::json_codec(1)->encode($bom);
+    exit 0;
+}
+
+if ($cmd eq 'rule-fp-check') {
+    require TrapGuard::Compliance;
+    my ($as_json) = (0);
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $rule = shift @ARGV // '';
+    die "Usage: trapguard-ctl rule-fp-check <pattern> [--json]\n" if $rule eq '';
+    my $res = TrapGuard::Compliance::evaluate_rule_fp_risk($rule);
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+    } else {
+        printf "Rule FP Risk (%s): risk=%s score=%d safe=%s reasons=%s\n",
+            $res->{rule}, $res->{risk}, $res->{score}, ($res->{safe} ? 'YES' : 'NO'), join(',', @{$res->{reasons} || ['none']});
+    }
+    exit($res->{safe} ? 0 : 1);
+}
+
+if ($cmd eq 'secret-audit') {
+    require TrapGuard::Compliance;
+    my ($as_json) = (0);
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $cfg = TrapGuard::Config::load_config($paths->{config_file});
+    my $res = TrapGuard::Compliance::check_secret_hygiene($cfg);
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+    } else {
+        printf "Secret Hygiene Audit: ok=%s issues=%d\n", ($res->{ok} ? 'YES' : 'NO'), $res->{issue_count};
+    }
+    exit($res->{ok} ? 0 : 1);
+}
+
+if ($cmd eq 'seclang-import') {
+    require TrapGuard::SemanticWAF;
+    my ($as_json) = (0);
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $file = shift @ARGV // '';
+    die "Usage: trapguard-ctl seclang-import <file.conf> [--json]\n" unless $file ne '' && -r $file;
+    my $txt = TrapGuard::Config::read_text_file($file);
+    my $res = TrapGuard::SemanticWAF::import_seclang_rules($txt);
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+    } else {
+        printf "SecLang Import: imported=%d skipped=%d\n", $res->{count}, $res->{skipped};
+    }
+    exit 0;
+}
+
+if ($cmd eq 'virtual-patch') {
+    require TrapGuard::SemanticWAF;
+    my ($cve, $path, $param, $domain, $cvss, $as_json) = ('CVE-CUSTOM', '/', '', '*', '9.0', 0);
+    GetOptionsFromArray(\@ARGV, 'cve=s' => \$cve, 'path=s' => \$path, 'param=s' => \$param, 'domain=s' => \$domain, 'cvss=s' => \$cvss, 'json' => \$as_json);
+    my $res = TrapGuard::SemanticWAF::generate_virtual_patch_rule(cve => $cve, path => $path, param => $param, domain => $domain, cvss => $cvss);
+    print $as_json ? TrapGuard::Config::json_codec(1)->encode($res) : $res->{rule_line};
+    exit 0;
+}
+
+if ($cmd eq 'synproxy-plan') {
+    my $ports = shift @ARGV || '80,443';
+    my @p = grep { /^\d+$/ && $_ >= 1 && $_ <= 65535 } split /,/, $ports;
+    print TrapGuard::Firewall::generate_nftables_synproxy_profile(ports => \@p);
+    exit 0;
+}
+
+if ($cmd eq 'bogon-chain') {
+    print TrapGuard::Firewall::generate_nftables_bogon_chain();
+    exit 0;
+}
+
+if ($cmd eq 'conntrack-check') {
+    my ($as_json) = (0);
+    GetOptionsFromArray(\@ARGV, 'json' => \$as_json);
+    my $res = TrapGuard::Firewall::check_conntrack_saturation();
+    if ($as_json) {
+        print TrapGuard::Config::json_codec(1)->encode($res);
+    } else {
+        printf "Conntrack Saturation: available=%s count=%d max=%d pct=%.2f%% alert=%s\n",
+            ($res->{available} ? 'yes' : 'no'), $res->{count}, $res->{max}, $res->{pct}, ($res->{alert} ? 'YES' : 'no');
+    }
+    exit 0;
+}
+
 if ($cmd eq 'reload') {
     my ($rok, $rmsg) = TrapGuard::UI::reload_daemon($paths);
     print "$rmsg\n";

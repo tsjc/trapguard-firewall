@@ -70,7 +70,69 @@ sub default_playbooks {
                 { step => 4, type => 'notify_webhook',       params => { severity => 'critical' } },
             ],
         },
+        {
+            id          => 'crypto_miner_kill_chain',
+            name        => 'Crypto-Miner & Fileless Process Containment',
+            enabled     => 1,
+            trigger     => { event_type => 'crypto_miner', min_severity => 'critical' },
+            actions     => [
+                { step => 1, type => 'quarantine_file',      params => { chmod => '0000' } },
+                { step => 2, type => 'ban_ip',               params => { ttl => 0, permanent => 1, reason => 'playbook:crypto_miner' } },
+                { step => 3, type => 'notify_webhook',       params => { severity => 'critical' } },
+            ],
+        },
+        {
+            id          => 'sql_injection_virtual_patch',
+            name        => 'High-Confidence Semantic SQLi Instant Virtual-Patch',
+            enabled     => 1,
+            trigger     => { event_type => 'semantic_sqli', min_severity => 'high' },
+            actions     => [
+                { step => 1, type => 'ban_ip',               params => { ttl => 86400, reason => 'playbook:semantic_sqli' } },
+                { step => 2, type => 'emit_virtual_patch',   params => { scope => 'path' } },
+            ],
+        },
+        {
+            id          => 'ai_scraper_labyrinth_divert',
+            name        => 'AI Dataset Scraper Labyrinth Diversion',
+            enabled     => 1,
+            trigger     => { event_type => 'ai_scraper_surge', min_severity => 'medium' },
+            actions     => [
+                { step => 1, type => 'divert_labyrinth',     params => { depth_cap => 64 } },
+                { step => 2, type => 'notify_webhook',       params => { severity => 'medium' } },
+            ],
+        },
     ];
+}
+
+# Validate & compile operator custom playbook against strict action allowlist (#2414)
+sub compile_custom_playbook {
+    my ($spec) = @_;
+    return { ok => 0, error => 'Playbook spec must be a hash' } unless ref($spec) eq 'HASH';
+    my $id = $spec->{id} // '';
+    return { ok => 0, error => 'Invalid playbook id' } unless $id =~ /\A[a-z0-9][a-z0-9_\-]{2,48}\z/;
+    return { ok => 0, error => 'Missing trigger hash' } unless ref($spec->{trigger}) eq 'HASH';
+    return { ok => 0, error => 'Missing actions array' } unless ref($spec->{actions}) eq 'ARRAY' && @{ $spec->{actions} };
+
+    my %allowed_actions = map { $_ => 1 } qw(
+        ban_ip kill_active_sockets quarantine_file emit_virtual_patch activate_uam
+        activate_sos_mode apply_nftables_sos throttle_cwd_mail divert_labyrinth
+        report_to_master notify_webhook
+    );
+    for my $a (@{ $spec->{actions} }) {
+        return { ok => 0, error => 'Each action must be a hash' } unless ref($a) eq 'HASH';
+        my $t = $a->{type} // '';
+        return { ok => 0, error => "Disallowed playbook action: $t" } unless $allowed_actions{$t};
+    }
+    return {
+        ok       => 1,
+        playbook => {
+            id      => $id,
+            name    => ($spec->{name} || $id),
+            enabled => (defined $spec->{enabled} ? ($spec->{enabled} ? 1 : 0) : 1),
+            trigger => $spec->{trigger},
+            actions => $spec->{actions},
+        },
+    };
 }
 
 sub _sev_rank {

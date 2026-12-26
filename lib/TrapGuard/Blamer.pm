@@ -761,4 +761,166 @@ sub execute_kill_chain {
     };
 }
 
+# =========================================================================
+# Wave 3 (v8.2.0) — Crypto-Miner & Memfd Process Scanner, CMS DB Backdoor
+# & Mail Queue Auditors, Sudoers/SUID Check, Webshell C2 IOC Extractor &
+# Auto-Clean Safety Gate (#1912..#1938)
+# =========================================================================
+
+# Crypto-Miner (xmrig/Stratum) & Fileless memfd:/(deleted) Process Detector (#1912, #1924)
+sub detect_crypto_miner_process {
+    my ($procs) = @_;
+    return { suspicious => 0, findings => [] } unless ref($procs) eq 'ARRAY';
+    my @findings;
+    for my $p (@$procs) {
+        next unless ref($p) eq 'HASH';
+        my $cmd = $p->{cmdline} // '';
+        my $exe = $p->{exe}     // '';
+        my $pid = int($p->{pid} || 0);
+        my $uid = int($p->{uid} // -1);
+        if ($cmd =~ /\b(?:xmrig|minerd|cpuminer|kdevtmpfsi|kinsing|nanominer)\b/i
+            || $cmd =~ /stratum\+(?:tcp|ssl):\/\//i
+            || $cmd =~ /--donate-level=\d+.*(?:pool\.|monero|randomx)/i)
+        {
+            push @findings, { pid => $pid, uid => $uid, type => 'crypto_miner', detail => substr($cmd, 0, 180) };
+        }
+        if ($exe =~ /\Amemfd:/i || $exe =~ /\(deleted\)\z/ && ($p->{parent_comm} // '') =~ /\A(?:php-fpm|httpd|apache2|nginx|lsphp)\z/i) {
+            push @findings, { pid => $pid, uid => $uid, type => 'fileless_memfd_exec', detail => $exe };
+        }
+    }
+    return { suspicious => (@findings ? 1 : 0), count => scalar(@findings), findings => \@findings };
+}
+
+# WordPress / CMS Database Backdoor, Rogue mu-plugins & Adminer Drop Auditor (#1928, #1930, #1931, #1933)
+sub audit_database_and_cms_backdoors {
+    my (%opts) = @_;
+    my $sql_text = $opts{sql_text} // '';
+    my $webroot  = $opts{webroot}  // '';
+    my @findings;
+
+    if ($sql_text ne '') {
+        if ($sql_text =~ /INSERT\s+INTO\s+[`"]?\w*users[`"]?.*(?:wp_capabilities|administrator|s:13:"administrator")/is
+            && $sql_text =~ /(?:sysadmin_bak|wp_support_admin|1337|eval\()/i)
+        {
+            push @findings, { type => 'rogue_wp_admin_user', severity => 'critical', detail => 'Suspicious rogue WordPress admin user record' };
+        }
+        if ($sql_text =~ /(?:siteurl|home|active_plugins|cron).*?(?:<script|base64_decode|eval\(|http:\/\/\d+\.\d+\.\d+\.\d+)/is) {
+            push @findings, { type => 'wp_options_hijack', severity => 'high', detail => 'Malicious script or payload in wp_options/cron' };
+        }
+    }
+    if ($webroot ne '' && -d $webroot) {
+        for my $bad (qw(adminer.php adminer-4.8.1.php pma.php phpmyadmin.php)) {
+            if (-f "$webroot/$bad") {
+                push @findings, { type => 'exposed_db_admin_tool', severity => 'high', file => "$webroot/$bad" };
+            }
+        }
+        my $mu = "$webroot/wp-content/mu-plugins";
+        if (-d $mu && opendir(my $dh, $mu)) {
+            while (my $f = readdir($dh)) {
+                next unless $f =~ /\.php\z/i && -f "$mu/$f";
+                my $r = analyze_file("$mu/$f");
+                if ($r->{suspicious}) {
+                    push @findings, { type => 'malicious_mu_plugin', severity => 'critical', file => "$mu/$f", score => $r->{score} };
+                }
+            }
+            closedir($dh);
+        }
+    }
+    return { clean => (@findings ? 0 : 1), count => scalar(@findings), findings => \@findings };
+}
+
+# Outbound Mail Queue, Compromised SMTP-AUTH Multi-Country & Bounce Storm Auditor (#1917, #1918, #1919)
+sub audit_mail_queue_anomaly {
+    my ($events, %opts) = @_;
+    return { alert => 0, alerts => [] } unless ref($events) eq 'ARRAY';
+    my (%auth_countries, %cwd_counts);
+    my ($sent, $bounced) = (0, 0);
+    for my $e (@$events) {
+        next unless ref($e) eq 'HASH';
+        $sent++;
+        $bounced++ if ($e->{status} // '') =~ /\A(?:bounced|deferred|rejected)\z/i;
+        if (($e->{auth_user} // '') ne '' && ($e->{country} // '') ne '') {
+            $auth_countries{ $e->{auth_user} }{ uc($e->{country}) } = 1;
+        }
+        if (($e->{cwd} // '') ne '') {
+            $cwd_counts{ $e->{cwd} }++;
+        }
+    }
+    my @alerts;
+    for my $u (sort keys %auth_countries) {
+        my $nc = scalar(keys %{ $auth_countries{$u} });
+        if ($nc >= int($opts{max_countries_per_auth} || 3)) {
+            push @alerts, { type => 'compromised_smtp_auth_multi_country', user => $u, countries => $nc };
+        }
+    }
+    for my $c (sort keys %cwd_counts) {
+        if ($cwd_counts{$c} >= int($opts{max_php_mail_per_cwd} || 30)) {
+            push @alerts, { type => 'php_mail_script_spike', cwd => $c, count => $cwd_counts{$c} };
+        }
+    }
+    if ($sent >= 20 && ($bounced / $sent) >= ($opts{max_bounce_ratio} || 0.40)) {
+        push @alerts, { type => 'mail_bounce_storm', sent => $sent, bounced => $bounced,
+                        bounce_ratio => sprintf('%.2f', $bounced / $sent) + 0 };
+    }
+    return { alert => (@alerts ? 1 : 0), alerts => \@alerts };
+}
+
+# Sudoers NOPASSWD & Unexpected Web/Tmp SUID Persistence Auditor (#1922, #1923)
+sub audit_sudoers_and_suid {
+    my (%opts) = @_;
+    my @findings;
+    for my $line (@{ $opts{sudoers_lines} || [] }) {
+        next if $line =~ /^\s*#/;
+        if ($line =~ /\b(www-data|nobody|apache|nginx|lsadm)\b.*NOPASSWD\s*:\s*ALL/i) {
+            push @findings, { type => 'sudoers_web_user_root', severity => 'critical', detail => $line };
+        }
+    }
+    for my $p (@{ $opts{suid_paths} || [] }) {
+        if ($p =~ m{^/(?:tmp|var/tmp|dev/shm|home/[^/]+/public_html)/}) {
+            push @findings, { type => 'unexpected_suid_binary', severity => 'critical', path => $p };
+        }
+    }
+    return { clean => (@findings ? 0 : 1), findings => \@findings };
+}
+
+# Automated Attacker C2 IOC Extractor from Captured Webshells (#1936)
+sub extract_c2_iocs_from_webshell {
+    my ($content) = @_;
+    return { ips => [], urls => [], webhooks => [] } unless defined $content && $content ne '';
+    my (%ips, %urls, %hooks);
+    while ($content =~ /\b((?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d))\b/g) {
+        my $ip = $1;
+        next if $ip =~ /\A(?:127\.|10\.|0\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
+        $ips{$ip} = 1;
+    }
+    while ($content =~ m{(https?://[^\s"'<>]{8,160})}gi) {
+        my $u = $1;
+        if ($u =~ m{api\.telegram\.org/bot|discord(?:app)?\.com/api/webhooks/}i) {
+            $hooks{$u} = 1;
+        } else {
+            $urls{$u} = 1;
+        }
+    }
+    return {
+        ips      => [sort keys %ips],
+        urls     => [sort keys %urls],
+        webhooks => [sort keys %hooks],
+    };
+}
+
+# Auto-Clean vs Manual-Clean Safety Gate (#1938)
+sub evaluate_auto_clean_safety {
+    my ($file_path, $content) = @_;
+    $file_path //= '';
+    $content   //= '';
+    my $is_cms_core = ($file_path =~ m{(?:^|/)(?:wp-config\.php|wp-settings\.php|wp-load\.php|index\.php|configuration\.php|settings\.php|\.htaccess)\z}i) ? 1 : 0;
+    if ($is_cms_core) {
+        return { safe_auto_quarantine => 0, action => 'manual_surgical_clean', reason => 'CMS core or routing file' };
+    }
+    if (length($content) <= 16384 && $content =~ /\b(?:eval|assert|system|shell_exec|passthru)\s*\(\s*\$(?:_POST|_GET|_REQUEST|_COOKIE)/i) {
+        return { safe_auto_quarantine => 1, action => 'auto_quarantine', reason => 'Standalone unreferenced webshell drop' };
+    }
+    return { safe_auto_quarantine => 0, action => 'review_before_quarantine', reason => 'Mixed or large file requires verification' };
+}
+
 1;

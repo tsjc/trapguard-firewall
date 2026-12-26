@@ -473,4 +473,133 @@ sub compute_apex_score {
     };
 }
 
+# =========================================================================
+# Wave 3 (v8.2.0) — Rule FP-Risk Grader, Canary Rollout Gate, CycloneDX 1.5
+# SBOM Generator, Supply-Chain Manifest Verifier & Secret Hygiene Auditor
+# (#2206..#2230)
+# =========================================================================
+
+# Pre-deploy Rule False-Positive Risk Grader (#2206, #2208)
+sub evaluate_rule_fp_risk {
+    my ($rule) = @_;
+    $rule //= '';
+    $rule =~ s/^\s+|\s+$//g;
+    return { risk => 'critical', safe => 0, reasons => ['empty_rule'] } if $rule eq '';
+    my @reasons;
+    my $score = 0;
+    if ($rule eq '*' || $rule eq '/*' || $rule eq '/' || $rule =~ /\A\.\*\z/) {
+        push @reasons, 'matches_all_traffic'; $score += 100;
+    }
+    if (length($rule) < 4 && $rule !~ /\Aua:/i) {
+        push @reasons, 'too_short_high_collision'; $score += 75;
+    }
+    if ($rule =~ /\A\/(?:index|home|about|contact|login|api|static|assets|wp-content|images)\/?\z/i) {
+        push @reasons, 'collides_with_common_legitimate_path'; $score += 90;
+    }
+    if ($rule =~ /\*\*/ || ($rule =~ tr/*//) >= 4) {
+        push @reasons, 'excessive_wildcards'; $score += 40;
+    }
+    if ($rule =~ /\Aregex:.*(?:\(\.\*\)\+|\(\.\+\)\+)/) {
+        push @reasons, 'catastrophic_backtracking_redos'; $score += 95;
+    }
+    $score = 100 if $score > 100;
+    my $risk = $score >= 70 ? 'critical' : $score >= 40 ? 'high' : $score >= 15 ? 'medium' : 'low';
+    return {
+        rule    => $rule,
+        risk    => $risk,
+        score   => $score,
+        safe    => ($score < 40 ? 1 : 0),
+        reasons => \@reasons,
+    };
+}
+
+# Staged Canary Rollout Promotion Gate (1 node -> 10% -> 100%) (#2209)
+sub evaluate_canary_rollout {
+    my (%opts) = @_;
+    my $stage      = lc($opts{stage} || 'canary_1');
+    my $fp_rate    = ($opts{fp_rate_pct}     // 0) + 0;
+    my $error_rate = ($opts{error_rate_pct}  // 0) + 0;
+    my $soak_min   = int($opts{soak_minutes} // 0);
+    my $max_fp     = ($opts{max_fp_pct}      // 0.25) + 0;
+    my $max_err    = ($opts{max_error_pct}   // 1.0)  + 0;
+    my $min_soak   = int($opts{min_soak_min} // 15);
+
+    if ($fp_rate > $max_fp || $error_rate > $max_err) {
+        return { decision => 'rollback', next_stage => 'halted', reason => "Threshold exceeded (fp=${fp_rate}%, err=${error_rate}%)" };
+    }
+    if ($soak_min < $min_soak) {
+        return { decision => 'hold', next_stage => $stage, reason => "Soak ${soak_min}m < ${min_soak}m" };
+    }
+    my %next = ( canary_1 => 'canary_10pct', canary_10pct => 'fleet_100pct', fleet_100pct => 'complete' );
+    return { decision => 'promote', next_stage => ($next{$stage} || 'complete'), reason => 'All canary health gates green' };
+}
+
+# CycloneDX 1.5 JSON SBOM Generator (zero external deps) (#2221)
+sub generate_sbom_cyclonedx {
+    my (%opts) = @_;
+    my $ver = $opts{version} || '8.2.0';
+    my $ts  = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime());
+    my @components = (
+        { type => 'application', name => 'trapguard-daemon',  version => $ver, purl => "pkg:generic/trapguard-daemon\@$ver" },
+        { type => 'library',     name => 'TrapGuard::SemanticWAF', version => $ver, purl => "pkg:perl/TrapGuard-SemanticWAF\@$ver" },
+        { type => 'library',     name => 'TrapGuard::Signals',     version => $ver, purl => "pkg:perl/TrapGuard-Signals\@$ver" },
+        { type => 'library',     name => 'TrapGuard::Labyrinth',   version => $ver, purl => "pkg:perl/TrapGuard-Labyrinth\@$ver" },
+        { type => 'library',     name => 'TrapGuard::Blamer',      version => $ver, purl => "pkg:perl/TrapGuard-Blamer\@$ver" },
+        { type => 'library',     name => 'TrapGuard::Compliance',  version => $ver, purl => "pkg:perl/TrapGuard-Compliance\@$ver" },
+        { type => 'library',     name => 'TrapGuard::Playbooks',   version => $ver, purl => "pkg:perl/TrapGuard-Playbooks\@$ver" },
+        { type => 'firmware',    name => 'trapguard-ebpf-xdp-lsm', version => $ver, purl => "pkg:generic/trapguard-ebpf\@$ver" },
+    );
+    return {
+        bomFormat   => 'CycloneDX',
+        specVersion => '1.5',
+        version     => 1,
+        metadata    => {
+            timestamp => $ts,
+            component => { type => 'application', name => 'trapguard-firewall', version => $ver },
+        },
+        components  => \@components,
+    };
+}
+
+# Supply-Chain Artifact SHA-256 Manifest Verifier (#2219, #2220)
+sub verify_supply_chain_manifest {
+    my ($manifest, $base_dir) = @_;
+    return { ok => 0, verified => 0, mismatches => ['invalid_manifest'] } unless ref($manifest) eq 'HASH';
+    $base_dir ||= '.';
+    my ($verified, @mismatches) = (0);
+    for my $rel (sort keys %$manifest) {
+        my $want = lc($manifest->{$rel} // '');
+        my $path = "$base_dir/$rel";
+        if (!-r $path) {
+            push @mismatches, "$rel:missing";
+            next;
+        }
+        open my $fh, '<:raw', $path or do { push @mismatches, "$rel:unreadable"; next; };
+        local $/;
+        my $data = <$fh>;
+        close $fh;
+        my $got = lc(sha256_hex($data // ''));
+        if ($got eq $want) { $verified++; }
+        else { push @mismatches, "$rel:checksum_mismatch"; }
+    }
+    return { ok => (@mismatches ? 0 : 1), verified => $verified, mismatches => \@mismatches };
+}
+
+# Secret & Credential Hygiene Auditor (#2224, #2225)
+sub check_secret_hygiene {
+    my ($cfg) = @_;
+    $cfg = {} unless ref($cfg) eq 'HASH';
+    my @issues;
+    for my $k (qw(master_api_key webhook_secret canary_secret pow_secret panic_token_secret)) {
+        next unless defined $cfg->{$k} && $cfg->{$k} ne '';
+        my $v = "$cfg->{$k}";
+        if (length($v) < 16) {
+            push @issues, { key => $k, severity => 'high', issue => 'secret_too_short' };
+        } elsif ($v =~ /\A(?:changeme|default|secret|password|test|123456|trapguard)\z/i) {
+            push @issues, { key => $k, severity => 'critical', issue => 'weak_default_secret' };
+        }
+    }
+    return { ok => (@issues ? 0 : 1), issue_count => scalar(@issues), issues => \@issues };
+}
+
 1;

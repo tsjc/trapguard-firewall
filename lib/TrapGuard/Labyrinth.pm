@@ -582,4 +582,134 @@ sub compute_attacker_cost_summary {
     };
 }
 
+# =========================================================================
+# Wave 3 (v8.2.0) — Slow-Drip Tarpit Scheduler, Credential & API Honeypots,
+# Dynamic Auto-UAM Hysteresis, Shadow-Banning & Endlessh Banner Plan
+# (#1818..#1841)
+# =========================================================================
+
+# Bounded Chunked Slow-Drip Schedule & Response Jitter Planner (#1822, #1824)
+sub plan_slow_drip_schedule {
+    my (%opts) = @_;
+    my $risk      = int($opts{risk_score}   // 60);
+    my $max_hold  = int($opts{max_hold_sec} // 12);
+    my $bytes     = int($opts{payload_bytes} // 24);
+    my $seed      = $opts{seed} || 'drip';
+    my $h         = hex(substr(sha256_hex($seed), 0, 4));
+    my $jitter_ms = 50 + ($h % 351); # deterministic 50..400ms
+    if ($risk < 40) {
+        return { mode => 'jitter_only', jitter_ms => $jitter_ms, hold_sec => 0, chunks => 1 };
+    }
+    my $chunks   = $bytes > $max_hold ? $max_hold : ($bytes < 2 ? 2 : $bytes);
+    my $interval = int(($max_hold * 1000) / $chunks);
+    return {
+        mode        => 'slow_drip',
+        jitter_ms   => $jitter_ms,
+        chunks      => $chunks,
+        interval_ms => $interval,
+        hold_sec    => $max_hold,
+    };
+}
+
+# Realistic Credential Honeypot Forms (/wp-login.php, /phpmyadmin, /admin) (#1818, #1819)
+sub render_credential_honeypot {
+    my (%opts) = @_;
+    my $kind   = lc($opts{kind} || 'wp-login');
+    my $action = $opts{action}  || '/trapguard-labyrinth/auth-trap';
+    my $title  = $kind eq 'phpmyadmin' ? 'phpMyAdmin' : $kind eq 'admin' ? 'Admin Portal' : 'Log In &lsaquo; Site';
+    my $html   = <<"HTML";
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>$title</title></head>
+<body><h1>$title</h1><form method="POST" action="$action"><label>Username <input name="log" type="text" autocomplete="off"></label><label>Password <input name="pwd" type="password" autocomplete="off"></label><button type="submit">Log In</button></form></body></html>
+HTML
+    return {
+        status  => 200,
+        headers => { 'Content-Type' => 'text/html; charset=utf-8', 'X-Robots-Tag' => 'noindex, nofollow, noarchive' },
+        body    => $html,
+        kind    => $kind,
+    };
+}
+
+# Honeypot OpenAPI / GraphQL / REST API with Watermarked Synthetic PII + Canary (#1820)
+sub render_honeypot_api_response {
+    my (%opts) = @_;
+    my $kind   = lc($opts{kind} || 'users');
+    my $domain = $opts{domain}  || 'example.com';
+    my $secret = $opts{secret}  || 'trapguard-api-honey';
+    my $canary = generate_canary_token($secret, $domain, 'api');
+    my $body;
+    if ($kind eq 'openapi') {
+        $body = qq({"openapi":"3.1.0","info":{"title":"Internal API","version":"1.0.0","x-trace":"$canary"},"paths":{"/api/v1/users":{"get":{"summary":"List internal accounts"}}}});
+    } elsif ($kind eq 'graphql') {
+        $body = qq({"data":{"__schema":{"types":[{"name":"User","description":"trace:$canary"}]}}});
+    } else {
+        $body = qq({"users":[{"id":1001,"email":"canary-audit\@invalid.example","api_token":"$canary"}],"page":1,"total":1});
+    }
+    return {
+        status  => 200,
+        headers => { 'Content-Type' => 'application/json; charset=utf-8', 'X-Robots-Tag' => 'noindex, nofollow' },
+        body    => $body,
+        canary  => $canary,
+    };
+}
+
+# Dynamic Auto-UAM Trigger with Hysteresis Cooldown & API JSON 429 Safety (#1835, #1837)
+sub evaluate_uam_auto_trigger {
+    my (%opts) = @_;
+    my $rps            = ($opts{req_per_sec}     // 0) + 0;
+    my $err_rate       = ($opts{error_rate_pct}  // 0) + 0;
+    my $currently_on   = $opts{currently_active} ? 1 : 0;
+    my $on_rps         = ($opts{activate_rps}    // 150) + 0;
+    my $off_rps        = ($opts{deactivate_rps}  // 60)  + 0;
+    my $on_err         = ($opts{activate_err_pct} // 35) + 0;
+    my $path           = $opts{path} // '/';
+    my $is_api         = ($path =~ m{^/(?:api|graphql|wp-json)/}i) ? 1 : 0;
+
+    my $next_active = $currently_on;
+    if (!$currently_on && ($rps >= $on_rps || $err_rate >= $on_err)) {
+        $next_active = 1;
+    } elsif ($currently_on && $rps <= $off_rps && $err_rate < ($on_err * 0.5)) {
+        $next_active = 0;
+    }
+    return {
+        active           => $next_active,
+        transitioned     => ($next_active != $currently_on ? 1 : 0),
+        response_mode    => ($is_api ? 'json_429_retry_after' : 'pow_interstitial'),
+        retry_after_sec  => ($is_api ? 15 : 0),
+    };
+}
+
+# Silent Shadow-Banning Response Planner (200 OK synthetic decoy instead of 403) (#1841)
+sub plan_shadow_ban_response {
+    my (%opts) = @_;
+    my $accept = lc($opts{accept} // 'text/html');
+    my $domain = $opts{domain} // 'example.com';
+    my $seed   = $opts{seed}   // 'shadow';
+    if ($accept =~ m{application/json}i) {
+        return {
+            status  => 200,
+            headers => { 'Content-Type' => 'application/json; charset=utf-8', 'Cache-Control' => 'no-store' },
+            body    => '{"ok":true,"items":[],"next_cursor":null}',
+            shadow  => 1,
+        };
+    }
+    my $page = render_labyrinth_page(seed => $seed, domain => $domain, depth => 2);
+    return {
+        status  => 200,
+        headers => { 'Content-Type' => 'text/html; charset=utf-8', 'X-Robots-Tag' => 'noindex, nofollow, noarchive' },
+        body    => $page->{html},
+        shadow  => 1,
+    };
+}
+
+# Opt-in Endlessh-Compatible Slow-Banner SSH Tarpit Plan (validates non-production port) (#1825)
+sub generate_ssh_telnet_banner_plan {
+    my (%opts) = @_;
+    my $port     = int($opts{port} // 2222);
+    my $delay_ms = int($opts{delay_ms} // 10000);
+    return { ok => 0, error => 'Refusing to bind tarpit on real SSH port 22' } if $port == 22;
+    return { ok => 0, error => 'Port out of range' } if $port < 1024 || $port > 65535;
+    my $conf = "Port $port\nDelay $delay_ms\nMaxLineLength 32\nMaxClients 256\nLogLevel 1\n";
+    return { ok => 1, port => $port, delay_ms => $delay_ms, endlessh_conf => $conf };
+}
+
 1;

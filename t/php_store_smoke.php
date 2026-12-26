@@ -400,6 +400,20 @@ $assert(strpos($cvesHtml, 'CVE &amp; CISA KEV Coverage Matrix') !== false, 'Port
 $statusHtml2 = PortalViews::renderStatusPage($store, 'https://trapguardfirewall.com', 'TrapGuard');
 $assert(strpos($statusHtml2, 'Predictive Threat Forecast') !== false && strpos($statusHtml2, '/cves') !== false, 'PortalViews::renderStatusPage renders Predictive Threat Forecast & CVE Matrix cards');
 
+// v8.2.0 Wave 3 Store tests (#2006, #2011-#2014, #2023)
+$heat = $store->getCountryThreatHeatmap(20);
+$assert(!empty($heat['ok']) && is_array($heat['countries']), 'Store::getCountryThreatHeatmap returns country threat intensity rollup');
+$fh = $store->getFleetHealthSummary();
+$assert(!empty($fh['ok']) && isset($fh['total_nodes']) && isset($fh['online_nodes']), 'Store::getFleetHealthSummary returns fleet heartbeat freshness summary');
+$cfJson = json_decode($store->exportFeedFormat('cloudflare', 50), true);
+$assert(is_array($cfJson) && ($cfJson['format'] ?? '') === 'cloudflare_ip_list', 'Store::exportFeedFormat generates Cloudflare JSON IP list');
+$csJson = json_decode($store->exportFeedFormat('crowdsec', 50), true);
+$assert(is_array($csJson) && isset($csJson['new']), 'Store::exportFeedFormat generates CrowdSec-compatible decision stream');
+$hapAcl = $store->exportFeedFormat('haproxy', 50);
+$assert(strpos($hapAcl, 'HAProxy ACL Blocklist') !== false, 'Store::exportFeedFormat generates HAProxy ACL blocklist');
+$rpzZone = $store->exportFeedFormat('rpz', 50);
+$assert(strpos($rpzZone, 'TrapGuard BIND RPZ') !== false, 'Store::exportFeedFormat generates BIND RPZ trigger zone');
+
 // Cleanup
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) { $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname()); }
